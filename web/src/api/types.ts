@@ -36,6 +36,7 @@ export interface FrontierPoint {
 
 export interface FrontierInternalSeries {
   run_id: string;
+  eval_suite_id?: string | null;
   experiment_short_code: string | null;
   experiment_title: string | null;
   axis: string | null;
@@ -74,6 +75,7 @@ export interface WaterfallItem {
 
 export interface FrontierViewResponse {
   eval_suite_id: string;
+  available_eval_suites?: string[];
   x_axis: FrontierXAxis;
   bootstrap_mode: boolean;
   active_anchor: FrontierAnchor | null;

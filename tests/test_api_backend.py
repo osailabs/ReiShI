@@ -1509,3 +1509,109 @@ def test_headroom_overview_empty_and_populated(tmp_path: Path) -> None:
         assert len(pdata["precision_health_summary"]) == 1
         assert len(pdata["optimizer_efficiency_summary"]) == 1
         assert len(pdata["corpus_windows"]) == 1
+
+
+def test_frontier_isolates_eval_suites_and_separates_all_suites(tmp_path: Path) -> None:
+    """Incompatible eval suites must never merge into one vertical spike line on /api/views/frontier."""
+    cfg = _make_config(tmp_path)
+    app = create_app(cfg, base_dir=tmp_path)
+    repo = ArchiveRepository(app.state.db)
+
+    _seed_prereqs(repo, suite_id="suite_dev", snapshot_id="snap_multi", fingerprint_hash="fp_multi")
+    repo.upsert_eval_suite(
+        EvalSuiteCreate(
+            eval_suite_id="suite_zeroshot",
+            suite_kind="continuous_downstream",
+            manifest_sha256="f" * 64,
+        )
+    )
+    exp, _ = repo.create_experiment(
+        ExperimentCreate(
+            title="Multi-suite eval run",
+            axis=ExperimentAxis.ARCHITECTURE,
+            hypothesis="Test multi-suite separation",
+            minimal_diff_summary="Eval on dev + zeroshot suites",
+            base_git_sha="d" * 40,
+            config_json={"lr": 1e-3},
+        )
+    )
+    run = repo.create_run(
+        RunCreate(
+            run_id="run-multi-suite",
+            experiment_id=exp.experiment_id,
+            fingerprint_hash="fp_multi",
+            dataset_snapshot_id="snap_multi",
+            runner_adapter="bare_metal_torchrun",
+            hardware_sku="1xB200",
+            tier=RunTier.T1_PROXY,
+            n_active_params=50_000_000,
+            n_total_params=50_000_000,
+            target_tokens=5_000_000,
+        )
+    )
+
+    now_iso = datetime.now(UTC).isoformat()
+    _write_telemetry(
+        cfg,
+        tmp_path,
+        "eval_results",
+        [
+            {
+                "run_id": run.run_id,
+                "step": 1000,
+                "ts": now_iso,
+                "eval_suite_id": "suite_dev",
+                "domain": "overall",
+                "metric_name": "bpb",
+                "value": 0.62,
+                "direct_flops": 1e16,
+                "all_in_flops": 1.1e16,
+                "wallclock_gpu_hours": 0.5,
+                "tokens_seen": 1_000_000,
+            },
+            {
+                "run_id": run.run_id,
+                "step": 2000,
+                "ts": now_iso,
+                "eval_suite_id": "suite_dev",
+                "domain": "overall",
+                "metric_name": "bpb",
+                "value": 0.54,
+                "direct_flops": 2e16,
+                "all_in_flops": 2.2e16,
+                "wallclock_gpu_hours": 1.0,
+                "tokens_seen": 2_000_000,
+            },
+            {
+                "run_id": run.run_id,
+                "step": 2000,
+                "ts": now_iso,
+                "eval_suite_id": "suite_zeroshot",
+                "domain": "overall",
+                "metric_name": "bpb",
+                "value": 4.25,
+                "direct_flops": 2e16,
+                "all_in_flops": 2.2e16,
+                "wallclock_gpu_hours": 1.0,
+                "tokens_seen": 2_000_000,
+            },
+        ],
+    )
+
+    with TestClient(app) as client:
+        # Default frontier isolates the resolved uncheatable suite (no 4.25 vertical spike!)
+        default_resp = client.get("/api/views/frontier")
+        assert default_resp.status_code == 200
+        d = default_resp.json()
+        assert d["eval_suite_id"] == "suite_dev"
+        assert set(d["available_eval_suites"]) >= {"suite_dev", "suite_zeroshot"}
+        assert len(d["internal_series"]) == 1
+        assert [p["bpb"] for p in d["internal_series"][0]["points"]] == [0.62, 0.54]
+
+        # Explicit `__all__` keeps suites as separate trajectories (never merged into 1 line!)
+        all_resp = client.get("/api/views/frontier?eval_suite_id=__all__")
+        assert all_resp.status_code == 200
+        a = all_resp.json()
+        assert len(a["internal_series"]) == 2
+        suites_returned = {s["eval_suite_id"]: [p["bpb"] for p in s["points"]] for s in a["internal_series"]}
+        assert suites_returned == {"suite_dev": [0.62, 0.54], "suite_zeroshot": [4.25]}

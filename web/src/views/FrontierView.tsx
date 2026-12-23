@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { EChartsCoreOption } from 'echarts';
-import { Crosshair, Filter, Layers, Search, TrendingDown, X } from 'lucide-react';
+import { Crosshair, Filter, Layers, Maximize2, Minimize2, Search, TrendingDown, X } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import {
   EXPERIMENT_AXES,
@@ -45,6 +45,9 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
   const [error, setError] = useState<string | null>(null);
   const [isoLossBpb, setIsoLossBpb] = useState<number | null>(null);
   const [waterfallMode, setWaterfallMode] = useState<'both' | 'flop' | 'wallclock'>('both');
+  const [waterfallScale, setWaterfallScale] = useState<'dual' | 'log'>('dual');
+  const [yAxisMode, setYAxisMode] = useState<'auto_tight' | 'full' | 'log'>('auto_tight');
+  const [tallCharts, setTallCharts] = useState(false);
   const [frontierOnly, setFrontierOnly] = useState(false);
   const [axisFilter, setAxisFilter] = useState('');
   const [clickMode, setClickMode] = useState<'crosshair' | 'inspect'>('crosshair');
@@ -117,38 +120,42 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
     return Array.from(axes);
   }, [data]);
 
-  const bpbRange = useMemo(() => {
+  const bpbStats = useMemo(() => {
     if (!data) return null;
     const values: number[] = [];
     for (const s of filteredSeries) {
       for (const p of s.points) {
-        if (Number.isFinite(p.bpb)) values.push(p.bpb);
+        if (Number.isFinite(p.bpb) && p.bpb > 0) values.push(p.bpb);
       }
     }
     if (xAxis !== 'wallclock') {
       for (const m of data.external_models) {
-        if (m.bpb !== null && Number.isFinite(m.bpb)) values.push(m.bpb);
+        if (m.bpb !== null && Number.isFinite(m.bpb) && m.bpb > 0) values.push(m.bpb);
       }
     }
     if (values.length === 0) return null;
-    return {
-      min: Math.min(...values),
-      max: Math.max(...values),
-    };
+    const sorted = [...values].sort((a, b) => a - b);
+    const min = sorted[0];
+    const max = sorted[sorted.length - 1];
+    const median = sorted[Math.floor((sorted.length - 1) * 0.5)];
+    const p90 = sorted[Math.floor((sorted.length - 1) * 0.9)];
+    return { min, max, median, p90 };
   }, [data, filteredSeries, xAxis]);
 
+  const bpbRange = bpbStats ? { min: bpbStats.min, max: bpbStats.max } : null;
+
   useEffect(() => {
-    if (!bpbRange) {
+    if (!bpbStats) {
       setIsoLossBpb(null);
       return;
     }
     setIsoLossBpb((prev) => {
-      if (prev !== null && prev >= bpbRange.min && prev <= bpbRange.max) {
+      if (prev !== null && prev >= bpbStats.min && prev <= bpbStats.max) {
         return prev;
       }
-      return Number(((bpbRange.min + bpbRange.max) / 2).toFixed(4));
+      return Number(bpbStats.median.toFixed(4));
     });
-  }, [bpbRange]);
+  }, [bpbStats]);
 
   const isoCrosshair = useMemo(() => {
     if (!data || isoLossBpb === null) return null;
@@ -187,9 +194,13 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         });
       if (pts.length === 0) continue;
 
-      const label = run.experiment_short_code
+      const baseLabel = run.experiment_short_code
         ? `${run.experiment_short_code} · ${run.run_id}`
         : run.run_id;
+      const label =
+        evalSuiteId === '__all__' && run.eval_suite_id
+          ? `${baseLabel} [${run.eval_suite_id}]`
+          : baseLabel;
       const color = run.is_pareto_frontier
         ? PARETO_COLORS[paretoIdx++ % PARETO_COLORS.length]
         : CANDIDATE_COLORS[candidateIdx++ % CANDIDATE_COLORS.length];
@@ -322,6 +333,21 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       };
     }
 
+    const computeYBounds = (): { min?: number; max?: number } => {
+      if (!bpbStats || yAxisMode === 'log') return {};
+      const upperBase =
+        yAxisMode === 'auto_tight' && bpbStats.max > bpbStats.p90 * 1.6
+          ? bpbStats.p90
+          : bpbStats.max;
+      const span = Math.max(upperBase - bpbStats.min, 0.04);
+      const pad = span * 0.12;
+      return {
+        min: Number(Math.max(0, bpbStats.min - pad).toFixed(4)),
+        max: Number((upperBase + pad).toFixed(4)),
+      };
+    };
+    const yBounds = computeYBounds();
+
     return {
       backgroundColor: 'transparent',
       tooltip: {
@@ -369,17 +395,57 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       },
       legend: {
         type: 'scroll',
-        bottom: 0,
+        bottom: 4,
+        itemGap: 14,
         textStyle: { color: '#94a3b8', fontSize: 11 },
         pageIconColor: '#22d3ee',
         pageTextStyle: { color: '#94a3b8' },
       },
-      grid: { top: 30, left: 68, right: 28, bottom: 56 },
+      grid: { top: 48, left: 76, right: 56, bottom: 112 },
+      dataZoom: [
+        {
+          type: 'inside',
+          xAxisIndex: 0,
+          filterMode: 'none',
+        },
+        {
+          type: 'inside',
+          yAxisIndex: 0,
+          filterMode: 'none',
+          zoomOnMouseWheel: 'shift',
+        },
+        {
+          type: 'slider',
+          xAxisIndex: 0,
+          bottom: 36,
+          height: 18,
+          filterMode: 'none',
+          borderColor: '#1e293b',
+          backgroundColor: '#0b1018',
+          fillerColor: 'rgba(34, 211, 238, 0.16)',
+          handleStyle: { color: '#22d3ee', borderColor: '#22d3ee' },
+          textStyle: { color: '#64748b', fontSize: 9 },
+        },
+        {
+          type: 'slider',
+          yAxisIndex: 0,
+          right: 8,
+          top: 48,
+          bottom: 112,
+          width: 16,
+          filterMode: 'none',
+          borderColor: '#1e293b',
+          backgroundColor: '#0b1018',
+          fillerColor: 'rgba(34, 211, 238, 0.16)',
+          handleStyle: { color: '#22d3ee', borderColor: '#22d3ee' },
+          textStyle: { color: '#64748b', fontSize: 9 },
+        },
+      ],
       xAxis: {
         type: 'log',
         name: AXIS_LABELS[xAxis],
         nameLocation: 'middle',
-        nameGap: 28,
+        nameGap: 32,
         nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
         axisLine: { lineStyle: { color: '#334155' } },
         splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
@@ -391,10 +457,13 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         },
       },
       yAxis: {
-        type: 'value',
+        type: yAxisMode === 'log' ? 'log' : 'value',
         name: 'BPB ↓',
+        nameGap: 14,
         nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
         scale: true,
+        ...(yBounds.min !== undefined ? { min: yBounds.min } : {}),
+        ...(yBounds.max !== undefined ? { max: yBounds.max } : {}),
         axisLine: { lineStyle: { color: '#334155' } },
         splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
         axisLabel: {
@@ -406,12 +475,14 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       },
       series,
     };
-  }, [data, filteredSeries, xAxis, isoLossBpb]);
+  }, [data, filteredSeries, xAxis, isoLossBpb, evalSuiteId, bpbStats, yAxisMode]);
 
   const waterfallOption = useMemo<EChartsCoreOption>(() => {
     if (!data || data.waterfall.length === 0) return {};
     const sorted = [...data.waterfall].sort((a, b) => a.generation_seq - b.generation_seq);
     const labels = sorted.map((w) => `G${w.generation_seq}: ${w.label}`);
+    const useDualAxis = waterfallScale === 'dual';
+    const barAxisIndex = useDualAxis ? 1 : 0;
     const series: Record<string, unknown>[] = [];
 
     if (waterfallMode === 'both' || waterfallMode === 'flop') {
@@ -419,17 +490,29 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         {
           name: 'Incremental M_FLOP',
           type: 'bar',
+          yAxisIndex: barAxisIndex,
           data: sorted.map((w) => w.incremental_m_flop),
           itemStyle: { color: '#06b6d4', borderRadius: [4, 4, 0, 0] },
-          barMaxWidth: 28,
+          barMaxWidth: 32,
+          barGap: '20%',
+          label: {
+            show: true,
+            position: 'top',
+            formatter: (p: { value?: unknown }) =>
+              typeof p.value === 'number' ? `${p.value.toFixed(2)}×` : '',
+            color: '#67e8f9',
+            fontFamily: 'JetBrains Mono, monospace',
+            fontSize: 10,
+          },
         },
         {
           name: 'Cumulative M_FLOP',
           type: 'line',
+          yAxisIndex: 0,
           data: sorted.map((w) => w.cumulative_m_flop),
-          lineStyle: { color: '#22d3ee', width: 2.2 },
+          lineStyle: { color: '#22d3ee', width: 2.5 },
           itemStyle: { color: '#22d3ee' },
-          symbolSize: 7,
+          symbolSize: 8,
         },
       );
     }
@@ -439,20 +522,78 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         {
           name: 'Incremental M_wallclock',
           type: 'bar',
+          yAxisIndex: barAxisIndex,
           data: sorted.map((w) => w.incremental_m_wallclock),
           itemStyle: { color: '#10b981', borderRadius: [4, 4, 0, 0] },
-          barMaxWidth: 28,
+          barMaxWidth: 32,
+          label: {
+            show: true,
+            position: 'top',
+            formatter: (p: { value?: unknown }) =>
+              typeof p.value === 'number' ? `${p.value.toFixed(2)}×` : '',
+            color: '#6ee7b7',
+            fontFamily: 'JetBrains Mono, monospace',
+            fontSize: 10,
+          },
         },
         {
           name: 'Cumulative M_wallclock',
           type: 'line',
+          yAxisIndex: 0,
           data: sorted.map((w) => w.cumulative_m_wallclock),
-          lineStyle: { color: '#34d399', width: 2.2, type: 'dashed' },
+          lineStyle: { color: '#34d399', width: 2.5, type: 'dashed' },
           itemStyle: { color: '#34d399' },
-          symbolSize: 7,
+          symbolSize: 8,
         },
       );
     }
+
+    const yAxisConfig = useDualAxis
+      ? [
+          {
+            type: 'value',
+            name: 'Cumulative (×)',
+            nameGap: 14,
+            nameTextStyle: { color: '#cbd5e1', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+            axisLine: { lineStyle: { color: '#334155' } },
+            splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+            axisLabel: {
+              color: '#94a3b8',
+              fontFamily: 'JetBrains Mono, monospace',
+              fontSize: 10,
+              formatter: (val: number) => `${val}×`,
+            },
+          },
+          {
+            type: 'value',
+            name: 'Incremental (×)',
+            nameGap: 14,
+            nameTextStyle: { color: '#67e8f9', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+            axisLine: { lineStyle: { color: '#334155' } },
+            splitLine: { show: false },
+            axisLabel: {
+              color: '#67e8f9',
+              fontFamily: 'JetBrains Mono, monospace',
+              fontSize: 10,
+              formatter: (val: number) => `${val}×`,
+            },
+          },
+        ]
+      : {
+          type: 'log',
+          name: 'Multiplier (×, log)',
+          nameGap: 14,
+          min: 0.8,
+          nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+          axisLine: { lineStyle: { color: '#334155' } },
+          splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+          axisLabel: {
+            color: '#94a3b8',
+            fontFamily: 'JetBrains Mono, monospace',
+            fontSize: 10,
+            formatter: (val: number) => `${val}×`,
+          },
+        };
 
     return {
       backgroundColor: 'transparent',
@@ -463,27 +604,28 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
       },
       legend: {
-        bottom: 0,
+        bottom: 4,
+        itemGap: 16,
         textStyle: { color: '#94a3b8', fontSize: 11 },
       },
-      grid: { top: 24, left: 56, right: 24, bottom: 64 },
+      grid: { top: 48, left: 68, right: useDualAxis ? 68 : 32, bottom: 96 },
       xAxis: {
         type: 'category',
         data: labels,
         axisLine: { lineStyle: { color: '#334155' } },
-        axisLabel: { color: '#94a3b8', fontSize: 10, rotate: labels.length > 5 ? 20 : 0 },
+        axisLabel: {
+          color: '#cbd5e1',
+          fontSize: 10,
+          interval: 0,
+          width: 150,
+          overflow: 'break',
+          lineHeight: 14,
+        },
       },
-      yAxis: {
-        type: 'value',
-        name: 'Multiplier (×)',
-        nameTextStyle: { color: '#94a3b8', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
-        axisLine: { lineStyle: { color: '#334155' } },
-        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
-        axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
-      },
+      yAxis: yAxisConfig,
       series,
     };
-  }, [data, waterfallMode]);
+  }, [data, waterfallMode, waterfallScale]);
 
   const isEmpty =
     !loading &&
@@ -517,31 +659,56 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
             className="flex items-center gap-2"
             onSubmit={(e) => {
               e.preventDefault();
+              setIsoLossBpb(null);
               setEvalSuiteId(suiteInput.trim());
             }}
           >
             <Filter className="h-3.5 w-3.5 text-slate-500" />
-            <input
-              type="text"
-              value={suiteInput}
-              onChange={(e) => setSuiteInput(e.target.value)}
-              placeholder="eval_suite_id (optional)"
-              aria-label="Evaluation suite ID filter"
-              className="telemetry-input w-48 font-mono text-xs"
-            />
-            <button type="submit" className="telemetry-btn-secondary">
-              Apply
-            </button>
+            {data?.available_eval_suites && data.available_eval_suites.length > 0 ? (
+              <select
+                value={evalSuiteId || data.eval_suite_id}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setIsoLossBpb(null);
+                  setEvalSuiteId(next);
+                  setSuiteInput(next === '__all__' ? '' : next);
+                }}
+                aria-label="Evaluation suite selector"
+                className="telemetry-input font-mono text-xs"
+              >
+                {data.available_eval_suites.map((suite) => (
+                  <option key={suite} value={suite}>
+                    {suite}
+                  </option>
+                ))}
+                <option value="__all__">All suites (separate lines)</option>
+              </select>
+            ) : (
+              <>
+                <input
+                  type="text"
+                  value={suiteInput}
+                  onChange={(e) => setSuiteInput(e.target.value)}
+                  placeholder="eval_suite_id (optional)"
+                  aria-label="Evaluation suite ID filter"
+                  className="telemetry-input w-48 font-mono text-xs"
+                />
+                <button type="submit" className="telemetry-btn-secondary">
+                  Apply
+                </button>
+              </>
+            )}
             {evalSuiteId && (
               <button
                 type="button"
                 onClick={() => {
+                  setIsoLossBpb(null);
                   setSuiteInput('');
                   setEvalSuiteId('');
                 }}
                 className="text-xs text-slate-400 hover:text-slate-200"
               >
-                Clear
+                Reset
               </button>
             )}
           </form>
@@ -649,13 +816,56 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                     Click chart area or adjust target BPB to compute live iso-loss effective compute multipliers.
                   </p>
                 </div>
-                <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+                  <div
+                    role="group"
+                    aria-label="Frontier Y-axis scale"
+                    className="flex items-center gap-0.5 rounded-md border border-slate-800 bg-obsidian-950 p-0.5"
+                  >
+                    {(
+                      [
+                        ['auto_tight', 'Focused Y'],
+                        ['full', 'Full Y'],
+                        ['log', 'Log Y'],
+                      ] as const
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setYAxisMode(mode)}
+                        className={`rounded px-2 py-0.5 text-[10px] transition ${
+                          yAxisMode === mode
+                            ? 'bg-cyan-500/20 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTallCharts((prev) => !prev)}
+                    aria-pressed={tallCharts}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-obsidian-950 px-2 py-1 text-[10px] text-slate-300 hover:border-slate-600 hover:text-slate-100"
+                  >
+                    {tallCharts ? (
+                      <>
+                        <Minimize2 className="h-3 w-3" /> Standard
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="h-3 w-3" /> Expand
+                      </>
+                    )}
+                  </button>
+                  <span className="text-slate-700">•</span>
                   <span>
                     {filteredSeries.length}
                     {filteredSeries.length !== data.internal_series.length
                       ? ` / ${data.internal_series.length}`
                       : ''}{' '}
-                    internal runs
+                    runs
                   </span>
                   <span className="text-slate-700">•</span>
                   <span>
@@ -667,7 +877,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
               </div>
               <EChart
                 option={frontierOption}
-                height={420}
+                height={tallCharts ? 680 : 540}
                 ariaLabel={`Frontier chart BPB vs ${AXIS_LABELS[xAxis]}`}
                 testId="frontier-chart"
                 onPointClick={(params) => {
@@ -703,10 +913,13 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                 ) : (
                   <div className="flex flex-wrap gap-2">
                     {filteredSeries.map((run) => {
-                      const active = inspectedRun?.run_id === run.run_id;
+                      const chipKey = `${run.run_id}::${run.eval_suite_id ?? ''}`;
+                      const active =
+                        inspectedRun?.run_id === run.run_id &&
+                        inspectedRun?.eval_suite_id === run.eval_suite_id;
                       return (
                         <button
-                          key={run.run_id}
+                          key={chipKey}
                           type="button"
                           onClick={() => void openExperimentInspector(run)}
                           className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] transition ${
@@ -970,21 +1183,44 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                   Incremental and cumulative M_FLOP &amp; M_wallclock per promoted frontier generation.
                 </p>
               </div>
-              <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
-                {(['both', 'flop', 'wallclock'] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setWaterfallMode(m)}
-                    className={`rounded px-2.5 py-1 font-mono text-[11px] ${
-                      waterfallMode === m
-                        ? 'bg-cyan-500/20 text-cyan-200'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {m === 'both' ? 'Both' : m === 'flop' ? 'M_FLOP' : 'M_wallclock'}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
+                  {(
+                    [
+                      ['dual', 'Dual Axis'],
+                      ['log', 'Log Scale'],
+                    ] as const
+                  ).map(([scale, label]) => (
+                    <button
+                      key={scale}
+                      type="button"
+                      onClick={() => setWaterfallScale(scale)}
+                      className={`rounded px-2.5 py-1 font-mono text-[11px] ${
+                        waterfallScale === scale
+                          ? 'bg-emerald-500/20 text-emerald-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
+                  {(['both', 'flop', 'wallclock'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setWaterfallMode(m)}
+                      className={`rounded px-2.5 py-1 font-mono text-[11px] ${
+                        waterfallMode === m
+                          ? 'bg-cyan-500/20 text-cyan-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {m === 'both' ? 'Both' : m === 'flop' ? 'M_FLOP' : 'M_wallclock'}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
             {data.waterfall.length === 0 ? (
@@ -995,7 +1231,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
             ) : (
               <EChart
                 option={waterfallOption}
-                height={300}
+                height={tallCharts ? 460 : 380}
                 ariaLabel="Compounded multiplier waterfall chart"
                 testId="waterfall-chart"
               />

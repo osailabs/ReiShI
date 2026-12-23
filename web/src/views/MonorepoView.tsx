@@ -17,6 +17,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
   const [data, setData] = useState<MonorepoViewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [yScale, setYScale] = useState<'linear' | 'log'>('linear');
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -101,10 +102,41 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
         textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
       },
       legend: {
-        bottom: 0,
+        bottom: 4,
+        itemGap: 16,
         textStyle: { color: '#94a3b8', fontSize: 11 },
       },
-      grid: { top: 28, left: 60, right: 24, bottom: 52 },
+      grid: { top: 48, left: 72, right: 44, bottom: 100 },
+      dataZoom: [
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+        { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
+        {
+          type: 'slider',
+          xAxisIndex: 0,
+          bottom: 36,
+          height: 18,
+          filterMode: 'none',
+          borderColor: '#1e293b',
+          backgroundColor: '#0b1018',
+          fillerColor: 'rgba(52, 211, 153, 0.16)',
+          handleStyle: { color: '#34d399', borderColor: '#34d399' },
+          textStyle: { color: '#64748b', fontSize: 9 },
+        },
+        {
+          type: 'slider',
+          yAxisIndex: 0,
+          right: 8,
+          top: 48,
+          bottom: 100,
+          width: 14,
+          filterMode: 'none',
+          borderColor: '#1e293b',
+          backgroundColor: '#0b1018',
+          fillerColor: 'rgba(52, 211, 153, 0.16)',
+          handleStyle: { color: '#34d399', borderColor: '#34d399' },
+          textStyle: { color: '#64748b', fontSize: 9 },
+        },
+      ],
       xAxis: {
         type: 'time',
         axisLine: { lineStyle: { color: '#334155' } },
@@ -116,8 +148,9 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
         },
       },
       yAxis: {
-        type: 'value',
-        name: 'Log-PPL ↓',
+        type: yScale === 'log' ? 'log' : 'value',
+        name: yScale === 'log' ? 'Log-PPL ↓ (log)' : 'Log-PPL ↓',
+        nameGap: 14,
         scale: true,
         nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
         axisLine: { lineStyle: { color: '#334155' } },
@@ -159,7 +192,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
         },
       ],
     };
-  }, [data]);
+  }, [data, yScale]);
 
   return (
     <div className="space-y-5">
@@ -237,16 +270,39 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
                   Tracks real-world generalization over time with calibrated capability threshold lines.
                 </p>
               </div>
-              {summary.latestGap !== null && (
-                <Badge tone={summary.latestGap <= 0.15 ? 'emerald' : 'amber'}>
-                  gap: {summary.latestGap >= 0 ? '+' : ''}
-                  {summary.latestGap.toFixed(4)}
-                </Badge>
-              )}
+              <div className="flex items-center gap-2">
+                <div className="flex items-center gap-0.5 rounded-md border border-slate-800 bg-obsidian-950 p-0.5 font-mono text-[10px]">
+                  {(
+                    [
+                      ['linear', 'Linear Y'],
+                      ['log', 'Log Y'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setYScale(mode)}
+                      className={`rounded px-2 py-0.5 transition ${
+                        yScale === mode
+                          ? 'bg-emerald-500/20 text-emerald-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {summary.latestGap !== null && (
+                  <Badge tone={summary.latestGap <= 0.15 ? 'emerald' : 'amber'}>
+                    gap: {summary.latestGap >= 0 ? '+' : ''}
+                    {summary.latestGap.toFixed(4)}
+                  </Badge>
+                )}
+              </div>
             </div>
             <EChart
               option={chartOption}
-              height={400}
+              height={500}
               ariaLabel="Monorepo log-PPL progression chart"
               testId="monorepo-chart"
             />

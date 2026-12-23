@@ -59,6 +59,7 @@ class FrontierPointItem(_ApiModel):
 
 class FrontierSeriesItem(_ApiModel):
     run_id: str
+    eval_suite_id: str | None = None
     experiment_short_code: str | None = None
     experiment_title: str | None = None
     axis: str | None = None
@@ -97,6 +98,7 @@ class WaterfallItem(_ApiModel):
 
 class FrontierViewResponse(_ApiModel):
     eval_suite_id: str
+    available_eval_suites: list[str] = Field(default_factory=list)
     x_axis: XAxisType
     bootstrap_mode: bool
     active_anchor: ActiveAnchorItem | None = None

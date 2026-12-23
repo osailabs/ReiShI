@@ -594,15 +594,76 @@ def create_app(
         runs_by_id = {r.run_id: r for r in runs}
         exps_by_id = {e.experiment_id: e for e in exps}
 
+        show_all_suites = explicit_suite == "__all__"
+
+        # Discover which eval suites actually have BPB points in Parquet telemetry.
+        with reader_lock:
+            reader.refresh()
+            suites_q = reader.query_metrics_sql(
+                "SELECT eval_suite_id, COUNT(*) AS n "
+                "FROM v_frontier_bpb_vs_flops "
+                "WHERE bpb IS NOT NULL "
+                "GROUP BY eval_suite_id "
+                "ORDER BY n DESC, eval_suite_id ASC",
+                limit=200,
+                max_bytes=256 * 1024,
+            )
+        suite_counts: list[tuple[str, int]] = [
+            (str(r["eval_suite_id"]), int(r["n"]))
+            for r in _query_result_to_dicts(suites_q)
+            if r.get("eval_suite_id") is not None
+        ]
+        suites_with_bpb = {s for s, _ in suite_counts}
+
+        available_suites_ordered: list[str] = []
+        seen_suites: set[str] = set()
+        for suite_name in [
+            *(s for s, _ in suite_counts),
+            *(a.eval_suite_id for a in anchors),
+            *(s.eval_suite_id for s in eval_suites if s.suite_kind == "uncheatable"),
+            *(m.eval_suite_id for m in ext_models),
+        ]:
+            if suite_name and suite_name not in seen_suites:
+                seen_suites.add(suite_name)
+                available_suites_ordered.append(suite_name)
+
         if explicit_suite is not None:
             resolved_suite = explicit_suite
         else:
-            uncheatable = next(
+            anchor_for_axis_with_data = next(
+                (
+                    a.eval_suite_id
+                    for a in anchors
+                    if a.axis_type == x_axis and a.eval_suite_id in suites_with_bpb
+                ),
+                None,
+            )
+            any_anchor_with_data = next(
+                (a.eval_suite_id for a in anchors if a.eval_suite_id in suites_with_bpb),
+                None,
+            )
+            uncheatable_with_data = next(
+                (
+                    s.eval_suite_id
+                    for s in eval_suites
+                    if s.suite_kind == "uncheatable" and s.eval_suite_id in suites_with_bpb
+                ),
+                None,
+            )
+            uncheatable_any = next(
                 (s.eval_suite_id for s in eval_suites if s.suite_kind == "uncheatable"),
                 None,
             )
-            if uncheatable is not None:
-                resolved_suite = uncheatable
+            if anchor_for_axis_with_data is not None:
+                resolved_suite = anchor_for_axis_with_data
+            elif any_anchor_with_data is not None:
+                resolved_suite = any_anchor_with_data
+            elif uncheatable_with_data is not None:
+                resolved_suite = uncheatable_with_data
+            elif suite_counts:
+                resolved_suite = suite_counts[0][0]
+            elif uncheatable_any is not None:
+                resolved_suite = uncheatable_any
             elif anchors:
                 resolved_suite = anchors[0].eval_suite_id
             elif ext_models:
@@ -612,11 +673,12 @@ def create_app(
 
         # Active anchor matching x_axis (and suite if available).
         selected_anchor: FrontierAnchor | None = None
-        for anchor in anchors:
-            if anchor.axis_type == x_axis and anchor.eval_suite_id == resolved_suite:
-                selected_anchor = anchor
-                break
-        if selected_anchor is None and explicit_suite is None:
+        if not show_all_suites:
+            for anchor in anchors:
+                if anchor.axis_type == x_axis and anchor.eval_suite_id == resolved_suite:
+                    selected_anchor = anchor
+                    break
+        if selected_anchor is None and (explicit_suite is None or show_all_suites):
             for anchor in anchors:
                 if anchor.axis_type == x_axis:
                     selected_anchor = anchor
@@ -635,9 +697,18 @@ def create_app(
                 created_at=selected_anchor.promoted_at.isoformat(),
             )
 
-        # Query DuckDB frontier view.
-        if explicit_suite is not None:
-            esc_suite = _escape_sql_literal(explicit_suite)
+        # Query DuckDB frontier view — isolate by resolved_suite by default so incompatible
+        # eval suites are never joined onto the same trajectory line.
+        if show_all_suites:
+            frontier_sql = (
+                "SELECT run_id, step, ts, eval_suite_id, schedule_phase, direct_flops, "
+                "all_in_flops, wallclock_gpu_hours, tokens_seen, bpb "
+                "FROM v_frontier_bpb_vs_flops "
+                "WHERE bpb IS NOT NULL "
+                "ORDER BY run_id ASC, eval_suite_id ASC, step ASC"
+            )
+        else:
+            esc_suite = _escape_sql_literal(resolved_suite)
             frontier_sql = (
                 "SELECT run_id, step, ts, eval_suite_id, schedule_phase, direct_flops, "
                 "all_in_flops, wallclock_gpu_hours, tokens_seen, bpb "
@@ -645,29 +716,21 @@ def create_app(
                 f"WHERE eval_suite_id = '{esc_suite}' AND bpb IS NOT NULL "
                 "ORDER BY run_id ASC, step ASC"
             )
-        else:
-            frontier_sql = (
-                "SELECT run_id, step, ts, eval_suite_id, schedule_phase, direct_flops, "
-                "all_in_flops, wallclock_gpu_hours, tokens_seen, bpb "
-                "FROM v_frontier_bpb_vs_flops "
-                "WHERE bpb IS NOT NULL "
-                "ORDER BY run_id ASC, step ASC"
-            )
         with reader_lock:
-            reader.refresh()
             q_res = reader.query_metrics_sql(
                 frontier_sql,
                 limit=2000,
                 max_bytes=2 * 1024 * 1024,
             )
 
-        grouped_rows: dict[str, list[dict[str, Any]]] = {}
+        grouped_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row_dict in _query_result_to_dicts(q_res):
             rid = str(row_dict["run_id"])
-            grouped_rows.setdefault(rid, []).append(row_dict)
+            sid = str(row_dict["eval_suite_id"])
+            grouped_rows.setdefault((rid, sid), []).append(row_dict)
 
         internal_series: list[FrontierSeriesItem] = []
-        for rid, pts in grouped_rows.items():
+        for (rid, sid), pts in grouped_rows.items():
             run_obj = runs_by_id.get(rid)
             exp_obj = exps_by_id.get(run_obj.experiment_id) if run_obj is not None else None
             points_out: list[FrontierPointItem] = []
@@ -698,6 +761,7 @@ def create_app(
             internal_series.append(
                 FrontierSeriesItem(
                     run_id=rid,
+                    eval_suite_id=sid,
                     experiment_short_code=exp_obj.short_code if exp_obj is not None else None,
                     experiment_title=exp_obj.title if exp_obj is not None else None,
                     axis=exp_obj.axis if exp_obj is not None else None,
@@ -712,11 +776,13 @@ def create_app(
                 )
             )
 
-        filtered_ext = (
-            [m for m in ext_models if m.eval_suite_id == explicit_suite]
-            if explicit_suite is not None
-            else ext_models
-        )
+        if show_all_suites:
+            filtered_ext = ext_models
+        elif explicit_suite is not None:
+            filtered_ext = [m for m in ext_models if m.eval_suite_id == explicit_suite]
+        else:
+            matching_ext = [m for m in ext_models if m.eval_suite_id == resolved_suite]
+            filtered_ext = matching_ext if matching_ext else ext_models
         external_items: list[ExternalModelItem] = []
         for ext in filtered_ext:
             rel_flops: float | None = None
@@ -761,6 +827,7 @@ def create_app(
         bootstrap_mode = len(runs) < cfg.scaling.bootstrap_min_historical_runs
         return FrontierViewResponse(
             eval_suite_id=resolved_suite,
+            available_eval_suites=available_suites_ordered,
             x_axis=x_axis,
             bootstrap_mode=bootstrap_mode,
             active_anchor=active_anchor_item,

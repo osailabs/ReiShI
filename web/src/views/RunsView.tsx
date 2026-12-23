@@ -297,18 +297,35 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       },
       legend: {
         type: 'scroll',
-        bottom: 0,
+        bottom: 4,
+        itemGap: 14,
         textStyle: { color: '#94a3b8', fontSize: 11 },
         pageIconColor: '#22d3ee',
         pageTextStyle: { color: '#94a3b8' },
       },
-      grid: { top: 24, left: 56, right: 24, bottom: 52 },
+      grid: { top: 44, left: 70, right: 44, bottom: 108 },
+      dataZoom: [
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+        { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
+        {
+          type: 'slider',
+          xAxisIndex: 0,
+          bottom: 36,
+          height: 18,
+          filterMode: 'none',
+          borderColor: '#1e293b',
+          backgroundColor: '#0b1018',
+          fillerColor: 'rgba(34, 211, 238, 0.16)',
+          handleStyle: { color: '#22d3ee', borderColor: '#22d3ee' },
+          textStyle: { color: '#64748b', fontSize: 9 },
+        },
+      ],
       xAxis: {
         type: isLogX ? 'log' : 'value',
         name: COMPARE_AXIS_LABELS[compareAxis],
         nameLocation: 'middle',
-        nameGap: 26,
-        nameTextStyle: { color: '#94a3b8', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
+        nameGap: 30,
+        nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
         axisLine: { lineStyle: { color: '#334155' } },
         splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
         axisLabel: {
@@ -322,6 +339,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       yAxis: {
         type: 'value',
         name: compareMetric === 'loss' ? 'Train Loss' : 'BPB',
+        nameGap: 14,
         scale: true,
         axisLine: { lineStyle: { color: '#334155' } },
         splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
@@ -392,12 +410,30 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         borderColor: '#334155',
         textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
       },
-      legend: { bottom: 0, textStyle: { color: '#94a3b8', fontSize: 11 } },
-      grid: { top: 24, left: 54, right: 54, bottom: 48 },
+      legend: { bottom: 4, itemGap: 14, textStyle: { color: '#94a3b8', fontSize: 11 } },
+      grid: { top: 44, left: 64, right: 64, bottom: 90 },
+      dataZoom: [
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+        {
+          type: 'slider',
+          xAxisIndex: 0,
+          bottom: 34,
+          height: 16,
+          filterMode: 'none',
+          borderColor: '#1e293b',
+          backgroundColor: '#0b1018',
+          fillerColor: 'rgba(34, 211, 238, 0.16)',
+          handleStyle: { color: '#22d3ee', borderColor: '#22d3ee' },
+          textStyle: { color: '#64748b', fontSize: 9 },
+        },
+      ],
       xAxis: {
         type: 'category',
         data: steps,
         name: 'Step',
+        nameLocation: 'middle',
+        nameGap: 26,
+        nameTextStyle: { color: '#94a3b8', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
         axisLine: { lineStyle: { color: '#334155' } },
         axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
       },
@@ -405,6 +441,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         {
           type: 'value',
           name: 'BPB',
+          nameGap: 14,
           scale: true,
           axisLine: { lineStyle: { color: '#334155' } },
           splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
@@ -413,6 +450,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         {
           type: 'value',
           name: 'Loss',
+          nameGap: 14,
           scale: true,
           axisLine: { lineStyle: { color: '#334155' } },
           splitLine: { show: false },
@@ -449,12 +487,30 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         borderColor: '#334155',
         textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
       },
-      legend: { bottom: 0, textStyle: { color: '#94a3b8', fontSize: 11 } },
-      grid: { top: 24, left: 54, right: 58, bottom: 48 },
+      legend: { bottom: 4, itemGap: 14, textStyle: { color: '#94a3b8', fontSize: 11 } },
+      grid: { top: 44, left: 60, right: 68, bottom: 90 },
+      dataZoom: [
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+        {
+          type: 'slider',
+          xAxisIndex: 0,
+          bottom: 34,
+          height: 16,
+          filterMode: 'none',
+          borderColor: '#1e293b',
+          backgroundColor: '#0b1018',
+          fillerColor: 'rgba(52, 211, 153, 0.16)',
+          handleStyle: { color: '#34d399', borderColor: '#34d399' },
+          textStyle: { color: '#64748b', fontSize: 9 },
+        },
+      ],
       xAxis: {
         type: 'category',
         data: steps,
         name: 'Step',
+        nameLocation: 'middle',
+        nameGap: 26,
+        nameTextStyle: { color: '#94a3b8', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
         axisLine: { lineStyle: { color: '#334155' } },
         axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
       },
@@ -462,6 +518,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         {
           type: 'value',
           name: '%',
+          nameGap: 14,
           min: 0,
           max: 100,
           axisLine: { lineStyle: { color: '#334155' } },
@@ -471,6 +528,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         {
           type: 'value',
           name: 'GB / ms',
+          nameGap: 14,
           scale: true,
           axisLine: { lineStyle: { color: '#334155' } },
           splitLine: { show: false },
@@ -692,7 +750,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                 ) : compareData && compareData.series.some((s) => s.points.length > 0) ? (
                   <EChart
                     option={compareChartOption}
-                    height={300}
+                    height={440}
                     ariaLabel={`Multi-run comparison chart (${COMPARE_AXIS_LABELS[compareAxis]})`}
                     testId="compare-chart"
                   />
@@ -777,7 +835,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                     ) : (
                       <EChart
                         option={stepChartOption}
-                        height={280}
+                        height={360}
                         ariaLabel={`Step loss and BPB chart for ${telemetry.run_id}`}
                         testId="run-step-chart"
                       />
@@ -796,7 +854,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                     ) : (
                       <EChart
                         option={resourceChartOption}
-                        height={280}
+                        height={360}
                         ariaLabel={`Resource timeline chart for ${telemetry.run_id}`}
                         testId="run-resource-chart"
                       />
