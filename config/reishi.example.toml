@@ -36,6 +36,67 @@ pretrain_dataset_repos = [
   "OSAILABS/model1-primer-v1",
 ]
 
+[github]
+org = "osailabs"
+token_env = "GITHUB_TOKEN"
+target_recipe_repo = "osailabs/model1-recipe"
+auto_open_graduation_prs = false # true to graduate via PR; false to merge into frontier branch directly
+
+# ---------------------------------------------------------------------------
+# Ephemeral Pull-Worker Connectors (Google Colab, Kaggle) & Scoped Relay
+# ---------------------------------------------------------------------------
+[connectors.ephemeral_relay]
+enabled = true
+# Outbound-only HTTPS relay (Tailscale Funnel or private ingress) for Colab/Kaggle pull-workers
+relay_url = "https://reishi-relay.<your-tailnet>.ts.net"
+worker_token_ttl_sec = 43200
+preempt_handoff_margin_sec = 600 # proactively checkpoint & release lease 10 min before disconnect
+
+[connectors.colab]
+enabled = true
+allowed_tiers = ["T0_probe", "opt_lr_sweep", "T1_proxy", "weight_meta_train"]
+checkpoint_interval_sec = 600 # frequent atomic checkpoints for ephemeral sessions
+
+[connectors.kaggle]
+enabled = true
+allowed_tiers = ["T0_probe", "opt_lr_sweep", "weight_meta_train"]
+default_weekly_gpu_quota_hours = 30.0
+checkpoint_interval_sec = 600
+
+# ---------------------------------------------------------------------------
+# Pluggable AI Model & Frontier Subscription Providers (ACP/AGY + Local APIs)
+# ---------------------------------------------------------------------------
+[model_providers.acp_agy]
+kind = "acp_agy"
+# Connect frontier AI subscriptions via ACP / Antigravity / CLI agent harnesses
+command = "agy" # or any ACP-compatible agent binary
+billing_mode = "subscription"
+
+[model_providers.local_vllm]
+kind = "local_openai_compat"
+base_url = "http://reishi-llm.<your-tailnet>.ts.net:8000/v1" # or http://127.0.0.1:11434/v1 for Ollama
+default_model = "local-default"
+api_key_env = "REISHI_LOCAL_LLM_KEY"
+billing_mode = "local_free"
+
+[model_providers.role_routing]
+architect = ["acp_agy", "local_vllm"]
+implementer = ["acp_agy", "local_vllm"]
+skeptic = ["acp_agy", "local_vllm"]
+corpus_scientist = ["local_vllm", "acp_agy"]
+strategist = ["acp_agy", "local_vllm"]
+literature_distiller = ["local_vllm", "acp_agy"]
+
+# ---------------------------------------------------------------------------
+# Built-In Jupyter / Colab Notebook Workbench
+# ---------------------------------------------------------------------------
+[notebooks]
+enable_embedded_workbench = true
+jupyter_gateway_url = "http://127.0.0.1:8888"
+jupyter_token_env = "REISHI_JUPYTER_TOKEN"
+allow_agent_notebook_probes = true
+notebook_artifact_prefix = "notebooks/"
+
 # ---------------------------------------------------------------------------
 # Metadata & Research Archive Store (Three-Tier Role Separation in Remote Mode)
 # ---------------------------------------------------------------------------

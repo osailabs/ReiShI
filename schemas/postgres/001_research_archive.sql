@@ -12,7 +12,7 @@
 --   3. 100% Hands-Off RSI Automation: autonomous ideation + mandatory prior-art check +
 --      auto-archive + auto-plot, adversarial skeptic reviews, second-order operator
 --      benchmarking, synthetic data flywheel collapse guards, external literature feed,
---      and transfer-drift / meta-efficiency tracking.
+--      engineering incident/error resolution memory, and transfer-drift tracking.
 --   4. Hard Anti-Gaming Isolation: three-tier DB role separation where `sealed_audit`
 --      is revoked from all MCP/orchestrator roles, and completed runs/frontiers are
 --      immutable to the operator role.
@@ -618,17 +618,60 @@ CREATE TABLE reishi.meta_efficiency_snapshots (
 
 CREATE TABLE reishi.cluster_nodes (
     node_id                 TEXT PRIMARY KEY,
+    connector_kind          TEXT NOT NULL DEFAULT 'bare_metal' CHECK (connector_kind IN (
+                                'bare_metal', 'colab_pull', 'kaggle_pull', 'tpu_vm',
+                                'tenstorrent', 'slurm', 'ray', 'k8s', 'skypilot'
+                            )),
+    dispatch_mode           TEXT NOT NULL DEFAULT 'push' CHECK (dispatch_mode IN ('push', 'pull_ephemeral')),
     hardware_sku            TEXT NOT NULL,
     gpu_cost_per_hour_usd   DOUBLE PRECISION,
-    allowed_tiers           TEXT[] NOT NULL DEFAULT '{"T0_kernel_bench","T0_probe","T1_proxy","T2_sweep","T3_validation"}',
+    allowed_tiers           TEXT[] NOT NULL DEFAULT '{"T0_kernel_bench","T0_probe","opt_lr_sweep","T1_proxy","T2_sweep","T3_validation"}',
     total_gpus              INTEGER NOT NULL CHECK (total_gpus > 0),
     free_gpus               INTEGER NOT NULL CHECK (free_gpus >= 0),
+    -- Ephemeral notebook worker lifecycle & quota tracking (Colab / Kaggle)
+    session_started_at      TIMESTAMPTZ,
+    session_expires_at      TIMESTAMPTZ,               -- triggers proactive checkpoint handoff before disconnect
+    weekly_quota_hours      DOUBLE PRECISION,          -- e.g. 30.0 for Kaggle GPU quota
+    weekly_quota_used_hours DOUBLE PRECISION NOT NULL DEFAULT 0.0,
     free_disk_gb            DOUBLE PRECISION,
     spool_disk_gb           DOUBLE PRECISION,
     active_run_ids          TEXT[] NOT NULL DEFAULT '{}',
-    health_status           TEXT NOT NULL DEFAULT 'healthy' CHECK (health_status IN ('healthy', 'degraded', 'offline')),
+    health_status           TEXT NOT NULL DEFAULT 'healthy' CHECK (health_status IN ('healthy', 'degraded', 'draining', 'offline')),
     last_heartbeat_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     live_telemetry          JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+-- Pluggable AI Model & Frontier Subscription Providers (ACP/AGY, Local vLLM/Ollama, Direct APIs)
+CREATE TABLE reishi.model_providers (
+    provider_id             TEXT PRIMARY KEY,          -- e.g. 'acp_agy_primary', 'local_vllm_tailnet', 'ollama_local'
+    provider_kind           TEXT NOT NULL CHECK (provider_kind IN ('acp_agy', 'local_openai_compat', 'direct_api')),
+    endpoint_or_command     TEXT NOT NULL,             -- non-secret URL/command (secrets live strictly in env vars)
+    default_model           TEXT NOT NULL,
+    assigned_roles          TEXT[] NOT NULL DEFAULT '{}', -- ['architect', 'implementer', 'skeptic', 'corpus_scientist']
+    billing_mode            TEXT NOT NULL DEFAULT 'subscription' CHECK (billing_mode IN ('subscription', 'local_free', 'per_token_api')),
+    status                  TEXT NOT NULL DEFAULT 'healthy' CHECK (status IN ('healthy', 'rate_limited', 'offline')),
+    quota_window_reset_at   TIMESTAMPTZ,
+    priority                INTEGER NOT NULL DEFAULT 100,
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Built-in Jupyter / Colab Workbench Notebooks linked to Experiments, Runs & Threads
+CREATE TABLE reishi.notebooks (
+    notebook_id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    title                   TEXT NOT NULL,
+    notebook_kind           TEXT NOT NULL CHECK (notebook_kind IN (
+                                'workbench_analysis', 'meta_model_probe', 'colab_worker', 'kaggle_worker', 'human_audit'
+                            )),
+    kernel_target           TEXT NOT NULL DEFAULT 'local_jupyter', -- 'local_jupyter' | 'tailnet_gpu' | 'colab_bridge' | 'kaggle_bridge'
+    notebook_uri            TEXT NOT NULL,             -- .ipynb artifact URI in local/S3 object store
+    linked_experiment_id    UUID REFERENCES reishi.experiments(experiment_id),
+    linked_run_id           TEXT REFERENCES reishi.runs(run_id),
+    linked_thread_id        UUID REFERENCES reishi.research_threads(thread_id),
+    created_by              TEXT NOT NULL DEFAULT 'human', -- 'human' | 'operator'
+    summary                 TEXT,
+    last_executed_at        TIMESTAMPTZ,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE reishi.budget_policies (
@@ -681,7 +724,84 @@ CREATE TABLE reishi.watchdog_alerts (
 );
 
 -- ---------------------------------------------------------------------------
--- 9. Sealed Holdout Audit Schema (HUMAN-ONLY — Strictly Hidden from All MCP Roles)
+-- 9. Engineering Error, Incident & Resolution Knowledge Base (Troubleshooting Memory)
+--    Logs every dev/runtime error and performance anomaly, its investigation trail,
+--    root cause, verified before/after fix, and regression prevention guard.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE reishi.incidents (
+    incident_id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    short_code              TEXT NOT NULL UNIQUE,      -- e.g. 'INC-0042'
+    title                   TEXT NOT NULL,             -- e.g. 'High CPU & low tok/s from dataloader + Triton cache lock'
+    category                TEXT NOT NULL CHECK (category IN (
+                                'runtime_crash', 'perf_degradation', 'numerical_instability',
+                                'kernel_bug', 'data_pipeline', 'distributed_nccl', 'oom_memory',
+                                'hardware_driver', 'eval_harness', 'tooling_infra', 'other'
+                            )),
+    severity                TEXT NOT NULL DEFAULT 'medium' CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    status                  TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+                                'open', 'investigating', 'mitigated', 'resolved', 'wontfix', 'regressed'
+                            )),
+    -- Observable symptoms & quantitative signature for automated live matching
+    symptoms_summary        TEXT NOT NULL,
+    symptom_metrics_json    JSONB NOT NULL DEFAULT '{}'::jsonb, -- e.g. {"cpu_util_pct": ">90", "tok_s_drop_pct": ">30"}
+    exception_type          TEXT,
+    error_signature_regex   TEXT,
+    -- Scope & provenance
+    hardware_skus           TEXT[] NOT NULL DEFAULT '{}',
+    framework_backends      TEXT[] NOT NULL DEFAULT '{}',
+    affected_components     TEXT[] NOT NULL DEFAULT '{}', -- e.g. ['packages/data/sluice.py', 'packages/kernels/triton']
+    first_seen_git_sha      TEXT,
+    fixed_in_git_sha        TEXT,
+    fix_patch_uri           TEXT,
+    -- Investigation, root cause, resolution & verification
+    investigation_notes     TEXT,
+    root_cause              TEXT,
+    resolution_summary      TEXT,
+    verified_impact_json    JSONB NOT NULL DEFAULT '{}'::jsonb, -- e.g. {"tok_s_before": 14200, "tok_s_after": 24800}
+    prevention_guard        TEXT,                      -- regression test, pre-flight check, or watchdog rule added
+    -- Semantic memory & recurrence tracking
+    symptom_embedding       vector(1536),              -- HNSW semantic lookup of symptoms, stack traces & root causes
+    occurrence_count        INTEGER NOT NULL DEFAULT 1,
+    discovered_by           TEXT NOT NULL DEFAULT 'operator', -- 'operator' | 'human' | 'watchdog'
+    resolved_by             TEXT,
+    first_seen_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at             TIMESTAMPTZ
+);
+
+CREATE INDEX idx_incidents_status_cat ON reishi.incidents (status, category);
+CREATE INDEX idx_incidents_components ON reishi.incidents USING GIN (affected_components);
+CREATE INDEX idx_incidents_symptom_hnsw
+    ON reishi.incidents USING hnsw (symptom_embedding vector_cosine_ops);
+
+-- Raw append-only stream of every error/crash/perf anomaly encountered across dev, pre-flight, training & evals
+CREATE TABLE reishi.error_events (
+    event_id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    incident_id             UUID REFERENCES reishi.incidents(incident_id), -- linked once triaged/clustered
+    run_id                  TEXT REFERENCES reishi.runs(run_id),
+    experiment_id           UUID REFERENCES reishi.experiments(experiment_id),
+    phase                   TEXT NOT NULL CHECK (phase IN (
+                                'dev_local', 'preflight', 'kernel_bench', 'training',
+                                'eval', 'data_pipeline', 'sync_infra', 'notebook'
+                            )),
+    error_type              TEXT NOT NULL,             -- e.g. 'PerfAnomaly', 'TritonCompileError', 'CUDAOutOfMemoryError'
+    error_fingerprint       TEXT NOT NULL,             -- SHA-256 of normalized stack/message for instant grouping
+    error_message           TEXT NOT NULL,
+    stack_trace             TEXT,
+    hardware_sku            TEXT,
+    git_sha                 TEXT,
+    context_metrics_json    JSONB NOT NULL DEFAULT '{}'::jsonb, -- live CPU/GPU/HBM/tok/s/step snapshot at occurrence
+    raw_log_uri             TEXT,
+    occurred_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_error_events_fingerprint ON reishi.error_events (error_fingerprint, occurred_at DESC);
+CREATE INDEX idx_error_events_incident ON reishi.error_events (incident_id);
+CREATE INDEX idx_error_events_run ON reishi.error_events (run_id);
+
+-- ---------------------------------------------------------------------------
+-- 10. Sealed Holdout Audit Schema (HUMAN-ONLY — Strictly Hidden from All MCP Roles)
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE sealed_audit.eval_results (
@@ -712,18 +832,19 @@ CREATE TABLE sealed_audit.divergence_alerts (
 );
 
 -- ---------------------------------------------------------------------------
--- 10. Three-Tier Role Isolation Template (Apply During Remote Tailscale Postgres Bootstrap)
+-- 11. Three-Tier Role Isolation Template (Apply During Remote Tailscale Postgres Bootstrap)
 -- ---------------------------------------------------------------------------
 -- 1) reishi_mcp_reader (Layer 0-3 read queries):
 --      GRANT USAGE ON SCHEMA reishi TO reishi_mcp_reader;
 --      GRANT SELECT ON ALL TABLES IN SCHEMA reishi TO reishi_mcp_reader;
 --      REVOKE ALL ON SCHEMA sealed_audit FROM PUBLIC, reishi_mcp_reader;
 --
--- 2) reishi_mcp_operator (MCP write/archive/review tools — NO deletes on finished runs,
+-- 2) reishi_mcp_operator (MCP write/archive/review/incident tools — NO deletes on finished runs,
 --    NO direct writes to frontier_anchors/multiplier_waterfall/operator_versions, NO sealed_audit):
 --      GRANT reishi_mcp_reader TO reishi_mcp_operator;
 --      GRANT INSERT, UPDATE ON reishi.experiments, reishi.research_threads, reishi.idea_inbox,
 --            reishi.operator_journal, reishi.agent_reviews, reishi.weight_interventions,
+--            reishi.notebooks, reishi.incidents, reishi.error_events,
 --            reishi.approval_requests TO reishi_mcp_operator;
 --      REVOKE ALL ON SCHEMA sealed_audit FROM reishi_mcp_operator;
 --

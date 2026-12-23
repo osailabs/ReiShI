@@ -24,9 +24,10 @@ ReiShI is architected around two centerpiece views shared by **both the human da
 * **Velocity, Inertia & Anti-Bottleneck Design:** Single-shot Layer-0 context (`get_research_context()`), Frontier Headroom Attribution, delegated inner-loop hyperparameter sweeps, WSD trunk + short cooldown branching, mid-run checkpoint forking, and live in-flight pruning/extension prevent operator models from stalling in endless manual A/B loops.
 * **Local-First + Private Tailscale Data Plane:** ReiShI ships as clean, secret-free open-source software that works locally out of the box (SQLite + lock-free Parquet/DuckDB). In production, point `config/reishi.toml` (gitignored) at self-hosted Postgres (`pgvector`) and S3/MinIO over your private **Tailscale** network so your lab can access live research telemetry anywhere while keeping internal data strictly private.
 * **Native `osailabs/model1-recipe` & Hugging Face Integration (Warm-Start Archive):** Integrates directly with [`osailabs/model1-recipe`](https://github.com/osailabs/model1-recipe) (JAX-first + PyTorch across NVIDIA Blackwell, Google TPU, and Tenstorrent; `tools/check_layering.py`; `model1.kernels.parity.assert_parity`), wraps pinned `evals/{pretrain,general,sft}-eval` submodules as Zone C, aligns 1-to-1 with `GROKKING_RADAR_SPEC.md`, and backfills existing experiments and [`huggingface.co/OSAILABS`](https://huggingface.co/OSAILABS) models/datasets so Day 1 starts warm.
-* **Pluggable Multi-Accelerator Runner & 24/7 Resilience:** Clean `RunnerAdapter` protocol starting with a **bare-metal JAX + PyTorch (`torchrun`)** GPU adapter (future: Google TPU-VM, Tenstorrent `p150a`, Slurm, Ray, Kubernetes, SkyPilot) featuring continuous NVML + step-phase + straggler profiling, local WAL spooling, silent NCCL deadlock reaping, atomic checkpointing/GC, Three-Zone Governance, and hard orchestrator-enforced budget caps.
+* **Pluggable Compute Connectors, Model Providers & Built-In Notebook Workbench:** Connects **local training boxes** (Blackwell/RTX/Tenstorrent `p150a`), **ephemeral Google Colab & Kaggle pull-workers** (scoped lease tokens + proactive checkpoint handoff + Kaggle quota tracking), **ACP/AGY frontier AI subscriptions**, **local model APIs** (vLLM/Ollama/`llama.cpp` over Tailscale), **GitHub**, and **Hugging Face**—plus an **embedded Jupyter/Colab notebook workbench** inside the web UI and 1-click Colab/Kaggle bootstrap notebooks in `notebooks/`.
 * **Two-Level RSI Harness & Three-Zone Governance:** Improves both target models ($M_k \to M_{k+1}$, including mid-training, RLVR, and collapse-guarded synthetic data flywheels) and research tooling/operators ($O_n \to O_{n+1}$ via shadow replay and exported verifiable RL trajectories), with an immutable Zone-C measurement/safety core (`eval/`, `flops.py`, `preflight.py`, `sealed_audit`) and Adversarial Skeptic pre-promotion audits.
 * **First-Class Kernel, Precision, Optimizer & Weight-Space Harnesses:** Standalone `T0_kernel_bench` (Triton/CUDA memory safety, FP32-ref fwd/bwd equivalence, roofline microbenchmarks), FP8/MXFP8/NVFP4 quantization telemetry (SQNR, update swamping, outlier kurtosis), deep optimizer diagnostics (update rank, GNS/$B_{\text{crit}}$, momentum sign agreement, Newton-Schulz residuals, fair `opt_lr_sweep` parity), and weight-space programming (compressed delta/SVD trajectories, ESD/rank/sharpness grokking telemetry, and rollback-guarded mid-training weight nudges with optimizer-state coordination).
+* **Engineering Error, Incident & Resolution Knowledge Base:** Automatically captures every development/runtime error and performance anomaly (`reishi.error_events`) and links them into a semantic, searchable `reishi.incidents` database (`INC-xxxx`) storing symptoms, telemetry signatures, investigation trails, root causes, verified before/after fixes (e.g., dataloader + Triton CPU bottlenecks), and regression guards so agents never debug the same issue twice.
 * **Hard Anti-Gaming Isolation:** Sealed holdout evaluations and divergence alerts live in an isolated PostgreSQL schema (`sealed_audit`) explicitly revoked from all MCP and orchestrator database roles—visible only on the human audit dashboard.
 
 ---
@@ -41,6 +42,7 @@ ReiShI/
 │   ├── ARCHITECTURE.md                  # End-to-end architecture, Tailscale topology & resilience matrix
 │   ├── RSI_HARNESS_SPEC.md              # Two-level RSI, 3-zone governance, multi-agent roles & flywheel
 │   ├── MODEL1_INTEGRATION_SPEC.md       # Native osailabs/model1-recipe, evals/* & HF OSAILABS backfill
+│   ├── CONNECTORS_AND_NOTEBOOKS_SPEC.md # Colab/Kaggle workers, ACP/AGY + local LLMs, GitHub/HF & notebooks
 │   ├── CHECKLIST.md                     # Living master build checklist
 │   ├── MCP_SPEC.md                      # Layer 0-3 MCP tool contracts, prior-art gate & chart rendering
 │   ├── RUNNER_SPEC.md                   # Pluggable RunnerAdapter, torchrun v0, T0_kernel_bench & pre-flight
@@ -50,6 +52,7 @@ ReiShI/
 │   │   └── 001_research_archive.sql     # Research Archive, DAG, pgvector, frontier & sealed_audit DDL
 │   └── analytics/
 │       └── 001_telemetry_tables.sql     # DuckDB/Parquet step, layer, resource & eval schemas + views
+├── notebooks/                           # (Planned) 1-click Colab/Kaggle worker & research workbench notebooks
 ├── packages/
 │   ├── sdk/                             # (Planned) PyTorch telemetry hooks, NVML profiler & local spool
 │   ├── mcp/                             # (Planned) Progressive-disclosure MCP server & chart renderer

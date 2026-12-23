@@ -114,6 +114,9 @@ Returns *all necessary current-state information* in a single token-budgeted JSO
     },
     "recent_verdicts": [
       {"short_code": "EXP-0141", "verdict": "refuted", "m_flop": 0.96, "m_wallclock": 0.89, "diagnosis": "router collapse past 4B tokens"}
+    ],
+    "active_incidents_and_matches": [
+      {"short_code": "INC-0019", "status": "resolved", "matched_on": "run_20261223_0042 high CPU + low tok/s", "resolution_hint": "Disable Triton JIT cache contention under forked dataloader workers"}
     ]
   }
   ```
@@ -171,6 +174,21 @@ Compares any newly proposed idea (agent-generated or dropped into `idea_inbox`) 
 Hybrid semantic (`pgvector` cosine) + structured search across all prior experiments, negative results, and hyperparam coverage.
 * **Inputs:** `{ "query": "...", "axis"?, "verdicts"?, "failure_mode_tags"?, "include_negative_results": true, "limit": 15 }`
 * **Outputs:** Ranked prior experiments with cosine similarity, minimal diff, scale tested, $M_{\text{FLOP}}$ / $M_{\text{wallclock}}$, verdict, diagnosis, and whether the idea failed inherently vs. lacked tuning.
+
+#### `search_incidents`
+Hybrid semantic (`pgvector` symptom/stack-trace similarity) + exact `error_fingerprint` + structured search across every historical development error, performance anomaly, root cause, and resolution (`reishi.incidents` & `reishi.error_events`).
+* **Inputs:**
+  ```json
+  {
+    "query": "high CPU usage and low tok/s during data loading with triton",
+    "error_fingerprint"?: "...",
+    "category"?: "perf_degradation",
+    "affected_components"?: ["packages/data", "packages/kernels/triton"],
+    "status"?: ["open", "resolved"],
+    "limit": 10
+  }
+  ```
+* **Outputs:** Matching past incidents with symptoms, quantitative telemetry signature, investigation notes, exact root cause, verified before/after resolution metrics, `fixed_in_git_sha`, recurrence count, and regression guard.
 
 #### `render_frontier_chart`
 Server-side visual renderer giving multimodal operator models **exact visual parity** with the human dashboard.
@@ -251,10 +269,12 @@ Executes read-only in-memory DuckDB SQL over Parquet-backed `step_metrics`, `lay
 All mutating tools accept an `idempotency_key` and operate under `reishi_mcp_operator` guardrails:
 
 * **`archive_create_experiment` / `archive_update_experiment` / `archive_record_verdict`** — Full experiment lifecycle over `reishi.experiments`, `reishi.idea_inbox`, and `reishi.research_threads`. Records `novelty_status`, `closest_precedent_ids`, and `prior_art_delta_summary` from `check_idea_prior_art`, auto-computes `idea_embedding`, and warns on duplicate cosine > `0.92`. Deleting completed runs is forbidden—use `verdict = 'superseded'` or `'invalid'`.
+* **`log_error_event` / `upsert_incident` / `resolve_incident`** — Full lifecycle CRUD over `reishi.error_events` and `reishi.incidents`: logs raw dev/runtime errors & perf anomalies (auto-deduplicated by `error_fingerprint`), records investigation trails, and persists resolved root causes, verified before/after impact metrics, `fixed_in_git_sha`, and regression `prevention_guard`s.
 * **`record_journal_entry`** — Appends a structured decision & `pending_followups` entry to `reishi.operator_journal` so restarted or swapped operator models inherit exact continuity.
-* **`run_zero_cost_probe`** — Runs static FLOP/VRAM/roofline estimation or single-checkpoint mechanistic diagnostics (layer ablation/CKA, logit lens, eval error clustering) without launching a training job.
+* **`run_zero_cost_probe` / `run_notebook_probe`** — Runs static FLOP/VRAM/roofline estimation, single-checkpoint mechanistic diagnostics (layer ablation/CKA, logit lens, eval error clustering), or sandboxed analytical Jupyter notebooks (`nbclient`, saved to `reishi.notebooks`) without launching a full training job.
 * **`submit_experiment`** — Idempotently launches a candidate-only run (or delegated parallel portfolio / BO-ASHA sweep / WSD cooldown branch) through `RunnerAdapter`. Automatically enforces hard budget envelopes, Protected-Paths Guard, Pre-Flight Gate, and `env_fingerprint` calibration—running **100% autonomously across all tiers by default** (no blocking human approval gates unless explicitly enabled in config). Completed and live runs are **automatically archived and plotted** on Centerpiece Views 1 & 2.
 * **`steer_run`** — Live mid-run or between-run control: `prune`, `extend_tokens`, `fork_wsd_cooldown`, or **`apply_weight_nudge`** (executes a learned/spectral/soup weight intervention with explicit `opt_state_policy`, pre-nudge atomic checkpoint, immediate rollback guard, and $K$-step washout-survival tracking).
 * **`submit_skeptic_review`** — Records an independent **Adversarial Skeptic** audit (`reishi.agent_reviews`) verifying no hidden FLOPs, leakage, precision collapse, domain cherry-picking, or hardware-confounded wallclock before promotion.
 * **`query_literature_feed`** — Reads distilled external papers/kernels/open-weight releases (`reishi.external_literature_feed`) for autonomous ideation through `check_idea_prior_art()`.
+* **`list_compute_connectors` / `list_model_providers`** — Inspects live connected compute pools (local GPUs, Colab/Kaggle pull-workers with remaining session TTL & Kaggle weekly quota, TPU/Tenstorrent) and active AI operator backends (`acp_agy` subscriptions, local vLLM/Ollama APIs, rate-limit status).
 * **`request_promotion`** — Submits a verified candidate (after passing Skeptic audit) to the **Autonomous Promotion Pipeline** (auto-rebases + runs fast `composition` verification if frontier advanced, enforces strict scale-transfer/fairness/multi-length audits, then atomically merges into frontier branch, updates `frontier_anchors`, appends to `multiplier_waterfall`, exports the verified RSI RL trajectory, and updates the live charts with zero human intervention required).

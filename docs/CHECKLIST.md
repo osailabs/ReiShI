@@ -23,7 +23,7 @@
 - [ ] **Parquet-first lock-free ingestion & local spool:** training nodes write immutable Hive-partitioned Parquet segments to local spool (with backpressure downsampling under `max_spool_gb`) and flush asynchronously over Tailscale; MCP & UI query via read-only in-memory DuckDB (zero writer-lock crashes)
 - [ ] Progressive-disclosure MCP server implementation (with `idempotency_key` on all writes + duplicate-idea cosine circuit breaker):
   - [ ] **Layer 0 (Complete Context Snapshot):** single `get_research_context()` call returning a token-efficient, decision-ready brief (frontier state, headroom attribution, active trajectories, cluster/disk/budget capacity, optional `idea_inbox`, `operator_journal` continuity notes, saturation alerts)
-  - [ ] **Layer 1 (Digests, Prior-Art & Visuals):** `get_frontier_state`, `get_run_digest`, `check_idea_prior_art()` (mandatory exact-match / closest-precedent / novel check), `search_archive`, and `render_frontier_chart()` (high-contrast PNG renders + exact coordinates for multimodal operator models)
+  - [ ] **Layer 1 (Digests, Prior-Art, Incidents & Visuals):** `get_frontier_state`, `get_run_digest`, `check_idea_prior_art()` (mandatory exact-match / closest-precedent / novel check), `search_archive`, `search_incidents()` (semantic + fingerprint lookup of past bugs/perf fixes), and `render_frontier_chart()` (high-contrast PNG renders + exact coordinates for multimodal operator models)
   - [ ] **Layer 2 (Drill-downs):** `compare_runs`, `inspect_resource_profile`, `inspect_kernel_benchmark`, `inspect_precision_health`, `inspect_weight_space`, `inspect_optimizer_dynamics`, `inspect_anomaly`, `query_corpus`, `evaluate_scaling_decision`
   - [ ] **Layer 3 (Escape hatch):** read-only `query_metrics_sql` (AST guard + timeout + row/byte caps)
 - [ ] Zero-boilerplate auto-logging & `operator_journal`: diffs, provenance, configs, archive drafts, and operator continuity notes preserved across restarts/model swaps
@@ -39,7 +39,11 @@
 - [ ] **Continuous frontier reference surfaces:** interpolated baseline curves across tokens, FLOPs, wallclock, model size, and domain so any candidate run at any step is scored instantly with zero paired control run
 - [ ] **Archive-wide meta-model / surrogate prior:** trained continuously over all historical runs to predict loss, MFU, stability, and compute multipliers before spending GPUs (compounding research inertia)
 - [ ] **Persistent research momentum state:** active threads, open conjectures, partially validated mechanisms, and ranked high-EV backlog carried seamlessly across iterations
-- [ ] User-facing front end to audit, filter, annotate, and override archive entries
+- [ ] **Engineering Error, Incident & Resolution Knowledge Base (`reishi.incidents` & `reishi.error_events`):**
+  - [ ] Auto-captures every error, crash, stack trace, pre-flight rejection, and live perf anomaly (e.g., high CPU + low tok/s) with normalized `error_fingerprint` and live resource snapshot
+  - [ ] Full CRUD + `pgvector` semantic & quantitative-signature lookup (`search_incidents()`) recording symptoms, investigation notes, root cause, resolution patch, verified before/after metric impact, recurrence count, and regression `prevention_guard`
+  - [ ] Automatic live matching surfacing known past fixes directly inside `get_research_context()` and the human audit UI
+- [ ] User-facing front end to audit, filter, annotate, and override archive entries & engineering incidents
 
 ## 3. Training & Optimization Telemetry (`packages/sdk`)
 - [ ] Decomposed loss: train vs. per-domain val loss, token-position buckets, tail percentiles (p50/p90/p99), and auxiliary/MoE losses (router entropy, load balance, dropped tokens, MTP)
@@ -121,7 +125,7 @@
 - [ ] Multi-run comparison drill-downs (switchable X-axis: steps, tokens, FLOPs, wallclock)
 - [ ] Live & historical continuous resource-profile visualizations (MFU, HBM, comm skew, stragglers, dataloader stalls)
 - [ ] Anomaly & spike inspector (linked loss spike → layer grads → hardware state → offending batch docs)
-- [ ] **Meta-modeling & weight-space workbench (`weight_meta_train`):** train proxy models over corpus slices AND train weight-space models over compressed weight-delta/spectral trajectories (`weight_spectrum_metrics` + `weight_delta_uri`) to detect grokking/generalization transitions and propose targeted weight nudges
+- [ ] **Meta-modeling & built-in Jupyter/Colab notebook workbench (`web/` + `reishi.notebooks`):** interactive cell notebook embedded right inside the front end (backed by local, Tailscale GPU, or Colab/Kaggle kernels with pre-wired `reishi.duckdb()`, `reishi.archive()`, and `reishi.load_checkpoint()`), supporting corpus meta-models, Grokking Radar / weight-space prototyping, agent-executable notebook probes (`nbclient`), and `.ipynb` attachment to archive entries
 
 ## 10. Pluggable Experiment Orchestrator, Scheduler & Human Governance (`packages/orchestrator`)
 - [ ] Pluggable `RunnerAdapter` protocol + **v0 bare-metal JAX + PyTorch (`torchrun`) GPU adapter** (future adapters: Google TPU-VM/`Pallas`, Tenstorrent `p150a`/`tt_metal`, Slurm, Ray, K8s, SkyPilot), running as a **decoupled daemon** unaffected by operator LLM outages
@@ -153,6 +157,14 @@
 - [ ] **Long-horizon Goodhart & transfer-drift monitor (`transfer_drift_checks`):** periodic Spearman correlation between `uncheatable_bpb`/`monorepo_eval_log_ppl` and execution-verified downstream tasks + multi-axis capability regression matrix
 - [ ] **Meta-efficiency & RSI compounding telemetry (`meta_efficiency_snapshots`):** track $\Delta \log M / \text{week}$, $\Delta \log M / \$1\text{k}$, Research Overhead Ratio, and operator API spend vs. realized compute multiplier
 - [ ] **Heterogeneous GPU pool routing:** route `T0_kernel_bench` / `T0_probe` / `T1_proxy` onto exploratory SKUs while reserving flagship nodes for `T2`/`T3`/WSD trunks, unified via `M_FLOP` and cross-SKU `M_dollar`
+
+## 13. Compute Connectors, Model Providers & Notebook Integration (`docs/CONNECTORS_AND_NOTEBOOKS_SPEC.md`)
+- [x] Connectors, model providers & notebook workbench specification ([docs/CONNECTORS_AND_NOTEBOOKS_SPEC.md](./CONNECTORS_AND_NOTEBOOKS_SPEC.md))
+- [ ] **Ephemeral pull-worker connectors (Google Colab & Kaggle):** outbound HTTPS relay + short-lived run-scoped worker lease tokens (zero master secrets in notebooks), frequent atomic checkpointing, Kaggle weekly GPU/TPU quota tracking, and proactive checkpoint handoff 10 min before session expiry
+- [ ] **Bootstrap & analysis notebooks (`notebooks/`):** ready-to-launch `reishi_colab_worker.ipynb`, `reishi_kaggle_worker.ipynb`, and `reishi_research_workbench.ipynb`
+- [ ] **Pluggable AI provider layer (`reishi.model_providers`):** first-class **ACP / AGY frontier subscription adapters** (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode) + **local OpenAI-compatible model APIs** (vLLM, SGLang, Ollama, `llama.cpp` over localhost/Tailscale) + role-to-provider fallback routing & subscription rate-limit backoff
+- [ ] **External service connectors:** bidirectional **Hugging Face** (`OSAILABS` backfill, dataset streaming, classifier loading, `hf_publish`) and **GitHub** (`osailabs/model1-recipe` worktrees, frontier graduation branches/PRs, CI status, literature repo watcher)
+- [ ] **Built-in Jupyter / Colab notebook workbench:** embedded notebook UI + Jupyter Kernel Gateway supporting local/Tailscale/Colab kernels and agent-run analytical probe notebooks saved in `reishi.notebooks`
 
 ---
 

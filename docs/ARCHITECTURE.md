@@ -9,7 +9,7 @@ ReiShI is an open-source, hands-off autonomous AI pretraining and research autom
 ### North Star: Shift `BPB ↓ vs. Log FLOPs` Down and to the Left
 Every decision across **all compute-multiplier arenas**—`corpus`, `kernels` (Triton/CUDA), `precision_stability` (FP8/MXFP8/FP4), `architecture`, `attention`, `optimizer_schedule` (Muon/SOAP/Shampoo/learned optimizers), `weight_space` (grokking/generalization modeling & weight nudging), `objective_midtrain`, `posttrain_rlvr`, `systems_distributed`, and `harness_rsi`—is evaluated by whether it delivers a **real, verified compute multiplier** ($M_{\text{FLOP}}$, SKU-matched $M_{\text{wallclock}}$, and cross-SKU $M_{\text{dollar}}$) on uncontaminated evaluation suites.
 
-See [docs/RSI_HARNESS_SPEC.md](./RSI_HARNESS_SPEC.md) for the full **two-level RSI architecture** and [docs/MODEL1_INTEGRATION_SPEC.md](./MODEL1_INTEGRATION_SPEC.md) for native integration with [`osailabs/model1-recipe`](https://github.com/osailabs/model1-recipe), pinned `evals/{pretrain,general,sft}-eval` submodules, and warm-start backfill from [`huggingface.co/OSAILABS`](https://huggingface.co/OSAILABS).
+See [docs/RSI_HARNESS_SPEC.md](./RSI_HARNESS_SPEC.md) for the full **two-level RSI architecture**, [docs/MODEL1_INTEGRATION_SPEC.md](./MODEL1_INTEGRATION_SPEC.md) for native integration with [`osailabs/model1-recipe`](https://github.com/osailabs/model1-recipe) & [`huggingface.co/OSAILABS`](https://huggingface.co/OSAILABS), and [docs/CONNECTORS_AND_NOTEBOOKS_SPEC.md](./CONNECTORS_AND_NOTEBOOKS_SPEC.md) for **Colab/Kaggle ephemeral pull-workers, local training boxes, ACP/AGY frontier subscriptions, local model APIs, GitHub/HF connectors, and the built-in Jupyter/Colab notebook workbench**.
 
 ### Archive-as-Baseline (Eliminating ~99% of A/B Control Runs)
 Traditional ML pipelines burn ~50% of compute re-running paired "A" control baselines alongside every "B" candidate. ReiShI replaces paired A/B tests with **provenance-pinned archived frontier reference surfaces**:
@@ -32,23 +32,26 @@ flowchart LR
         UI["Web Dashboard (Dual Centerpiece UI)"]
     end
 
-    subgraph TrainingNode["GPU Training Node (Bare-Metal torchrun)"]
-        TRAIN["Training Process"]
+    subgraph Compute["Heterogeneous Compute Pools"]
+        LOCAL["Local Boxes (Blackwell / RTX / TT p150a)"]
+        EPHEM["Ephemeral Pull-Workers (Colab / Kaggle)"]
         SPOOL["Local WAL / Parquet Spool"]
-        TRAIN --> SPOOL
+        LOCAL --> SPOOL
+        EPHEM -->|"Scoped Worker Lease Token (HTTPS Relay)"| SPOOL
     end
 
-    subgraph Tailnet["Private Tailscale Network (Internal Lab Data)"]
+    subgraph Tailnet["Private Tailscale Network (Internal Lab Data & Local LLMs)"]
         PG["Postgres + pgvector (Research Archive)"]
         S3["MinIO / S3 (Immutable Parquet & Artifacts)"]
         DUCK["In-Memory DuckDB (:memory: Read-Only)"]
+        LOCAL_LLM["Local Model APIs (vLLM / Ollama)"]
         SEALED["sealed_audit Schema (Human-Only Role)"]
         PG -.->|"Revoked from All MCP Roles"| SEALED
     end
 
     subgraph Clients["Anywhere Access over Tailscale"]
-        AGENT["Autonomous Operator Model"]
-        HUMAN["Human Researcher / Monitor"]
+        AGENT["Autonomous Operators (ACP/AGY Subs + Local LLMs)"]
+        HUMAN["Human Monitor + Built-In Jupyter/Colab Workbench"]
     end
 
     SPOOL -->|"Async non-blocking flush"| S3
@@ -56,9 +59,11 @@ flowchart LR
     DUCK --> S3
     MCP -->|"reishi_mcp_reader (no sealed_audit)"| PG
     MCP --> DUCK
-    ORCH --> TRAIN
+    ORCH --> LOCAL
+    ORCH -.->|"Pull Queue"| EPHEM
     ORCH --> PG
     AGENT <-->|"MCP (Layer 0-3 + Chart Renders)"| MCP
+    AGENT -.-> LOCAL_LLM
     HUMAN <--> UI
     UI --> PG
     UI --> DUCK
@@ -143,5 +148,7 @@ Designed to survive unattended 24/7 operation without corrupting results, wedgin
 | **Late-blooming ideas falsely pruned** | Axis-aware `grace_period_pct` (15–25%) + **level-and-slope gate** (never prune if `frontier_delta_slope < 0`, i.e., catching up). |
 | **Hardware throttling corrupts `M_wallclock`** | Continuous profiler tags `hardware_validity_flag`; degraded runs never refute valid algorithmic `M_FLOP` wins. |
 | **Parallel runs race to promote** | Promotion pipeline auto-rebases onto latest frontier and runs a fast `composition` verification run measuring $\eta_{\text{stack}}$ before merging. |
-| **Operator retry, loop, or LLM outage** | `idempotency_key` prevents duplicate GPU launches; `operator_journal` preserves continuity across restarts; cosine `0.92` loop circuit breaker; orchestrator daemon runs decoupled from LLM API availability. |
+| **Colab / Kaggle session drops or quota hits** | Scoped ephemeral lease tokens (zero master secrets), frequent atomic checkpoints, per-account Kaggle weekly quota tracking, and proactive checkpoint handoff 10 min before session expiry. |
+| **Operator retries, loops, or subscription limits** | `idempotency_key` prevents duplicate launches; cosine `0.92` loop circuit breaker; role-to-provider fallback routing (`acp_agy` ↔ local vLLM/Ollama) + decoupled orchestrator daemon + `operator_journal` continuity. |
+| **Repeat debugging of solved bugs / perf issues** | **Error & Incident Knowledge Base** (`reishi.error_events` + `reishi.incidents` w/ `pgvector` symptom matching): auto-captures every dev/runtime error & perf anomaly, matches live symptoms against past resolved root causes (e.g. dataloader + Triton CPU bottleneck), and logs verified before/after fixes & regression guards. |
 | **Tokenizer change or eval suite aging** | Raw `nll_sum` + `byte_count` keep BPB exact across tokenizer swaps; `eval_suites` rotation triggers automated back-evaluation of frontier checkpoints. |

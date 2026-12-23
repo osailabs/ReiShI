@@ -6,11 +6,11 @@ ReiShI separates autonomous research decisions from cluster execution behind two
 
 ## 1. Pluggable `RunnerAdapter` Protocol
 
-Every compute backend implements this contract (v0 ships **Bare-Metal JAX + PyTorch / `torchrun`** targeting NVIDIA GPUs; Google TPU `XLA:TPU`/`Pallas`, Tenstorrent `TT-XLA`/`p150a`, Slurm, Ray, Kubernetes, and SkyPilot plug into the same protocol):
+Every compute backend implements this contract across two dispatch modes—**Push** (bare-metal JAX/PyTorch, TPU-VM, Tenstorrent, Slurm, Ray, K8s, SkyPilot) and **Ephemeral Pull-Worker** (**Google Colab**, **Kaggle** via outbound HTTPS relay + scoped worker lease tokens):
 
 ```python
 class RunnerAdapter(Protocol):
-    name: str  # "bare_metal_jax_torch" | "tpu_vm" | "tenstorrent" | "slurm" | "ray" | "k8s" | "skypilot"
+    name: str  # "bare_metal_jax_torch" | "colab_pull" | "kaggle_pull" | "tpu_vm" | "tenstorrent" | "slurm" | "ray" | "k8s" | "skypilot"
 
     def cluster_capacity(self) -> ClusterCapacity:
         """Return live GPU inventory, free GPUs, free disk GB, active runs, and node health."""
@@ -44,7 +44,7 @@ class RunnerAdapter(Protocol):
 
 ### Isolated Execution, Heterogeneous GPU Routing & Packing
 * Runs each job in an isolated git worktree under `runner.worktree_root/<run_id>` (auto-cleaned after `gc_old_worktrees_after_hours`).
-* **Heterogeneous Pool Routing (`cluster_nodes.allowed_tiers` & `hardware_sku`):** routes cheap `T0_kernel_bench` / `T0_probe` / `T1_proxy` jobs onto exploratory GPUs (e.g., RTX 5090 / A100) while reserving flagship nodes (H100 / H200 / B200) for `T2_sweep`, `T3_validation`, and WSD trunks.
+* **Heterogeneous Pool & Ephemeral Pull Routing (`cluster_nodes.allowed_tiers`, `connector_kind`, `hardware_sku`):** routes cheap `T0_kernel_bench` / `T0_probe` / `T1_proxy` / `opt_lr_sweep` / `weight_meta_train` jobs onto local exploratory GPUs or opportunistic **Google Colab / Kaggle pull-workers** (respecting Kaggle's weekly GPU quota and triggering proactive atomic checkpoint handoff `preempt_handoff_margin_sec = 600` before session expiry) while reserving persistent flagship nodes for `T2`/`T3` and WSD trunks. See [docs/CONNECTORS_AND_NOTEBOOKS_SPEC.md](./CONNECTORS_AND_NOTEBOOKS_SPEC.md).
 * Packs disjoint `CUDA_VISIBLE_DEVICES` slices across concurrent runs (e.g., 4×2-GPU exploratory probes on an 8-GPU host) with deterministic pinning (`CUBLAS_WORKSPACE_CONFIG`, seeded dataloader state, container/venv digest).
 
 ### Silent NCCL Deadlock Detection & Zombie GPU Recovery
@@ -71,7 +71,7 @@ A classic 3 AM failure mode is an NCCL collective deadlock where GPUs stay pegge
    * Per-parameter-group `optimizer_metrics`: `rms_update_norm`, `update_effective_rank`, `grad_update_cos_sim`, `momentum_sign_agreement`, microbatch Gradient Noise Scale (`grad_noise_scale_b_simple`), preconditioner condition spread, Newton-Schulz `ortho_residual_err`, `opt_vram_gb`, and `opt_flops_per_step`.
 3. **Numeric Precision Shadow Probe (FP8 / MXFP8 / NVFP4):** Periodically runs a lightweight fixed-batch FP32/BF16 shadow probe to log `precision_metrics` (layer-wise `sqnr_db`, `clip_saturation_frac`, `underflow_zero_frac`, `update_swamping_frac`, `outlier_kurtosis`, and `precision_gap_bpb`).
 4. **Weight-Space Spectral & Delta-Trajectory Capture (`weight_spectrum_metrics`):** Every `weight_spectrum_probe_every_n_steps`, logs layer-wise spectral norm, effective/stable rank, heavy-tailed ESD $\alpha$, SAM sharpness proxy, slow-vs-fast gradient energy ratio, trajectory persistence $\cos(\Delta W_t, \Delta W_{t-1})$, and optionally emits compressed rank-$r$ SVD / delta snapshots (`weight_delta_uri`) for training weight-space meta-models (grokking detectors & learned nudgers).
-5. **Hardware Validity Tagging:** Automatically sets `hardware_validity_flag` (`clean | degraded_throttled | degraded_straggler | degraded_io_contention`) so hardware glitches never falsely refute good algorithms.
+5. **Hardware Validity & Automatic Error/Incident Capture:** Automatically sets `hardware_validity_flag` (`clean | degraded_throttled | degraded_straggler | degraded_io_contention`) AND streams every unhandled exception, pre-flight rejection, `T0_kernel_bench` failure, NCCL deadlock, or live perf anomaly (e.g., high CPU + low tok/s) into `reishi.error_events` with its normalized `error_fingerprint` and live resource snapshot, automatically matching against known `reishi.incidents`.
 
 ### Custom Compute Kernel Verification Harness (`T0_kernel_bench`)
 Before any custom Triton, CUDA, CuTe, or CUTLASS kernel enters a full training run, it passes a fast (<2 min) standalone harness writing to `kernel_benchmarks`:
