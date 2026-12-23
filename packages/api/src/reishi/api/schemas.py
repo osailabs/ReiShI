@@ -1,0 +1,611 @@
+"""Strict Pydantic v2 request/response models matching ReiShI's REST & SSE API contract."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+XAxisType = Literal["direct_flops", "all_in_flops", "wallclock"]
+
+
+class _ApiModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+# ---------------------------------------------------------------------------
+# Health & SSE Snapshot
+# ---------------------------------------------------------------------------
+
+
+class HealthResponse(_ApiModel):
+    status: Literal["ok"] = "ok"
+    storage_mode: Literal["local", "remote"]
+    lab_name: str
+    autonomous_mode: bool
+    human_admin_enabled: bool
+    table_row_counts: dict[str, int]
+    experiment_count: int
+    run_count: int
+    incident_count: int
+    notebook_count: int
+    as_of: str
+
+
+# ---------------------------------------------------------------------------
+# Centerpiece View 1: BPB vs. FLOPs / Wallclock Frontier
+# ---------------------------------------------------------------------------
+
+
+class ActiveAnchorItem(_ApiModel):
+    anchor_id: str
+    version_tag: str
+    promoted_from_run_id: str | None = None
+    curve_fit_params: dict[str, float]
+    created_at: str
+
+
+class FrontierPointItem(_ApiModel):
+    step: int
+    x: float
+    bpb: float
+    direct_flops: float
+    all_in_flops: float
+    wallclock_gpu_hours: float
+    tokens_seen: int
+    ts: str
+
+
+class FrontierSeriesItem(_ApiModel):
+    run_id: str
+    experiment_short_code: str | None = None
+    experiment_title: str | None = None
+    axis: str | None = None
+    tier: str
+    status: str
+    schedule_phase: str
+    hardware_sku: str
+    is_pareto_frontier: bool
+    m_flop: float | None = None
+    m_wallclock: float | None = None
+    points: list[FrontierPointItem]
+
+
+class ExternalModelItem(_ApiModel):
+    model_id: str
+    model_name: str
+    organization: str
+    flops_source_type: str
+    pretrain_flops: float
+    bpb: float | None = None
+    log_ppl: float | None = None
+    relative_flops: float | None = None
+
+
+class WaterfallItem(_ApiModel):
+    generation_seq: int
+    label: str
+    axis: str
+    promoted_run_id: str
+    incremental_m_flop: float
+    incremental_m_wallclock: float
+    cumulative_m_flop: float
+    cumulative_m_wallclock: float
+    created_at: str
+
+
+class FrontierViewResponse(_ApiModel):
+    eval_suite_id: str
+    x_axis: XAxisType
+    bootstrap_mode: bool
+    active_anchor: ActiveAnchorItem | None = None
+    internal_series: list[FrontierSeriesItem]
+    external_models: list[ExternalModelItem]
+    waterfall: list[WaterfallItem]
+
+
+# ---------------------------------------------------------------------------
+# Centerpiece View 2: Monorepo Log-PPL Progression
+# ---------------------------------------------------------------------------
+
+
+class MonorepoPointItem(_ApiModel):
+    run_id: str
+    experiment_short_code: str | None = None
+    ts: str
+    is_pareto_frontier: bool
+    pretrain_log_ppl: float | None = None
+    eval_log_ppl: float | None = None
+    eval_bpb: float | None = None
+    generalization_gap_log_ppl: float | None = None
+
+
+class CapabilityThresholdItem(_ApiModel):
+    threshold_id: str
+    label: str
+    metric_name: str
+    target_value: float
+    suite_id: str | None = None
+
+
+class MonorepoViewResponse(_ApiModel):
+    points: list[MonorepoPointItem]
+    capability_thresholds: list[CapabilityThresholdItem]
+
+
+# ---------------------------------------------------------------------------
+# Experiments & Prior-Art
+# ---------------------------------------------------------------------------
+
+
+class ExperimentItem(_ApiModel):
+    experiment_id: str
+    short_code: str
+    title: str
+    axis: str
+    hypothesis: str
+    verdict: str
+    novelty_status: str
+    best_m_flop: float | None = None
+    best_m_wallclock: float | None = None
+    diagnosis: str | None = None
+    created_at: str
+
+
+class ExperimentListResponse(_ApiModel):
+    items: list[ExperimentItem]
+    total: int
+
+
+class ExperimentCreateRequest(_ApiModel):
+    title: str = Field(min_length=1)
+    axis: str = Field(min_length=1)
+    hypothesis: str = Field(min_length=1)
+    minimal_diff_summary: str | None = None
+    base_git_sha: str = "HEAD"
+    config_json: dict[str, Any] = Field(default_factory=dict)
+    short_code: str | None = None
+    idempotency_key: str | None = None
+    thread_id: str | None = None
+    parent_experiment_id: str | None = None
+    baseline_anchor_id: str | None = None
+    source_origin: Literal["autonomous", "human", "recipe_backfill", "hf_backfill"] = "human"
+    novelty_status: str = "novel"
+    closest_precedent_ids: list[str] = Field(default_factory=list)
+    prior_art_delta_summary: str | None = None
+    diff_categories: list[str] = Field(default_factory=list)
+    quantitative_prediction: dict[str, Any] = Field(default_factory=dict)
+    created_by: str = "human"
+
+
+class PriorArtCheckRequest(_ApiModel):
+    title: str = Field(min_length=1)
+    hypothesis: str = Field(min_length=1)
+    axis: str | None = None
+    diff_categories: list[str] = Field(default_factory=list)
+    config_diff: dict[str, Any] = Field(default_factory=dict)
+    top_k: int = Field(default=5, ge=0)
+    duplicate_cosine_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
+
+
+# ---------------------------------------------------------------------------
+# Runs & Telemetry
+# ---------------------------------------------------------------------------
+
+
+class RunItem(_ApiModel):
+    run_id: str
+    experiment_id: str
+    experiment_short_code: str | None = None
+    tier: str
+    status: str
+    exit_classification: str | None = None
+    schedule_phase: str
+    hardware_sku: str
+    runner_adapter: str
+    n_active_params: int
+    n_total_params: int
+    target_tokens: int
+    realized_tokens: int
+    direct_flops: float
+    all_in_flops: float
+    wallclock_gpu_hours: float
+    final_uncheatable_bpb: float | None = None
+    final_monorepo_pretrain_log_ppl: float | None = None
+    final_monorepo_eval_log_ppl: float | None = None
+    m_flop: float | None = None
+    m_wallclock: float | None = None
+    is_pareto_frontier: bool
+    checkpoint_uri: str | None = None
+    checkpoint_sha256: str | None = None
+    node_id: str | None = None
+    created_at: str
+    started_at: str | None = None
+    ended_at: str | None = None
+
+
+class RunListResponse(_ApiModel):
+    items: list[RunItem]
+    total: int
+
+
+class RunTelemetryResponse(_ApiModel):
+    run_id: str
+    step_metrics: list[dict[str, Any]]
+    resource_profiles: list[dict[str, Any]]
+    optimizer_metrics: list[dict[str, Any]]
+    weight_spectrum_metrics: list[dict[str, Any]]
+    precision_metrics: list[dict[str, Any]]
+    loss_anomalies: list[dict[str, Any]]
+
+
+# ---------------------------------------------------------------------------
+# Idea Inbox
+# ---------------------------------------------------------------------------
+
+
+class IdeaItem(_ApiModel):
+    idea_id: str
+    title: str
+    description: str
+    axis: str | None = None
+    source: str
+    priority: int
+    status: str
+    prior_art_report: dict[str, Any] = Field(default_factory=dict)
+    spawned_experiment_id: str | None = None
+    created_at: str
+    processed_at: str | None = None
+
+
+class IdeaListResponse(_ApiModel):
+    items: list[IdeaItem]
+
+
+class IdeaCreateRequest(_ApiModel):
+    title: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    axis: str | None = None
+    source: Literal[
+        "operator", "human", "headroom_engine", "archive_synthesis", "external_literature"
+    ] = "human"
+    priority: int = 50
+
+
+class IdeaPatchRequest(_ApiModel):
+    status: Literal["queued", "vetting", "accepted", "skipped_duplicate", "deferred"]
+
+
+# ---------------------------------------------------------------------------
+# Incidents
+# ---------------------------------------------------------------------------
+
+
+class IncidentItem(_ApiModel):
+    incident_id: str
+    short_code: str
+    title: str
+    category: str
+    severity: str
+    status: str
+    symptoms_summary: str
+    symptom_metrics_json: dict[str, Any] = Field(default_factory=dict)
+    exception_type: str | None = None
+    affected_components: list[str] = Field(default_factory=list)
+    hardware_skus: list[str] = Field(default_factory=list)
+    root_cause: str | None = None
+    resolution_summary: str | None = None
+    prevention_guard: str | None = None
+    fixed_in_git_sha: str | None = None
+    occurrence_count: int
+    first_seen_at: str
+    last_seen_at: str
+    resolved_at: str | None = None
+
+
+class IncidentListResponse(_ApiModel):
+    items: list[IncidentItem]
+
+
+class IncidentCreateRequest(_ApiModel):
+    title: str = Field(min_length=1)
+    category: str = "other"
+    symptoms_summary: str = Field(min_length=1)
+    severity: Literal["low", "medium", "high", "critical"] = "medium"
+    status: Literal[
+        "open", "investigating", "mitigated", "resolved", "wontfix", "regressed"
+    ] = "open"
+    short_code: str | None = None
+    symptom_metrics_json: dict[str, Any] = Field(default_factory=dict)
+    exception_type: str | None = None
+    error_signature_regex: str | None = None
+    hardware_skus: list[str] = Field(default_factory=list)
+    framework_backends: list[str] = Field(default_factory=list)
+    affected_components: list[str] = Field(default_factory=list)
+    first_seen_git_sha: str | None = None
+    investigation_notes: str | None = None
+    discovered_by: str = "human"
+
+
+class IncidentResolveRequest(_ApiModel):
+    root_cause: str = Field(min_length=1)
+    resolution_summary: str = Field(min_length=1)
+    fixed_in_git_sha: str | None = None
+    fix_patch_uri: str | None = None
+    verified_impact_json: dict[str, Any] = Field(default_factory=dict)
+    prevention_guard: str | None = None
+    resolved_by: str = "human"
+    status: Literal[
+        "open", "investigating", "mitigated", "resolved", "wontfix", "regressed"
+    ] = "resolved"
+
+
+class IncidentMatchItem(_ApiModel):
+    incident_id: str
+    short_code: str
+    title: str
+    category: str
+    severity: str
+    status: str
+    match_score: float
+    matched_by: list[str]
+    symptoms_summary: str
+    root_cause: str | None = None
+    resolution_summary: str | None = None
+    prevention_guard: str | None = None
+    occurrence_count: int
+
+
+class IncidentMatchRequest(_ApiModel):
+    metrics: dict[str, float | int | bool] = Field(default_factory=dict)
+    hardware_sku: str | None = None
+    limit: int = Field(default=5, ge=1, le=50)
+
+
+class IncidentMatchResponse(_ApiModel):
+    matches: list[IncidentMatchItem]
+
+
+# ---------------------------------------------------------------------------
+# Connectors & Model Providers
+# ---------------------------------------------------------------------------
+
+
+class LocalHostStats(_ApiModel):
+    cpu_count: int
+    ram_gb: float
+    free_disk_gb: float
+
+
+class ConnectorItem(_ApiModel):
+    node_id: str
+    connector_kind: str
+    dispatch_mode: str
+    hardware_sku: str
+    total_gpus: int
+    free_gpus: int
+    allowed_tiers: list[str]
+    health_status: str
+    weekly_quota_hours: float | None = None
+    weekly_quota_used_hours: float
+    session_expires_at: str | None = None
+    last_heartbeat_at: str
+
+
+class ConnectorsResponse(_ApiModel):
+    connectors: list[ConnectorItem]
+    local_host: LocalHostStats
+
+
+class ProviderStatusItem(_ApiModel):
+    provider_id: str
+    provider_kind: str
+    billing_mode: str
+    default_model: str
+    endpoint_or_command: str
+    assigned_roles: list[str]
+    status: str
+    quota_window_reset_at: str | None = None
+
+
+class ProvidersResponse(_ApiModel):
+    providers: list[ProviderStatusItem]
+    role_routing: dict[str, list[str]]
+
+
+# ---------------------------------------------------------------------------
+# Notebook Workbench
+# ---------------------------------------------------------------------------
+
+
+class NotebookCellInput(_ApiModel):
+    cell_type: Literal["code", "markdown"] = "code"
+    source: str
+
+
+class NotebookCellDetail(_ApiModel):
+    cell_index: int
+    cell_type: Literal["code", "markdown"]
+    source: str
+    execution_count: int | None = None
+    outputs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class NotebookItem(_ApiModel):
+    notebook_id: str
+    title: str
+    notebook_kind: str
+    kernel_target: str
+    notebook_uri: str
+    linked_experiment_id: str | None = None
+    linked_run_id: str | None = None
+    linked_thread_id: str | None = None
+    created_by: str
+    summary: str | None = None
+    last_executed_at: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class NotebookListResponse(_ApiModel):
+    items: list[NotebookItem]
+
+
+class NotebookCreateRequest(_ApiModel):
+    title: str = Field(min_length=1)
+    kernel_target: str = "local_jupyter"
+    experiment_id: str | None = None
+    run_id: str | None = None
+    thread_id: str | None = None
+    notebook_kind: Literal[
+        "workbench_analysis",
+        "meta_model_probe",
+        "colab_worker",
+        "kaggle_worker",
+        "human_audit",
+    ] = "workbench_analysis"
+    created_by: str = "human"
+    summary: str | None = None
+    cells: list[NotebookCellInput] | None = None
+
+
+class NotebookDetail(NotebookItem):
+    nbformat: int = 4
+    nbformat_minor: int = 5
+    cells: list[NotebookCellDetail] = Field(default_factory=list)
+
+
+class NotebookExecuteRequest(_ApiModel):
+    cell_index: int = Field(ge=0)
+    source: str | None = None
+    timeout_sec: float = Field(default=15.0, gt=0.0, le=120.0)
+
+
+class NotebookExecuteResult(_ApiModel):
+    notebook_id: str
+    cell_index: int
+    stdout: str
+    stderr: str
+    returncode: int
+    elapsed_ms: float
+    outputs: list[dict[str, Any]]
+
+
+class GatewayStatusResponse(_ApiModel):
+    enabled: bool
+    gateway_url: str
+    reachable: bool
+    detail: str
+
+
+# ---------------------------------------------------------------------------
+# Sealed Audit (HUMAN_ADMIN ONLY)
+# ---------------------------------------------------------------------------
+
+
+class SealedEvalItem(_ApiModel):
+    audit_id: str
+    run_id: str
+    step: int
+    sealed_suite_id: str
+    eval_harness_sha: str
+    trigger_reason: str
+    bpb: float
+    log_ppl: float | None = None
+    dev_vs_sealed_gap_bpb: float | None = None
+    evaluated_at: str
+
+
+class SealedEvalListResponse(_ApiModel):
+    items: list[SealedEvalItem]
+
+
+class DivergenceAlertItem(_ApiModel):
+    alert_id: str
+    run_id: str
+    sealed_suite_id: str
+    dev_bpb: float
+    sealed_bpb: float
+    gap_delta_bpb: float
+    severity: str
+    acknowledged: bool
+    created_at: str
+
+
+class DivergenceAlertListResponse(_ApiModel):
+    items: list[DivergenceAlertItem]
+
+
+# ---------------------------------------------------------------------------
+# Ephemeral Worker Relay (/api/relay/*)
+# ---------------------------------------------------------------------------
+
+
+class RelayRegisterRequest(_ApiModel):
+    worker_id: str = Field(min_length=1)
+    connector_kind: str = Field(min_length=1)
+    hardware_sku: str = "ephemeral-gpu"
+    total_gpus: int = Field(default=1, ge=1)
+    free_gpus: int | None = Field(default=None, ge=0)
+    allowed_tiers: list[str] | None = None
+    requested_hours: float | None = Field(default=None, ge=0.0)
+    weekly_quota_hours: float | None = Field(default=None, ge=0.0)
+    weekly_quota_used_hours: float | None = Field(default=None, ge=0.0)
+    session_ttl_sec: int | None = Field(default=None, gt=0)
+
+
+class RelayRegisterResponse(_ApiModel):
+    worker_id: str
+    connector_kind: str
+    token: str
+    expires_at: str
+    scopes: list[str]
+
+
+class RelayPollRequest(_ApiModel):
+    allowed_tiers: list[str] | None = None
+
+
+class RelayJobItem(_ApiModel):
+    run_id: str
+    experiment_id: str
+    tier: str
+    config_json: dict[str, Any]
+
+
+class RelayPollResponse(_ApiModel):
+    assigned: bool
+    job: RelayJobItem | None = None
+
+
+class RelayTelemetryRequest(_ApiModel):
+    table_name: str = Field(min_length=1)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class RelayTelemetryResponse(_ApiModel):
+    accepted_rows: int
+    table_name: str
+
+
+class RelayCheckpointRequest(_ApiModel):
+    step: int = Field(ge=0)
+    payload_base64: str
+    retention_policy: Literal["ephemeral", "milestone", "frontier_permanent"] = "ephemeral"
+
+
+class RelayCheckpointResponse(_ApiModel):
+    artifact_key: str
+    sha256: str
+    size_bytes: int
+
+
+class RelayHandoffRequest(_ApiModel):
+    resume_step: int = Field(ge=0)
+    reason: str = "preempted"
+
+
+class RelayHandoffResponse(_ApiModel):
+    run_id: str
+    status: Literal["preempted"] = "preempted"
+    resume_step: int

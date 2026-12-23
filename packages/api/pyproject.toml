@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reishi-api"
+version = "0.1.0"
+description = "Thin FastAPI REST/SSE backend, ephemeral worker relay, and notebook gateway for ReiShI"
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "reishi-storage",
+    "reishi-sdk",
+    "reishi-eval",
+    "reishi-corpus",
+    "reishi-connectors",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+    "psutil>=6.1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reishi"]

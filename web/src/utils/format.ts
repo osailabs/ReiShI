@@ -1,0 +1,260 @@
+import type {
+  ExternalModelPoint,
+  FrontierAnchor,
+  FrontierInternalSeries,
+  FrontierXAxis,
+} from '../api/types';
+
+export function formatSci(value: number | null | undefined, digits = 2): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  if (value === 0) return '0';
+  const abs = Math.abs(value);
+  if (abs >= 1e6 || abs < 1e-3) {
+    return value.toExponential(digits);
+  }
+  if (abs >= 1000) {
+    return value.toLocaleString(undefined, { maximumFractionDigits: 1 });
+  }
+  return value.toFixed(digits);
+}
+
+export function formatXValue(value: number | null | undefined, xAxis: FrontierXAxis): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  if (xAxis === 'wallclock') {
+    return `${value < 10 ? value.toFixed(2) : value.toFixed(1)} GPU-h`;
+  }
+  return `${formatSci(value, 2)} FLOPs`;
+}
+
+export function formatBpb(value: number | null | undefined, digits = 4): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return value.toFixed(digits);
+}
+
+export function formatMultiplier(value: number | null | undefined, digits = 2): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return `${value.toFixed(digits)}×`;
+}
+
+export function formatPercent(value: number | null | undefined, digits = 1): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return `${value.toFixed(digits)}%`;
+}
+
+export function formatTimestamp(ts: string | null | undefined): string {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts;
+  return d.toISOString().replace('T', ' ').slice(0, 19);
+}
+
+export function formatShortDate(ts: string | null | undefined): string {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts;
+  return d.toISOString().slice(0, 10);
+}
+
+export function toNumeric(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function firstFinite(values: (number | undefined)[]): number | undefined {
+  return values.find((v): v is number => v !== undefined && Number.isFinite(v));
+}
+
+/**
+ * Evaluate anchor scaling curve `bpb(x)` if `curve_fit_params` specifies standard power-law parameters:
+ *   - { scale_a | a | A, alpha, irreducible_e | e | E | c } -> e + a * x^(-alpha)
+ *   - { scale, exponent, offset } -> offset + scale * x^exponent
+ *   - { slope, intercept } -> intercept + slope * log10(x)
+ */
+export function evaluateAnchorCurve(
+  params: Record<string, number> | undefined | null,
+  x: number,
+): number | null {
+  if (!params || !Number.isFinite(x) || x <= 0) return null;
+  const aVal = firstFinite([params.scale_a, params.a, params.A]);
+  const eVal = firstFinite([params.irreducible_e, params.e, params.E, params.c]) ?? 0;
+  const alphaVal = params.alpha;
+  if (aVal !== undefined && Number.isFinite(alphaVal)) {
+    return eVal + aVal * Math.pow(x, -Math.abs(alphaVal));
+  }
+  const { slope, intercept, scale, exponent, offset } = params;
+  if (Number.isFinite(scale) && Number.isFinite(exponent)) {
+    const base = Number.isFinite(offset) ? offset : 0;
+    return base + scale * Math.pow(x, exponent);
+  }
+  if (Number.isFinite(slope) && Number.isFinite(intercept)) {
+    return intercept + slope * Math.log10(x);
+  }
+  return null;
+}
+
+/**
+ * Invert anchor curve to find required X for target BPB, when valid parameters exist.
+ */
+export function invertAnchorCurve(
+  params: Record<string, number> | undefined | null,
+  targetBpb: number,
+): number | null {
+  if (!params || !Number.isFinite(targetBpb)) return null;
+  const aVal = firstFinite([params.scale_a, params.a, params.A]);
+  const eVal = firstFinite([params.irreducible_e, params.e, params.E, params.c]) ?? 0;
+  const alphaVal = params.alpha;
+  if (aVal !== undefined && Number.isFinite(alphaVal) && alphaVal !== 0) {
+    const diff = targetBpb - eVal;
+    if (diff > 0 && aVal > 0) {
+      return Math.pow(diff / aVal, -1 / Math.abs(alphaVal));
+    }
+    return null;
+  }
+  const { slope, intercept, scale, exponent, offset } = params;
+  if (Number.isFinite(scale) && Number.isFinite(exponent) && exponent !== 0) {
+    const base = Number.isFinite(offset) ? offset : 0;
+    const diff = targetBpb - base;
+    if (diff > 0 && scale > 0) {
+      return Math.pow(diff / scale, 1 / exponent);
+    }
+    return null;
+  }
+  if (Number.isFinite(slope) && Number.isFinite(intercept) && slope !== 0) {
+    return Math.pow(10, (targetBpb - intercept) / slope);
+  }
+  return null;
+}
+
+/**
+ * Log-linear interpolation of X where a trajectory crosses `targetBpb`.
+ */
+export function interpolateCrossX(
+  points: { x: number; bpb: number }[],
+  targetBpb: number,
+): number | null {
+  const valid = points
+    .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb))
+    .sort((a, b) => a.x - b.x);
+  if (valid.length === 0) return null;
+
+  for (let i = 0; i < valid.length - 1; i += 1) {
+    const p1 = valid[i];
+    const p2 = valid[i + 1];
+    const minB = Math.min(p1.bpb, p2.bpb);
+    const maxB = Math.max(p1.bpb, p2.bpb);
+    if (targetBpb >= minB && targetBpb <= maxB && p1.bpb !== p2.bpb) {
+      const t = (targetBpb - p1.bpb) / (p2.bpb - p1.bpb);
+      const logX = Math.log10(p1.x) + t * (Math.log10(p2.x) - Math.log10(p1.x));
+      return Math.pow(10, logX);
+    }
+  }
+  return null;
+}
+
+export interface IsoLossCrosshairResult {
+  targetBpb: number;
+  bestInternalRunId: string | null;
+  bestInternalLabel: string | null;
+  bestInternalX: number | null;
+  anchorX: number | null;
+  effectiveMultiplierVsAnchor: number | null;
+  nearestExternal: {
+    modelName: string;
+    organization: string;
+    x: number;
+    bpb: number;
+    multiplierVsBest: number | null;
+  } | null;
+}
+
+export function computeIsoLossCrosshair(
+  targetBpb: number,
+  internalSeries: FrontierInternalSeries[],
+  anchor: FrontierAnchor | null,
+  externalModels: ExternalModelPoint[],
+  xAxis: FrontierXAxis,
+): IsoLossCrosshairResult {
+  let bestInternalX: number | null = null;
+  let bestInternalRunId: string | null = null;
+  let bestInternalLabel: string | null = null;
+
+  for (const series of internalSeries) {
+    const crossX = interpolateCrossX(series.points, targetBpb);
+    if (crossX !== null && (bestInternalX === null || crossX < bestInternalX)) {
+      bestInternalX = crossX;
+      bestInternalRunId = series.run_id;
+      bestInternalLabel = series.experiment_short_code
+        ? `${series.experiment_short_code} (${series.run_id})`
+        : series.run_id;
+    }
+  }
+
+  let anchorX: number | null = null;
+  if (anchor) {
+    anchorX = invertAnchorCurve(anchor.curve_fit_params, targetBpb);
+  }
+  const effectiveMultiplierVsAnchor =
+    bestInternalX !== null && anchorX !== null && bestInternalX > 0
+      ? anchorX / bestInternalX
+      : null;
+
+  let nearestExternal: IsoLossCrosshairResult['nearestExternal'] = null;
+  if (xAxis !== 'wallclock') {
+    let bestDiff = Infinity;
+    for (const model of externalModels) {
+      if (model.bpb === null || !Number.isFinite(model.bpb) || model.pretrain_flops <= 0) continue;
+      const diff = Math.abs(model.bpb - targetBpb);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        nearestExternal = {
+          modelName: model.model_name,
+          organization: model.organization,
+          x: model.pretrain_flops,
+          bpb: model.bpb,
+          multiplierVsBest:
+            bestInternalX !== null && bestInternalX > 0
+              ? model.pretrain_flops / bestInternalX
+              : null,
+        };
+      }
+    }
+  }
+
+  return {
+    targetBpb,
+    bestInternalRunId,
+    bestInternalLabel,
+    bestInternalX,
+    anchorX,
+    effectiveMultiplierVsAnchor,
+    nearestExternal,
+  };
+}
+
+export function extractAnchorCurvePoints(
+  anchor: FrontierAnchor | null,
+  xValues: number[],
+  samples = 48,
+): [number, number][] {
+  if (!anchor) return [];
+  const valid = xValues.filter((v) => Number.isFinite(v) && v > 0);
+  if (valid.length === 0) return [];
+  const minLog = Math.log10(Math.min(...valid));
+  const maxLog = Math.log10(Math.max(...valid));
+  const span = maxLog - minLog;
+  const start = span > 0 ? minLog - span * 0.05 : minLog - 0.5;
+  const end = span > 0 ? maxLog + span * 0.05 : maxLog + 0.5;
+  const pts: [number, number][] = [];
+  for (let i = 0; i <= samples; i += 1) {
+    const x = Math.pow(10, start + (i / samples) * (end - start));
+    const y = evaluateAnchorCurve(anchor.curve_fit_params, x);
+    if (y !== null && Number.isFinite(y) && y > 0 && y < 10) {
+      pts.push([x, y]);
+    }
+  }
+  return pts;
+}

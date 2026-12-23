@@ -9,8 +9,14 @@ description = "Cross-OS command-line interface for ReiShI"
 requires-python = ">=3.12"
 dependencies = [
     "reishi-common",
+    "reishi-storage",
+    "reishi-connectors",
+    "reishi-orchestrator",
+    "reishi-mcp",
+    "reishi-api",
     "typer>=0.15.0",
     "psutil>=6.1.0",
+    "uvicorn>=0.34.0",
 ]
 
 [project.scripts]

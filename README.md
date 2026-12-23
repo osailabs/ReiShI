@@ -61,15 +61,16 @@ ReiShI/
 │   ├── eval/                            # Layer 2 (Implemented): BPB/monorepo metrics, proxies, contamination guard, pretrain-eval adapter, sealed_audit worker
 │   ├── corpus/                          # Layer 2 (Implemented): dedup/tokenizer/packing analytics, flywheel collapse guard, bad-batch forensics
 │   ├── connectors/                      # Layer 2 (Implemented): model1-recipe scanner, HF Hub, ACP/local LLM router, worker leases
-│   ├── orchestrator/                    # Layer 3 (Implemented core): RunnerAdapter, bare-metal adapter, Pre-Flight/Three-Zone gate, budgets, reaper, scoring
-│   ├── cli/                             # Layer 4 (Implemented): `reishi init`, `doctor`, `check`
-│   ├── mcp/                             # (Next — Wave 3) Progressive-disclosure MCP server & server-side chart renderer
-│   └── api/                             # (Next — Wave 3) FastAPI REST/SSE backend, ephemeral worker relay & notebook gateway
-├── notebooks/                           # (Planned) 1-click Colab/Kaggle worker & research workbench notebooks
+│   ├── orchestrator/                    # Layer 3 (Implemented): RunnerAdapter, bare-metal, Pre-Flight, budgets, reaper, scoring, Headroom, T0_kernel_bench, Promotion, ReishiDaemon
+│   ├── mcp/                             # Layer 3 (Implemented): MCP v2 server (33 Layer 0-3 tools) & headless Matplotlib PNG chart renderer
+│   ├── api/                             # Layer 3 (Implemented): FastAPI REST/SSE backend, sealed_audit admin guard, Colab/Kaggle relay & notebook workbench
+│   └── cli/                             # Layer 4 (Implemented): `reishi init`, `doctor`, `check`, `ingest`, `serve`, `mcp`, `daemon`
+├── notebooks/                           # 1-click Colab/Kaggle ephemeral pull-worker & standalone research workbench `.ipynb` templates
+├── infra/                               # Self-hosted Postgres (`pgvector`) + MinIO + Tailscale Compose stack (`docker-compose.tailnet.yml`)
 ├── tools/
 │   └── check_layering.py                # Enforces bottom-up package DAG, dep isolation & cross-OS hygiene
-├── tests/                               # Cross-OS CPU unit & integration tests
-└── web/                                 # (Planned) Vite + React + TS + ECharts Dual Centerpiece UI
+├── tests/                               # Cross-OS CPU unit & full-stack integration tests
+└── web/                                 # Vite + React + TypeScript + Tailwind + ECharts Dual Centerpiece Web SPA
 ```
 
 ---
@@ -77,10 +78,22 @@ ReiShI/
 ## Quickstart (Linux, macOS & Windows)
 
 ```bash
+# 1. Install Python workspace & verify
 uv sync --extra dev
 uv run reishi init --mode local
 uv run reishi doctor
 uv run reishi check
+
+# 2. Optional warm-start backfill from local model1-recipe & Hugging Face OSAILABS
+uv run reishi ingest
+
+# 3. Build the Web SPA (optional, served automatically by `reishi serve`)
+cd web && npm install && npm run build && cd ..
+
+# 4. Run Dashboard + API, MCP Server, or Orchestrator Daemon
+uv run reishi serve --port 8080          # http://127.0.0.1:8080 (add --admin for human sealed_audit)
+uv run reishi mcp --transport stdio      # or --transport streamable-http --port 8765
+uv run reishi daemon --once              # or continuous background watchdog loop
 ```
 
 ---

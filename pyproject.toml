@@ -13,6 +13,8 @@ dependencies = [
     "reishi-corpus",
     "reishi-connectors",
     "reishi-orchestrator",
+    "reishi-mcp",
+    "reishi-api",
     "reishi-cli",
 ]
 
@@ -23,6 +25,8 @@ dev = [
     "mypy>=1.14.0",
     "types-psutil>=6.1.0",
     "pyarrow-stubs>=19.0",
+    "pyyaml>=6.0.2",
+    "types-PyYAML>=6.0.12",
 ]
 
 [tool.uv.workspace]
@@ -34,6 +38,8 @@ members = [
     "packages/corpus",
     "packages/connectors",
     "packages/orchestrator",
+    "packages/mcp",
+    "packages/api",
     "packages/cli",
 ]
 
@@ -45,11 +51,14 @@ reishi-eval = { workspace = true }
 reishi-corpus = { workspace = true }
 reishi-connectors = { workspace = true }
 reishi-orchestrator = { workspace = true }
+reishi-mcp = { workspace = true }
+reishi-api = { workspace = true }
 reishi-cli = { workspace = true }
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+extend-exclude = ["web/node_modules", "web/dist"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
@@ -72,6 +81,8 @@ mypy_path = [
     "packages/corpus/src",
     "packages/connectors/src",
     "packages/orchestrator/src",
+    "packages/mcp/src",
+    "packages/api/src",
     "packages/cli/src",
 ]
 

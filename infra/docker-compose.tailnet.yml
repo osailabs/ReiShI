@@ -1,0 +1,84 @@
+# ReiShI Self-Hosted Data Plane Stack (Postgres + pgvector, MinIO, optional Tailscale sidecar)
+#
+# Usage:
+#   cp infra/.env.tailnet.example infra/.env.tailnet
+#   # Edit infra/.env.tailnet with strong generated passwords & optional TS_AUTHKEY
+#   docker compose --env-file infra/.env.tailnet -f infra/docker-compose.tailnet.yml up -d
+#   # With Tailscale sidecar profile:
+#   docker compose --env-file infra/.env.tailnet -f infra/docker-compose.tailnet.yml --profile tailnet up -d
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${REISHI_PG_USER:?REISHI_PG_USER is required}
+      POSTGRES_PASSWORD: ${REISHI_PG_PASSWORD:?REISHI_PG_PASSWORD is required}
+      POSTGRES_DB: ${REISHI_PG_DB:-reishi}
+    ports:
+      - "${REISHI_BIND_IP:-127.0.0.1}:5432:5432"
+    volumes:
+      - reishi_pg_data:/var/lib/postgresql/data
+      - ../schemas/postgres/001_research_archive.sql:/docker-entrypoint-initdb.d/001_research_archive.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${REISHI_S3_ACCESS_KEY:?REISHI_S3_ACCESS_KEY is required}
+      MINIO_ROOT_PASSWORD: ${REISHI_S3_SECRET_KEY:?REISHI_S3_SECRET_KEY is required}
+    ports:
+      - "${REISHI_BIND_IP:-127.0.0.1}:9000:9000"
+      - "${REISHI_BIND_IP:-127.0.0.1}:9001:9001"
+    volumes:
+      - reishi_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${REISHI_S3_ACCESS_KEY:?REISHI_S3_ACCESS_KEY is required}
+      MINIO_ROOT_PASSWORD: ${REISHI_S3_SECRET_KEY:?REISHI_S3_SECRET_KEY is required}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing local/reishi-telemetry
+        mc mb --ignore-existing local/reishi-artifacts
+    restart: "no"
+
+  tailscale:
+    image: tailscale/tailscale:latest
+    profiles: ["tailnet"]
+    restart: unless-stopped
+    hostname: ${TS_HOSTNAME:-reishi-data-plane}
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:?TS_AUTHKEY is required}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+    volumes:
+      - reishi_ts_state:/var/lib/tailscale
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+
+volumes:
+  reishi_pg_data:
+  reishi_minio_data:
+  reishi_ts_state:

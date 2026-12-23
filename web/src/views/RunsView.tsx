@@ -1,0 +1,589 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { EChartsCoreOption } from 'echarts';
+import { Activity, AlertOctagon, Cpu } from 'lucide-react';
+import { reishiApi } from '../api/client';
+import {
+  RUN_STATUS_OPTIONS,
+  type RunItem,
+  type RunTelemetryResponse,
+} from '../api/types';
+import { EChart } from '../components/EChart';
+import { EmptyState } from '../components/EmptyState';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { Badge, RunStatusBadge } from '../components/StatusBadges';
+import {
+  formatBpb,
+  formatMultiplier,
+  formatSci,
+  toNumeric,
+} from '../utils/format';
+
+interface RunsViewProps {
+  refreshToken: number;
+}
+
+function renderCellValue(val: unknown): string {
+  if (val === null || val === undefined) return '—';
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return '—';
+    if (Math.abs(val) >= 1e5 || (val !== 0 && Math.abs(val) < 1e-3)) return val.toExponential(2);
+    return Number.isInteger(val) ? String(val) : val.toFixed(4);
+  }
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  if (typeof val === 'object') return JSON.stringify(val);
+  return String(val);
+}
+
+function CompactTelemetryTable({
+  title,
+  rows,
+  preferredColumns,
+  emptyMessage,
+}: {
+  title: string;
+  rows: Record<string, unknown>[];
+  preferredColumns: string[];
+  emptyMessage: string;
+}) {
+  const columns = useMemo(() => {
+    if (rows.length === 0) return [];
+    const present = preferredColumns.filter((col) => rows.some((r) => col in r));
+    if (present.length > 0) return present;
+    return Object.keys(rows[0]).slice(0, 8);
+  }, [rows, preferredColumns]);
+
+  return (
+    <div className="telemetry-panel overflow-hidden">
+      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-2.5">
+        <h3 className="text-xs font-semibold text-slate-200">{title}</h3>
+        <span className="font-mono text-[10px] text-slate-500">{rows.length} rows</span>
+      </div>
+      {rows.length === 0 ? (
+        <div className="px-4 py-6 text-center text-xs text-slate-500">{emptyMessage}</div>
+      ) : (
+        <div className="max-h-60 overflow-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="sticky top-0 border-b border-slate-800 bg-obsidian-950 font-mono text-[10px] uppercase text-slate-400">
+              <tr>
+                {columns.map((col) => (
+                  <th key={col} className="px-3 py-2 whitespace-nowrap">
+                    {col}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60 font-mono text-[11px] tabular-nums">
+              {rows.slice(0, 30).map((row, idx) => (
+                <tr key={idx} className="hover:bg-obsidian-850/60">
+                  {columns.map((col) => (
+                    <td key={col} className="px-3 py-1.5 text-slate-300 whitespace-nowrap">
+                      {renderCellValue(row[col])}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function RunsView({ refreshToken }: RunsViewProps) {
+  const [runs, setRuns] = useState<RunItem[]>([]);
+  const [totalRuns, setTotalRuns] = useState(0);
+  const [statusFilter, setStatusFilter] = useState('');
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [telemetry, setTelemetry] = useState<RunTelemetryResponse | null>(null);
+  const [runsLoading, setRunsLoading] = useState(true);
+  const [telemetryLoading, setTelemetryLoading] = useState(false);
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
+
+  const fetchRuns = useCallback(async () => {
+    setRunsLoading(true);
+    setRunsError(null);
+    try {
+      const res = await reishiApi.getRuns({
+        status: statusFilter || undefined,
+        limit: 50,
+      });
+      setRuns(res.items);
+      setTotalRuns(res.total);
+      setSelectedRunId((prev) => {
+        if (prev && res.items.some((r) => r.run_id === prev)) return prev;
+        return res.items[0]?.run_id ?? null;
+      });
+    } catch (err) {
+      setRunsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunsLoading(false);
+    }
+  }, [statusFilter]);
+
+  useEffect(() => {
+    void fetchRuns();
+  }, [fetchRuns, refreshToken]);
+
+  const fetchTelemetry = useCallback(async (runId: string) => {
+    setTelemetryLoading(true);
+    setTelemetryError(null);
+    try {
+      const res = await reishiApi.getRunTelemetry(runId, 500);
+      setTelemetry(res);
+    } catch (err) {
+      setTelemetryError(err instanceof Error ? err.message : String(err));
+      setTelemetry(null);
+    } finally {
+      setTelemetryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedRunId) {
+      setTelemetry(null);
+      return;
+    }
+    void fetchTelemetry(selectedRunId);
+  }, [selectedRunId, fetchTelemetry, refreshToken]);
+
+  const selectedRun = useMemo(
+    () => runs.find((r) => r.run_id === selectedRunId) ?? null,
+    [runs, selectedRunId],
+  );
+
+  const stepChartOption = useMemo<EChartsCoreOption>(() => {
+    const rows = telemetry?.step_metrics ?? [];
+    if (rows.length === 0) return {};
+    const sorted = [...rows].sort(
+      (a, b) => (toNumeric(a.step) ?? 0) - (toNumeric(b.step) ?? 0),
+    );
+    const steps = sorted.map((r) => String(r.step ?? ''));
+    const series: Record<string, unknown>[] = [];
+
+    const trainBpb = sorted.map((r) => toNumeric(r.train_bpb));
+    if (trainBpb.some((v) => v !== null)) {
+      series.push({
+        name: 'train_bpb',
+        type: 'line',
+        data: trainBpb,
+        smooth: false,
+        showSymbol: sorted.length <= 20,
+        lineStyle: { color: '#22d3ee', width: 2 },
+        itemStyle: { color: '#22d3ee' },
+      });
+    }
+
+    const valBpb = sorted.map((r) => toNumeric(r.val_bpb_overall));
+    if (valBpb.some((v) => v !== null)) {
+      series.push({
+        name: 'val_bpb_overall',
+        type: 'line',
+        data: valBpb,
+        connectNulls: true,
+        symbolSize: 6,
+        lineStyle: { color: '#34d399', width: 2.2 },
+        itemStyle: { color: '#34d399' },
+      });
+    }
+
+    const trainLoss = sorted.map((r) => toNumeric(r.train_loss));
+    if (trainLoss.some((v) => v !== null)) {
+      series.push({
+        name: 'train_loss',
+        type: 'line',
+        yAxisIndex: 1,
+        data: trainLoss,
+        showSymbol: false,
+        lineStyle: { color: '#a78bfa', width: 1.5, type: 'dashed' },
+        itemStyle: { color: '#a78bfa' },
+      });
+    }
+
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#0b1018',
+        borderColor: '#334155',
+        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
+      },
+      legend: { bottom: 0, textStyle: { color: '#94a3b8', fontSize: 11 } },
+      grid: { top: 24, left: 54, right: 54, bottom: 48 },
+      xAxis: {
+        type: 'category',
+        data: steps,
+        name: 'Step',
+        axisLine: { lineStyle: { color: '#334155' } },
+        axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+      },
+      yAxis: [
+        {
+          type: 'value',
+          name: 'BPB',
+          scale: true,
+          axisLine: { lineStyle: { color: '#334155' } },
+          splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+          axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+        },
+        {
+          type: 'value',
+          name: 'Loss',
+          scale: true,
+          axisLine: { lineStyle: { color: '#334155' } },
+          splitLine: { show: false },
+          axisLabel: { color: '#a78bfa', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+        },
+      ],
+      series,
+    };
+  }, [telemetry]);
+
+  const resourceChartOption = useMemo<EChartsCoreOption>(() => {
+    const rows = telemetry?.resource_profiles ?? [];
+    if (rows.length === 0) return {};
+    const sorted = [...rows].sort(
+      (a, b) => (toNumeric(a.step) ?? 0) - (toNumeric(b.step) ?? 0),
+    );
+    const steps = sorted.map((r) => String(r.step ?? ''));
+
+    const smUtil = sorted.map((r) => toNumeric(r.gpu_sm_util_pct));
+    const mfuPct = sorted.map((r) => {
+      const pct = toNumeric(r.mfu_pct);
+      if (pct !== null) return pct;
+      const frac = toNumeric(r.mfu);
+      return frac !== null ? (frac <= 1 ? frac * 100 : frac) : null;
+    });
+    const hbmAlloc = sorted.map((r) => toNumeric(r.hbm_alloc_gb));
+    const stepTimeMs = sorted.map((r) => toNumeric(r.step_time_ms));
+
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#0b1018',
+        borderColor: '#334155',
+        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
+      },
+      legend: { bottom: 0, textStyle: { color: '#94a3b8', fontSize: 11 } },
+      grid: { top: 24, left: 54, right: 58, bottom: 48 },
+      xAxis: {
+        type: 'category',
+        data: steps,
+        name: 'Step',
+        axisLine: { lineStyle: { color: '#334155' } },
+        axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+      },
+      yAxis: [
+        {
+          type: 'value',
+          name: '%',
+          min: 0,
+          max: 100,
+          axisLine: { lineStyle: { color: '#334155' } },
+          splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+          axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+        },
+        {
+          type: 'value',
+          name: 'GB / ms',
+          scale: true,
+          axisLine: { lineStyle: { color: '#334155' } },
+          splitLine: { show: false },
+          axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+        },
+      ],
+      series: [
+        {
+          name: 'gpu_sm_util_pct',
+          type: 'line',
+          data: smUtil,
+          showSymbol: false,
+          lineStyle: { color: '#22d3ee', width: 2 },
+          itemStyle: { color: '#22d3ee' },
+        },
+        {
+          name: 'mfu_pct',
+          type: 'line',
+          data: mfuPct,
+          showSymbol: false,
+          lineStyle: { color: '#34d399', width: 2 },
+          itemStyle: { color: '#34d399' },
+        },
+        {
+          name: 'hbm_alloc_gb',
+          type: 'line',
+          yAxisIndex: 1,
+          data: hbmAlloc,
+          showSymbol: false,
+          lineStyle: { color: '#f59e0b', width: 1.8 },
+          itemStyle: { color: '#f59e0b' },
+        },
+        {
+          name: 'step_time_ms',
+          type: 'line',
+          yAxisIndex: 1,
+          data: stepTimeMs,
+          showSymbol: false,
+          lineStyle: { color: '#fb7185', width: 1.5, type: 'dashed' },
+          itemStyle: { color: '#fb7185' },
+        },
+      ],
+    };
+  }, [telemetry]);
+
+  return (
+    <div className="space-y-5">
+      {runsError && <ErrorBanner message={runsError} onRetry={fetchRuns} />}
+
+      {runsLoading && runs.length === 0 ? (
+        <div className="telemetry-panel flex h-64 items-center justify-center font-mono text-xs text-slate-400">
+          Loading runs…
+        </div>
+      ) : runs.length === 0 ? (
+        <EmptyState
+          icon={<Activity className="h-5 w-5" />}
+          title="No Training Runs Found"
+          description="No runs match this filter yet. Launch or ingest a training run to inspect step-level loss/BPB trajectories, GPU utilization, optimizer diagnostics, and loss anomalies."
+          commandHint="reishi ingest --help"
+        />
+      ) : (
+        <div className="grid gap-5 xl:grid-cols-12">
+          {/* Run Selector Sidebar */}
+          <div className="telemetry-panel flex flex-col overflow-hidden xl:col-span-3">
+            <div className="space-y-2 border-b border-slate-800 p-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-slate-100">Runs ({totalRuns})</h2>
+              </div>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                aria-label="Filter runs by status"
+                className="telemetry-input w-full font-mono text-xs"
+              >
+                <option value="">All statuses</option>
+                {RUN_STATUS_OPTIONS.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="max-h-[700px] divide-y divide-slate-800/70 overflow-y-auto">
+              {runs.map((run) => {
+                const active = run.run_id === selectedRunId;
+                return (
+                  <button
+                    key={run.run_id}
+                    type="button"
+                    onClick={() => setSelectedRunId(run.run_id)}
+                    className={`w-full px-3.5 py-3 text-left transition ${
+                      active
+                        ? 'border-l-2 border-cyan-400 bg-cyan-500/10'
+                        : 'hover:bg-obsidian-850/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-xs font-semibold text-slate-100">
+                        {run.run_id}
+                      </span>
+                      <RunStatusBadge status={run.status} />
+                    </div>
+                    {run.experiment_short_code && (
+                      <div className="mt-1 truncate text-[11px] text-cyan-300">
+                        {run.experiment_short_code}
+                        {run.experiment_title ? ` · ${run.experiment_title}` : ''}
+                      </div>
+                    )}
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      <Badge tone="slate">{run.tier}</Badge>
+                      <Badge tone="blue">{run.hardware_sku}</Badge>
+                      {run.is_pareto_frontier && <Badge tone="emerald">pareto</Badge>}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Telemetry Detail Panel */}
+          <div className="space-y-5 xl:col-span-9">
+            {selectedRun && (
+              <div className="telemetry-panel flex flex-wrap items-center justify-between gap-3 p-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-mono text-sm font-bold text-slate-100">
+                      {selectedRun.run_id}
+                    </h2>
+                    <RunStatusBadge status={selectedRun.status} />
+                    <Badge tone="slate">{selectedRun.tier}</Badge>
+                    <Badge tone="blue">{selectedRun.hardware_sku}</Badge>
+                  </div>
+                  {selectedRun.experiment_title && (
+                    <p className="mt-1 text-xs text-slate-400">
+                      {selectedRun.experiment_short_code} — {selectedRun.experiment_title}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums">
+                  <div>
+                    <div className="text-[10px] text-slate-500">BPB</div>
+                    <div className="text-cyan-300">
+                      {formatBpb(toNumeric(selectedRun.final_uncheatable_bpb))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">M_FLOP</div>
+                    <div className="text-emerald-300">
+                      {formatMultiplier(toNumeric(selectedRun.m_flop))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">M_wall</div>
+                    <div className="text-sky-300">
+                      {formatMultiplier(toNumeric(selectedRun.m_wallclock))}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Direct FLOPs</div>
+                    <div className="text-slate-200">
+                      {formatSci(toNumeric(selectedRun.direct_flops), 2)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {telemetryError && (
+              <ErrorBanner
+                title="Telemetry Load Failed"
+                message={telemetryError}
+                onRetry={selectedRunId ? () => fetchTelemetry(selectedRunId) : undefined}
+              />
+            )}
+
+            {telemetryLoading ? (
+              <div className="telemetry-panel flex h-64 items-center justify-center font-mono text-xs text-slate-400">
+                Loading run telemetry…
+              </div>
+            ) : telemetry ? (
+              <>
+                <div className="grid gap-5 lg:grid-cols-2">
+                  <div className="telemetry-panel p-4">
+                    <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-slate-200">
+                      <Activity className="h-4 w-4 text-cyan-400" />
+                      Step Loss / BPB Trajectory
+                    </div>
+                    {telemetry.step_metrics.length === 0 ? (
+                      <div className="flex h-60 items-center justify-center text-xs text-slate-500">
+                        No step_metrics emitted for this run yet.
+                      </div>
+                    ) : (
+                      <EChart
+                        option={stepChartOption}
+                        height={280}
+                        ariaLabel={`Step loss and BPB chart for ${telemetry.run_id}`}
+                        testId="run-step-chart"
+                      />
+                    )}
+                  </div>
+
+                  <div className="telemetry-panel p-4">
+                    <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-slate-200">
+                      <Cpu className="h-4 w-4 text-emerald-400" />
+                      Continuous Resource Timeline
+                    </div>
+                    {telemetry.resource_profiles.length === 0 ? (
+                      <div className="flex h-60 items-center justify-center text-xs text-slate-500">
+                        No resource_profiles emitted for this run yet.
+                      </div>
+                    ) : (
+                      <EChart
+                        option={resourceChartOption}
+                        height={280}
+                        ariaLabel={`Resource timeline chart for ${telemetry.run_id}`}
+                        testId="run-resource-chart"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {telemetry.loss_anomalies.length > 0 && (
+                  <div className="rounded-xl border border-rose-500/40 bg-rose-950/20 p-3 text-xs text-rose-200">
+                    <div className="flex items-center gap-2 font-semibold">
+                      <AlertOctagon className="h-4 w-4 text-rose-400" />
+                      {telemetry.loss_anomalies.length} Loss Anomal
+                      {telemetry.loss_anomalies.length === 1 ? 'y' : 'ies'} Detected
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid gap-5 lg:grid-cols-2">
+                  <CompactTelemetryTable
+                    title="Optimizer Metrics"
+                    rows={telemetry.optimizer_metrics}
+                    preferredColumns={[
+                      'step',
+                      'param_group',
+                      'optimizer_name',
+                      'effective_lr',
+                      'rms_update_norm',
+                      'update_effective_rank',
+                      'grad_noise_scale_b_simple',
+                      'ortho_residual_err',
+                    ]}
+                    emptyMessage="No optimizer_metrics recorded for this run."
+                  />
+                  <CompactTelemetryTable
+                    title="Precision & Quantization"
+                    rows={telemetry.precision_metrics}
+                    preferredColumns={[
+                      'step',
+                      'layer_idx',
+                      'tensor_role',
+                      'numeric_format',
+                      'sqnr_db',
+                      'clip_saturation_frac',
+                      'underflow_zero_frac',
+                      'precision_gap_bpb',
+                    ]}
+                    emptyMessage="No precision_metrics recorded for this run."
+                  />
+                  <CompactTelemetryTable
+                    title="Weight Spectrum / Grokking Radar"
+                    rows={telemetry.weight_spectrum_metrics}
+                    preferredColumns={[
+                      'step',
+                      'layer_idx',
+                      'component',
+                      'effective_rank',
+                      'stable_rank',
+                      'spectral_norm',
+                      'esd_powerlaw_alpha',
+                      'sam_sharpness_proxy',
+                    ]}
+                    emptyMessage="No weight_spectrum_metrics recorded for this run."
+                  />
+                  <CompactTelemetryTable
+                    title="Loss Anomalies"
+                    rows={telemetry.loss_anomalies}
+                    preferredColumns={[
+                      'step',
+                      'anomaly_type',
+                      'delta_loss',
+                      'recovery_steps',
+                      'suspected_cause',
+                      'first_bad_tensor',
+                    ]}
+                    emptyMessage="No loss anomalies recorded for this run."
+                  />
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

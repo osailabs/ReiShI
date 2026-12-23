@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reishi-mcp"
+version = "0.1.0"
+description = "Progressive-disclosure MCP server and visual chart renderer for ReiShI"
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "reishi-storage",
+    "reishi-sdk",
+    "reishi-eval",
+    "reishi-corpus",
+    "reishi-connectors",
+    "mcp>=2.0.0",
+    "matplotlib>=3.9.0",
+    "psutil>=6.1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reishi"]

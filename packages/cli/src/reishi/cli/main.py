@@ -1,16 +1,19 @@
-"""ReiShI CLI entrypoint (`reishi init`, `reishi doctor`, `reishi check`)."""
+"""ReiShI CLI entrypoint (`init`, `doctor`, `check`, `ingest`, `serve`, `mcp`, `daemon`)."""
 
 from __future__ import annotations
 
+import importlib
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 import typer
 
 from reishi.cli.doctor import run_doctor
+from reishi.cli.ingest import run_warm_start_ingest
 from reishi.common.config import default_config_path, load_config
 from reishi.common.enums import StorageMode
 from reishi.common.paths import atomic_write_text, resolve_path
@@ -20,6 +23,21 @@ app = typer.Typer(
     help="ReiShI — Autonomous RSI & Pretraining Research Harness CLI",
     no_args_is_help=True,
 )
+
+
+def _load_create_app() -> Callable[..., Any]:
+    mod = importlib.import_module("reishi.api.app")
+    return cast(Callable[..., Any], mod.create_app)
+
+
+def _load_run_mcp_server() -> Callable[..., Any]:
+    mod = importlib.import_module("reishi.mcp.server")
+    return cast(Callable[..., Any], mod.run_mcp_server)
+
+
+def _load_daemon_cls() -> type[Any]:
+    mod = importlib.import_module("reishi.orchestrator.daemon")
+    return cast(type[Any], mod.ReishiDaemon)
 
 
 @app.command()
@@ -112,6 +130,129 @@ def check(
             typer.echo(f"FAILED: {label} (exit {proc.returncode})", err=True)
             raise typer.Exit(code=proc.returncode)
     typer.echo("All ReiShI checks passed.")
+
+
+@app.command()
+def ingest(
+    config: Annotated[Path | None, typer.Option(help="Path to reishi.toml")] = None,
+    repo_root: Annotated[Path, typer.Option(help="ReiShI repository root directory")] = Path("."),
+    recipe_path: Annotated[
+        Path | None, typer.Option(help="Override path to model1-recipe checkout")
+    ] = None,
+    skip_hf: Annotated[bool, typer.Option("--skip-hf", help="Skip Hugging Face Hub backfill")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON")] = False,
+) -> None:
+    """Run idempotent warm-start backfill from `model1-recipe` and Hugging Face Hub."""
+    root = repo_root.resolve()
+    cfg_path = config.resolve() if config is not None else default_config_path(root)
+    cfg = load_config(cfg_path)
+    report = run_warm_start_ingest(
+        cfg,
+        recipe_path=recipe_path,
+        include_hf=not skip_hf,
+        base_dir=root,
+    )
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo("ReiShI Warm-Start Ingest Summary")
+        typer.echo(f"  Recipe path: {report.recipe_path} (git={report.recipe_git_sha or 'none'})")
+        typer.echo(
+            f"  Experiments: {report.experiments_created} created, {report.experiments_existing} existing"
+        )
+        typer.echo(f"  Eval suites upserted: {report.eval_suites_upserted}")
+        typer.echo(f"  External models upserted: {report.external_models_upserted}")
+        typer.echo(f"  HF assets upserted: {report.hf_assets_upserted}")
+        typer.echo(f"  Dataset snapshots upserted: {report.dataset_snapshots_upserted}")
+        typer.echo(f"  Parquet eval rows written: {report.parquet_eval_rows_written}")
+        for warning in report.warnings:
+            typer.echo(f"  [WARN] {warning}")
+
+
+@app.command()
+def serve(
+    config: Annotated[Path | None, typer.Option(help="Path to reishi.toml")] = None,
+    repo_root: Annotated[Path, typer.Option(help="ReiShI repository root directory")] = Path("."),
+    host: Annotated[str, typer.Option(help="Bind host address")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="Bind TCP port")] = 8080,
+    admin: Annotated[bool, typer.Option("--admin", help="Enable human admin endpoints")] = False,
+    admin_token_env: Annotated[
+        str, typer.Option(help="Environment variable holding the admin bearer token")
+    ] = "REISHI_ADMIN_TOKEN",
+) -> None:
+    """Start the ReiShI FastAPI + Dashboard HTTP server."""
+    import uvicorn
+
+    root = repo_root.resolve()
+    cfg_path = config.resolve() if config is not None else default_config_path(root)
+    cfg = load_config(cfg_path)
+    admin_token = cfg.resolve_env_secret(admin_token_env) if admin else None
+    dist_dir = root / "web" / "dist"
+    static_dir = dist_dir if dist_dir.is_dir() else None
+
+    create_app = _load_create_app()
+    api_app = create_app(
+        cfg,
+        base_dir=root,
+        enable_human_admin=admin,
+        admin_token=admin_token,
+        static_dist_dir=static_dir,
+    )
+    uvicorn.run(api_app, host=host, port=port)
+
+
+@app.command()
+def mcp(
+    config: Annotated[Path | None, typer.Option(help="Path to reishi.toml")] = None,
+    repo_root: Annotated[Path, typer.Option(help="ReiShI repository root directory")] = Path("."),
+    transport: Annotated[
+        str | None, typer.Option(help="MCP transport: stdio or streamable-http")
+    ] = None,
+    host: Annotated[str | None, typer.Option(help="Bind host for streamable-http")] = None,
+    port: Annotated[int | None, typer.Option(help="Bind port for streamable-http")] = None,
+) -> None:
+    """Start the ReiShI MCP operator server."""
+    root = repo_root.resolve()
+    cfg_path = config.resolve() if config is not None else default_config_path(root)
+    cfg = load_config(cfg_path)
+
+    resolved_transport = transport if transport is not None else cfg.mcp.transport
+    if resolved_transport not in {"stdio", "streamable-http"}:
+        raise typer.BadParameter(
+            f"Unsupported transport '{resolved_transport}'. Expected 'stdio' or 'streamable-http'."
+        )
+    resolved_host = host if host is not None else cfg.mcp.bind_host
+    resolved_port = port if port is not None else cfg.mcp.bind_port
+
+    run_mcp_server = _load_run_mcp_server()
+    run_mcp_server(
+        cfg,
+        transport=resolved_transport,
+        host=resolved_host,
+        port=resolved_port,
+        base_dir=root,
+    )
+
+
+@app.command()
+def daemon(
+    config: Annotated[Path | None, typer.Option(help="Path to reishi.toml")] = None,
+    repo_root: Annotated[Path, typer.Option(help="ReiShI repository root directory")] = Path("."),
+    once: Annotated[bool, typer.Option("--once", help="Run a single orchestrator tick and exit")] = False,
+    interval: Annotated[float, typer.Option(help="Polling interval in seconds")] = 15.0,
+) -> None:
+    """Run the ReiShI autonomous orchestrator daemon loop."""
+    root = repo_root.resolve()
+    cfg_path = config.resolve() if config is not None else default_config_path(root)
+    cfg = load_config(cfg_path)
+
+    daemon_cls = _load_daemon_cls()
+    daemon_instance = daemon_cls(cfg, base_dir=root)
+    if once:
+        daemon_instance.run_once()
+    else:
+        daemon_instance.run_forever(interval_sec=interval)
 
 
 if __name__ == "__main__":

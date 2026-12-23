@@ -1,0 +1,455 @@
+export type FrontierXAxis = 'direct_flops' | 'all_in_flops' | 'wallclock';
+
+export interface HealthResponse {
+  status: string;
+  storage_mode: 'local' | 'remote';
+  lab_name: string;
+  autonomous_mode: boolean;
+  human_admin_enabled: boolean;
+  table_row_counts: Record<string, number>;
+  experiment_count: number;
+  run_count: number;
+  incident_count: number;
+  notebook_count: number;
+  as_of: string;
+}
+
+export interface FrontierAnchor {
+  anchor_id: string;
+  version_tag: string;
+  promoted_from_run_id: string | null;
+  curve_fit_params: Record<string, number>;
+  created_at: string;
+}
+
+export interface FrontierPoint {
+  step: number;
+  x: number;
+  bpb: number;
+  direct_flops: number;
+  all_in_flops: number;
+  wallclock_gpu_hours: number;
+  tokens_seen: number;
+  ts: string;
+}
+
+export interface FrontierInternalSeries {
+  run_id: string;
+  experiment_short_code: string | null;
+  experiment_title: string | null;
+  axis: string | null;
+  tier: string;
+  status: string;
+  schedule_phase: string;
+  hardware_sku: string;
+  is_pareto_frontier: boolean;
+  m_flop: number | null;
+  m_wallclock: number | null;
+  points: FrontierPoint[];
+}
+
+export interface ExternalModelPoint {
+  model_id: string;
+  model_name: string;
+  organization: string;
+  flops_source_type: string;
+  pretrain_flops: number;
+  bpb: number | null;
+  log_ppl: number | null;
+  relative_flops: number | null;
+}
+
+export interface WaterfallItem {
+  generation_seq: number;
+  label: string;
+  axis: string;
+  promoted_run_id: string;
+  incremental_m_flop: number;
+  incremental_m_wallclock: number;
+  cumulative_m_flop: number;
+  cumulative_m_wallclock: number;
+  created_at: string;
+}
+
+export interface FrontierViewResponse {
+  eval_suite_id: string;
+  x_axis: FrontierXAxis;
+  bootstrap_mode: boolean;
+  active_anchor: FrontierAnchor | null;
+  internal_series: FrontierInternalSeries[];
+  external_models: ExternalModelPoint[];
+  waterfall: WaterfallItem[];
+}
+
+export interface MonorepoPoint {
+  run_id: string;
+  experiment_short_code: string | null;
+  ts: string;
+  is_pareto_frontier: boolean;
+  pretrain_log_ppl: number | null;
+  eval_log_ppl: number | null;
+  eval_bpb: number | null;
+  generalization_gap_log_ppl: number | null;
+}
+
+export interface CapabilityThreshold {
+  threshold_id: string;
+  label: string;
+  metric_name: string;
+  target_value: number;
+  suite_id: string | null;
+}
+
+export interface MonorepoViewResponse {
+  points: MonorepoPoint[];
+  capability_thresholds: CapabilityThreshold[];
+}
+
+export interface ExperimentItem {
+  experiment_id: string;
+  short_code: string;
+  title: string;
+  axis: string;
+  hypothesis: string;
+  verdict: string;
+  novelty_status: string;
+  best_m_flop: number | null;
+  best_m_wallclock: number | null;
+  diagnosis: string | null;
+  created_at: string;
+}
+
+export interface ExperimentsResponse {
+  items: ExperimentItem[];
+  total: number;
+}
+
+export interface PriorArtPrecedent {
+  experiment_id?: string;
+  short_code?: string;
+  title?: string;
+  axis?: string;
+  verdict?: string;
+  similarity?: number;
+  score?: number;
+  diagnosis?: string | null;
+  [key: string]: unknown;
+}
+
+export interface PriorArtCheckRequest {
+  title: string;
+  hypothesis: string;
+  axis?: string;
+  diff_categories?: string[];
+  config_diff?: Record<string, unknown>;
+  top_k?: number;
+}
+
+export interface PriorArtCheckResponse {
+  classification: string;
+  recommended_novelty_status: string;
+  suggested_action: string;
+  exact_or_near_duplicate: PriorArtPrecedent | null;
+  closest_precedents: PriorArtPrecedent[];
+}
+
+export interface RunItem {
+  run_id: string;
+  experiment_id?: string | null;
+  experiment_short_code?: string | null;
+  experiment_title?: string | null;
+  axis?: string | null;
+  status: string;
+  tier: string;
+  schedule_phase?: string | null;
+  hardware_sku: string;
+  is_pareto_frontier?: boolean;
+  direct_flops?: number | null;
+  all_in_flops?: number | null;
+  wallclock_gpu_hours?: number | null;
+  realized_tokens?: number | null;
+  target_tokens?: number | null;
+  final_uncheatable_bpb?: number | null;
+  m_flop?: number | null;
+  m_wallclock?: number | null;
+  mean_mfu?: number | null;
+  exit_classification?: string | null;
+  created_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface RunsResponse {
+  items: RunItem[];
+  total: number;
+}
+
+export interface RunTelemetryResponse {
+  run_id: string;
+  step_metrics: Record<string, unknown>[];
+  resource_profiles: Record<string, unknown>[];
+  optimizer_metrics: Record<string, unknown>[];
+  weight_spectrum_metrics: Record<string, unknown>[];
+  precision_metrics: Record<string, unknown>[];
+  loss_anomalies: Record<string, unknown>[];
+}
+
+export interface IdeaItem {
+  idea_id: string;
+  title: string;
+  description: string;
+  axis: string | null;
+  source: string;
+  priority: number;
+  status: string;
+  created_at: string;
+  processed_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface IdeaInboxResponse {
+  items: IdeaItem[];
+}
+
+export interface CreateIdeaPayload {
+  title: string;
+  description: string;
+  axis?: string;
+  source?: string;
+  priority?: number;
+}
+
+export interface IncidentItem {
+  incident_id?: string;
+  short_code: string;
+  title: string;
+  category: string;
+  severity?: string;
+  status: string;
+  symptoms_summary: string;
+  affected_components?: string[];
+  root_cause?: string | null;
+  resolution_summary?: string | null;
+  prevention_guard?: string | null;
+  occurrence_count?: number;
+  first_seen_at?: string;
+  resolved_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface IncidentsResponse {
+  items: IncidentItem[];
+}
+
+export interface CreateIncidentPayload {
+  title: string;
+  category: string;
+  symptoms_summary: string;
+  affected_components?: string[];
+}
+
+export interface ResolveIncidentPayload {
+  root_cause: string;
+  resolution_summary: string;
+  prevention_guard?: string;
+}
+
+export interface ConnectorItem {
+  node_id?: string;
+  id?: string;
+  name?: string;
+  connector_kind?: string;
+  dispatch_mode?: string;
+  hardware_sku?: string;
+  total_gpus?: number;
+  free_gpus?: number;
+  health_status?: string;
+  status?: string;
+  last_heartbeat_at?: string | null;
+  weekly_quota_hours?: number | null;
+  weekly_quota_used_hours?: number | null;
+  [key: string]: unknown;
+}
+
+export interface LocalHostInfo {
+  cpu_count: number;
+  ram_gb: number;
+  free_disk_gb: number;
+}
+
+export interface ConnectorsResponse {
+  connectors: ConnectorItem[];
+  local_host: LocalHostInfo;
+}
+
+export interface ProviderStatusItem {
+  provider_id: string;
+  provider_kind?: string;
+  default_model?: string;
+  billing_mode?: string;
+  assigned_roles?: string[];
+  status: string;
+  detail?: string | null;
+  priority?: number;
+  quota_window_reset_at?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ProvidersResponse {
+  providers: ProviderStatusItem[];
+  role_routing: Record<string, string[]>;
+}
+
+export interface NotebookCell {
+  cell_type: 'code' | 'markdown';
+  source: string;
+  outputs?: unknown[];
+  execution_count?: number | null;
+  [key: string]: unknown;
+}
+
+export interface NotebookItem {
+  notebook_id: string;
+  title: string;
+  notebook_kind?: string;
+  kernel_target?: string;
+  created_by?: string;
+  summary?: string | null;
+  last_executed_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  cell_count?: number;
+  [key: string]: unknown;
+}
+
+export interface NotebookDetail extends NotebookItem {
+  cells: NotebookCell[];
+}
+
+export interface NotebooksResponse {
+  items: NotebookItem[];
+}
+
+export interface CreateNotebookPayload {
+  title: string;
+  kernel_target?: string;
+  cells?: { cell_type: 'code' | 'markdown'; source: string }[];
+}
+
+export interface NotebookExecuteResult {
+  notebook_id: string;
+  cell_index: number;
+  stdout: string;
+  stderr: string;
+  returncode: number;
+  elapsed_ms: number;
+  outputs: unknown[];
+}
+
+export interface NotebookGatewayStatus {
+  enabled: boolean;
+  gateway_url: string;
+  reachable: boolean;
+  detail: string;
+}
+
+export interface SealedEvalItem {
+  audit_id?: string;
+  run_id: string;
+  step: number;
+  sealed_suite_id: string;
+  trigger_reason?: string;
+  bpb: number;
+  log_ppl?: number | null;
+  dev_vs_sealed_gap_bpb?: number | null;
+  evaluated_at?: string;
+  [key: string]: unknown;
+}
+
+export interface DivergenceAlertItem {
+  alert_id?: string;
+  run_id: string;
+  sealed_suite_id: string;
+  dev_bpb: number;
+  sealed_bpb: number;
+  gap_delta_bpb: number;
+  severity: string;
+  acknowledged?: boolean;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+export interface SealedAuditResultsResponse {
+  items: SealedEvalItem[];
+}
+
+export interface SealedAuditAlertsResponse {
+  items: DivergenceAlertItem[];
+}
+
+export const EXPERIMENT_AXES = [
+  'corpus',
+  'kernels',
+  'precision_stability',
+  'architecture',
+  'attention',
+  'optimizer_schedule',
+  'weight_space',
+  'objective_midtrain',
+  'posttrain_rlvr',
+  'systems_distributed',
+  'harness_rsi',
+  'composite',
+] as const;
+
+export const VERDICT_OPTIONS = [
+  'pending',
+  'running',
+  'confirmed',
+  'refuted',
+  'inconclusive',
+  'invalid',
+  'superseded',
+] as const;
+
+export const RUN_STATUS_OPTIONS = [
+  'queued',
+  'awaiting_approval',
+  'preflight',
+  'running',
+  'pruned',
+  'completed',
+  'failed',
+  'preempted',
+  'cancelled',
+] as const;
+
+export const INCIDENT_CATEGORIES = [
+  'runtime_crash',
+  'perf_degradation',
+  'numerical_instability',
+  'kernel_bug',
+  'data_pipeline',
+  'distributed_nccl',
+  'oom_memory',
+  'hardware_driver',
+  'eval_harness',
+  'tooling_infra',
+  'other',
+] as const;
+
+export const INCIDENT_STATUSES = [
+  'open',
+  'investigating',
+  'mitigated',
+  'resolved',
+  'wontfix',
+  'regressed',
+] as const;
+
+export const IDEA_STATUSES = [
+  'queued',
+  'vetting',
+  'accepted',
+  'skipped_duplicate',
+  'deferred',
+] as const;

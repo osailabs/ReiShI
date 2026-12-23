@@ -1,0 +1,1545 @@
+"""Layer 3 thin FastAPI application factory for ReiShI REST/SSE, relay, and notebook workbench."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import math
+import os
+import shutil
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+import psutil
+import sqlalchemy as sa
+from fastapi import FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+
+from reishi.api.notebooks import (
+    NotebookNotFoundError,
+    NotebookValidationError,
+    NotebookWorkbenchService,
+)
+from reishi.api.relay import (
+    EphemeralWorkerRelay,
+    RelayAuthError,
+    RelayNotFoundError,
+    RelayQuotaError,
+    RelayValidationError,
+)
+from reishi.api.schemas import (
+    ActiveAnchorItem,
+    CapabilityThresholdItem,
+    ConnectorItem,
+    ConnectorsResponse,
+    DivergenceAlertItem,
+    DivergenceAlertListResponse,
+    ExperimentCreateRequest,
+    ExperimentItem,
+    ExperimentListResponse,
+    ExternalModelItem,
+    FrontierPointItem,
+    FrontierSeriesItem,
+    FrontierViewResponse,
+    GatewayStatusResponse,
+    HealthResponse,
+    IdeaCreateRequest,
+    IdeaItem,
+    IdeaListResponse,
+    IdeaPatchRequest,
+    IncidentCreateRequest,
+    IncidentItem,
+    IncidentListResponse,
+    IncidentMatchItem,
+    IncidentMatchRequest,
+    IncidentMatchResponse,
+    IncidentResolveRequest,
+    LocalHostStats,
+    MonorepoPointItem,
+    MonorepoViewResponse,
+    NotebookCreateRequest,
+    NotebookDetail,
+    NotebookExecuteRequest,
+    NotebookExecuteResult,
+    NotebookItem,
+    NotebookListResponse,
+    PriorArtCheckRequest,
+    ProvidersResponse,
+    ProviderStatusItem,
+    RelayCheckpointRequest,
+    RelayCheckpointResponse,
+    RelayHandoffRequest,
+    RelayHandoffResponse,
+    RelayPollRequest,
+    RelayPollResponse,
+    RelayRegisterRequest,
+    RelayRegisterResponse,
+    RelayTelemetryRequest,
+    RelayTelemetryResponse,
+    RunItem,
+    RunListResponse,
+    RunTelemetryResponse,
+    SealedEvalItem,
+    SealedEvalListResponse,
+    WaterfallItem,
+    XAxisType,
+)
+from reishi.common.config import ReishiConfig
+from reishi.common.enums import (
+    ExperimentAxis,
+    IncidentCategory,
+    IncidentStatus,
+    NoveltyStatus,
+    StorageMode,
+)
+from reishi.common.flops import PowerLawFrontier
+from reishi.storage.archive_repo import (
+    ArchiveRepository,
+    ExperimentCreate,
+    IdeaCreate,
+    PriorArtQuery,
+)
+from reishi.storage.artifacts import create_artifact_store
+from reishi.storage.database import DatabaseManager, DatabaseRole
+from reishi.storage.incident_repo import (
+    IncidentRepository,
+    IncidentResolution,
+    IncidentUpsert,
+)
+from reishi.storage.models import (
+    CapabilityThreshold,
+    ClusterNode,
+    EvalSuite,
+    Experiment,
+    ExternalReferenceModel,
+    FrontierAnchor,
+    IdeaInbox,
+    Incident,
+    ModelProvider,
+    MultiplierWaterfall,
+    Notebook,
+    Run,
+    SealedDivergenceAlert,
+    SealedEvalResult,
+)
+from reishi.storage.telemetry_query import DuckDBTelemetryReader, QueryResult
+
+_BYTES_PER_GB = float(1024**3)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _query_result_to_dicts(result: QueryResult) -> list[dict[str, Any]]:
+    return [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+
+
+def _escape_sql_literal(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def _extract_bearer_token(authorization: str | None) -> str:
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing Authorization bearer token.",
+        )
+    parts = authorization.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authorization header must use Bearer <token> format.",
+        )
+    return parts[1].strip()
+
+
+def _float_curve_params(raw: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for key, val in raw.items():
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)) and math.isfinite(float(val)):
+            out[str(key)] = float(val)
+    return out
+
+
+def _try_build_frontier(curve_fit_params: dict[str, float]) -> PowerLawFrontier | None:
+    try:
+        e_val = (
+            curve_fit_params["irreducible_e"]
+            if "irreducible_e" in curve_fit_params
+            else curve_fit_params.get("e")
+        )
+        a_val = (
+            curve_fit_params["scale_a"]
+            if "scale_a" in curve_fit_params
+            else curve_fit_params.get("a")
+        )
+        alpha_val = curve_fit_params.get("alpha")
+        if e_val is None or a_val is None or alpha_val is None:
+            return None
+        return PowerLawFrontier(irreducible_e=e_val, scale_a=a_val, alpha=alpha_val)
+    except ValueError:
+        return None
+
+
+def _run_to_item(run: Run, short_code: str | None = None) -> RunItem:
+    return RunItem(
+        run_id=run.run_id,
+        experiment_id=run.experiment_id,
+        experiment_short_code=short_code,
+        tier=run.tier,
+        status=run.status,
+        exit_classification=run.exit_classification,
+        schedule_phase=run.schedule_phase,
+        hardware_sku=run.hardware_sku,
+        runner_adapter=run.runner_adapter,
+        n_active_params=run.n_active_params,
+        n_total_params=run.n_total_params,
+        target_tokens=run.target_tokens,
+        realized_tokens=run.realized_tokens,
+        direct_flops=run.direct_flops,
+        all_in_flops=run.all_in_flops,
+        wallclock_gpu_hours=run.wallclock_gpu_hours,
+        final_uncheatable_bpb=run.final_uncheatable_bpb,
+        final_monorepo_pretrain_log_ppl=run.final_monorepo_pretrain_log_ppl,
+        final_monorepo_eval_log_ppl=run.final_monorepo_eval_log_ppl,
+        m_flop=run.m_flop,
+        m_wallclock=run.m_wallclock,
+        is_pareto_frontier=run.is_pareto_frontier,
+        checkpoint_uri=run.checkpoint_uri,
+        checkpoint_sha256=run.checkpoint_sha256,
+        node_id=run.node_id,
+        created_at=run.created_at.isoformat(),
+        started_at=run.started_at.isoformat() if run.started_at else None,
+        ended_at=run.ended_at.isoformat() if run.ended_at else None,
+    )
+
+
+def _idea_to_item(idea: IdeaInbox) -> IdeaItem:
+    return IdeaItem(
+        idea_id=idea.idea_id,
+        title=idea.title,
+        description=idea.description,
+        axis=idea.axis,
+        source=idea.source,
+        priority=idea.priority,
+        status=idea.status,
+        prior_art_report=dict(idea.prior_art_report or {}),
+        spawned_experiment_id=idea.spawned_experiment_id,
+        created_at=idea.created_at.isoformat(),
+        processed_at=idea.processed_at.isoformat() if idea.processed_at else None,
+    )
+
+
+def _incident_to_item(inc: Incident) -> IncidentItem:
+    return IncidentItem(
+        incident_id=inc.incident_id,
+        short_code=inc.short_code,
+        title=inc.title,
+        category=inc.category,
+        severity=inc.severity,
+        status=inc.status,
+        symptoms_summary=inc.symptoms_summary,
+        symptom_metrics_json=dict(inc.symptom_metrics_json or {}),
+        exception_type=inc.exception_type,
+        affected_components=list(inc.affected_components),
+        hardware_skus=list(inc.hardware_skus),
+        root_cause=inc.root_cause,
+        resolution_summary=inc.resolution_summary,
+        prevention_guard=inc.prevention_guard,
+        fixed_in_git_sha=inc.fixed_in_git_sha,
+        occurrence_count=inc.occurrence_count,
+        first_seen_at=inc.first_seen_at.isoformat(),
+        last_seen_at=inc.last_seen_at.isoformat(),
+        resolved_at=inc.resolved_at.isoformat() if inc.resolved_at else None,
+    )
+
+
+def _best_run_metrics(db: DatabaseManager, experiment_ids: list[str]) -> dict[str, tuple[float | None, float | None]]:
+    if not experiment_ids:
+        return {}
+    with db.session() as sess:
+        runs = list(
+            sess.execute(sa.select(Run).where(Run.experiment_id.in_(experiment_ids))).scalars()
+        )
+    best_by_exp: dict[str, Run] = {}
+    for run in runs:
+        cur = best_by_exp.get(run.experiment_id)
+        if cur is None:
+            best_by_exp[run.experiment_id] = run
+            continue
+        cur_key = (
+            cur.m_flop is not None,
+            cur.m_flop if cur.m_flop is not None else float("-inf"),
+            cur.m_wallclock is not None,
+            cur.m_wallclock if cur.m_wallclock is not None else float("-inf"),
+            cur.realized_tokens,
+        )
+        new_key = (
+            run.m_flop is not None,
+            run.m_flop if run.m_flop is not None else float("-inf"),
+            run.m_wallclock is not None,
+            run.m_wallclock if run.m_wallclock is not None else float("-inf"),
+            run.realized_tokens,
+        )
+        if new_key > cur_key:
+            best_by_exp[run.experiment_id] = run
+    return {exp_id: (r.m_flop, r.m_wallclock) for exp_id, r in best_by_exp.items()}
+
+
+def _experiment_to_item(
+    exp: Experiment,
+    *,
+    best_m_flop: float | None = None,
+    best_m_wallclock: float | None = None,
+) -> ExperimentItem:
+    return ExperimentItem(
+        experiment_id=exp.experiment_id,
+        short_code=exp.short_code,
+        title=exp.title,
+        axis=exp.axis,
+        hypothesis=exp.hypothesis,
+        verdict=exp.verdict,
+        novelty_status=exp.novelty_status,
+        best_m_flop=best_m_flop,
+        best_m_wallclock=best_m_wallclock,
+        diagnosis=exp.diagnosis,
+        created_at=exp.created_at.isoformat(),
+    )
+
+
+def _local_host_stats(target_dir: Path) -> LocalHostStats:
+    cpu_count = os.cpu_count() or 1
+    try:
+        ram_gb = round(psutil.virtual_memory().total / _BYTES_PER_GB, 2)
+    except Exception:
+        ram_gb = 0.0
+    disk_target = target_dir if target_dir.exists() else Path.cwd()
+    try:
+        free_disk_gb = round(shutil.disk_usage(disk_target).free / _BYTES_PER_GB, 2)
+    except OSError:
+        free_disk_gb = 0.0
+    return LocalHostStats(cpu_count=cpu_count, ram_gb=ram_gb, free_disk_gb=free_disk_gb)
+
+
+def _build_health_snapshot(
+    cfg: ReishiConfig,
+    db: DatabaseManager,
+    reader: DuckDBTelemetryReader,
+    *,
+    reader_lock: threading.Lock,
+    human_admin_enabled: bool,
+) -> HealthResponse:
+    with reader_lock:
+        reader.refresh()
+        table_counts = reader.get_table_row_counts()
+    with db.session() as sess:
+        exp_count = int(sess.execute(sa.select(sa.func.count()).select_from(Experiment)).scalar_one())
+        run_count = int(sess.execute(sa.select(sa.func.count()).select_from(Run)).scalar_one())
+        inc_count = int(sess.execute(sa.select(sa.func.count()).select_from(Incident)).scalar_one())
+        nb_count = int(sess.execute(sa.select(sa.func.count()).select_from(Notebook)).scalar_one())
+
+    return HealthResponse(
+        status="ok",
+        storage_mode=cfg.profile.mode.value,
+        lab_name=cfg.profile.lab_name,
+        autonomous_mode=cfg.profile.autonomous_mode,
+        human_admin_enabled=human_admin_enabled,
+        table_row_counts=table_counts,
+        experiment_count=exp_count,
+        run_count=run_count,
+        incident_count=inc_count,
+        notebook_count=nb_count,
+        as_of=_utc_now_iso(),
+    )
+
+
+def create_app(
+    cfg: ReishiConfig,
+    *,
+    base_dir: Path | None = None,
+    enable_human_admin: bool = False,
+    admin_token: str | None = None,
+    relay_secret: str | None = None,
+    static_dist_dir: Path | None = None,
+) -> FastAPI:
+    """Build and configure the Layer 3 FastAPI backend for ReiShI."""
+    db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=base_dir)
+    if cfg.profile.mode == StorageMode.LOCAL:
+        db.create_schema()
+
+    admin_db: DatabaseManager | None = None
+    if enable_human_admin:
+        admin_db = DatabaseManager.from_config(cfg, role=DatabaseRole.HUMAN_ADMIN, base_dir=base_dir)
+        if cfg.profile.mode == StorageMode.LOCAL:
+            admin_db.create_schema()
+
+    reader = DuckDBTelemetryReader.from_config(cfg, base_dir=base_dir)
+    reader_lock = threading.Lock()
+    artifact_store = create_artifact_store(cfg, base_dir=base_dir)
+    archive_repo = ArchiveRepository(db)
+    incident_repo = IncidentRepository(db)
+    relay_service = EphemeralWorkerRelay(
+        db,
+        cfg,
+        artifact_store=artifact_store,
+        base_dir=base_dir,
+        relay_secret=relay_secret,
+    )
+    notebook_service = NotebookWorkbenchService(
+        db,
+        cfg,
+        artifact_store=artifact_store,
+        base_dir=base_dir,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            with reader_lock:
+                reader.close()
+            db.dispose()
+            if admin_db is not None:
+                admin_db.dispose()
+
+    app = FastAPI(
+        title="ReiShI API",
+        version="0.1.0",
+        description="Thin REST/SSE backend, ephemeral worker relay, and notebook workbench for ReiShI",
+        lifespan=_lifespan,
+    )
+    app.state.cfg = cfg
+    app.state.db = db
+    app.state.admin_db = admin_db
+    app.state.duckdb_reader = reader
+    app.state.relay = relay_service
+    app.state.notebooks = notebook_service
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _require_sealed_admin(x_reishi_admin_token: str | None) -> DatabaseManager:
+        if not enable_human_admin or admin_db is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Sealed audit endpoints are disabled (enable_human_admin=False).",
+            )
+        if admin_token is not None and (
+            not x_reishi_admin_token or not hmac.compare_digest(x_reishi_admin_token, admin_token)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid or missing X-Reishi-Admin-Token header.",
+            )
+        return admin_db
+
+    # -----------------------------------------------------------------------
+    # 1. Health
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/health", response_model=HealthResponse)
+    def get_health() -> HealthResponse:
+        return _build_health_snapshot(
+            cfg,
+            db,
+            reader,
+            reader_lock=reader_lock,
+            human_admin_enabled=enable_human_admin,
+        )
+
+    # -----------------------------------------------------------------------
+    # 2. Centerpiece View 1: Frontier (BPB vs. FLOPs / Wallclock)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/views/frontier", response_model=FrontierViewResponse)
+    def get_frontier_view(
+        eval_suite_id: Annotated[str | None, Query()] = None,
+        x_axis: Annotated[XAxisType, Query()] = "direct_flops",
+    ) -> FrontierViewResponse:
+        explicit_suite = eval_suite_id.strip() if eval_suite_id and eval_suite_id.strip() else None
+
+        with db.session() as sess:
+            runs = list(sess.execute(sa.select(Run)).scalars())
+            exps = list(sess.execute(sa.select(Experiment)).scalars())
+            anchors = list(
+                sess.execute(
+                    sa.select(FrontierAnchor)
+                    .where(FrontierAnchor.is_active.is_(True))
+                    .order_by(FrontierAnchor.promoted_at.desc())
+                ).scalars()
+            )
+            ext_models = list(
+                sess.execute(
+                    sa.select(ExternalReferenceModel).order_by(
+                        ExternalReferenceModel.estimated_pretraining_flops.asc()
+                    )
+                ).scalars()
+            )
+            waterfalls = list(
+                sess.execute(
+                    sa.select(MultiplierWaterfall).order_by(
+                        MultiplierWaterfall.generation_seq.asc()
+                    )
+                ).scalars()
+            )
+            eval_suites = list(
+                sess.execute(
+                    sa.select(EvalSuite).where(EvalSuite.is_active.is_(True))
+                ).scalars()
+            )
+
+        runs_by_id = {r.run_id: r for r in runs}
+        exps_by_id = {e.experiment_id: e for e in exps}
+
+        if explicit_suite is not None:
+            resolved_suite = explicit_suite
+        else:
+            uncheatable = next(
+                (s.eval_suite_id for s in eval_suites if s.suite_kind == "uncheatable"),
+                None,
+            )
+            if uncheatable is not None:
+                resolved_suite = uncheatable
+            elif anchors:
+                resolved_suite = anchors[0].eval_suite_id
+            elif ext_models:
+                resolved_suite = ext_models[0].eval_suite_id
+            else:
+                resolved_suite = "uncheatable_v1"
+
+        # Active anchor matching x_axis (and suite if available).
+        selected_anchor: FrontierAnchor | None = None
+        for anchor in anchors:
+            if anchor.axis_type == x_axis and anchor.eval_suite_id == resolved_suite:
+                selected_anchor = anchor
+                break
+        if selected_anchor is None and explicit_suite is None:
+            for anchor in anchors:
+                if anchor.axis_type == x_axis:
+                    selected_anchor = anchor
+                    break
+
+        active_anchor_item: ActiveAnchorItem | None = None
+        frontier_curve: PowerLawFrontier | None = None
+        if selected_anchor is not None:
+            curve_params = _float_curve_params(dict(selected_anchor.curve_fit_params or {}))
+            frontier_curve = _try_build_frontier(curve_params)
+            active_anchor_item = ActiveAnchorItem(
+                anchor_id=selected_anchor.anchor_id,
+                version_tag=selected_anchor.version_tag,
+                promoted_from_run_id=selected_anchor.promoted_from_run_id,
+                curve_fit_params=curve_params,
+                created_at=selected_anchor.promoted_at.isoformat(),
+            )
+
+        # Query DuckDB frontier view.
+        if explicit_suite is not None:
+            esc_suite = _escape_sql_literal(explicit_suite)
+            frontier_sql = (
+                "SELECT run_id, step, ts, eval_suite_id, schedule_phase, direct_flops, "
+                "all_in_flops, wallclock_gpu_hours, tokens_seen, bpb "
+                "FROM v_frontier_bpb_vs_flops "
+                f"WHERE eval_suite_id = '{esc_suite}' AND bpb IS NOT NULL "
+                "ORDER BY run_id ASC, step ASC"
+            )
+        else:
+            frontier_sql = (
+                "SELECT run_id, step, ts, eval_suite_id, schedule_phase, direct_flops, "
+                "all_in_flops, wallclock_gpu_hours, tokens_seen, bpb "
+                "FROM v_frontier_bpb_vs_flops "
+                "WHERE bpb IS NOT NULL "
+                "ORDER BY run_id ASC, step ASC"
+            )
+        with reader_lock:
+            reader.refresh()
+            q_res = reader.query_metrics_sql(
+                frontier_sql,
+                limit=2000,
+                max_bytes=2 * 1024 * 1024,
+            )
+
+        grouped_rows: dict[str, list[dict[str, Any]]] = {}
+        for row_dict in _query_result_to_dicts(q_res):
+            rid = str(row_dict["run_id"])
+            grouped_rows.setdefault(rid, []).append(row_dict)
+
+        internal_series: list[FrontierSeriesItem] = []
+        for rid, pts in grouped_rows.items():
+            run_obj = runs_by_id.get(rid)
+            exp_obj = exps_by_id.get(run_obj.experiment_id) if run_obj is not None else None
+            points_out: list[FrontierPointItem] = []
+            for p in pts:
+                direct_f = float(p["direct_flops"])
+                all_in_f = float(p["all_in_flops"])
+                wall_h = float(p["wallclock_gpu_hours"])
+                if x_axis == "all_in_flops":
+                    x_val = all_in_f
+                elif x_axis == "wallclock":
+                    x_val = wall_h
+                else:
+                    x_val = direct_f
+                points_out.append(
+                    FrontierPointItem(
+                        step=int(p["step"]),
+                        x=x_val,
+                        bpb=float(p["bpb"]),
+                        direct_flops=direct_f,
+                        all_in_flops=all_in_f,
+                        wallclock_gpu_hours=wall_h,
+                        tokens_seen=int(p["tokens_seen"]),
+                        ts=str(p["ts"]),
+                    )
+                )
+            points_out.sort(key=lambda item: (item.step, item.x))
+            last_phase = str(pts[-1]["schedule_phase"]) if pts else "decayed"
+            internal_series.append(
+                FrontierSeriesItem(
+                    run_id=rid,
+                    experiment_short_code=exp_obj.short_code if exp_obj is not None else None,
+                    experiment_title=exp_obj.title if exp_obj is not None else None,
+                    axis=exp_obj.axis if exp_obj is not None else None,
+                    tier=run_obj.tier if run_obj is not None else "unknown",
+                    status=run_obj.status if run_obj is not None else "unknown",
+                    schedule_phase=run_obj.schedule_phase if run_obj is not None else last_phase,
+                    hardware_sku=run_obj.hardware_sku if run_obj is not None else "unknown",
+                    is_pareto_frontier=run_obj.is_pareto_frontier if run_obj is not None else False,
+                    m_flop=run_obj.m_flop if run_obj is not None else None,
+                    m_wallclock=run_obj.m_wallclock if run_obj is not None else None,
+                    points=points_out,
+                )
+            )
+
+        filtered_ext = (
+            [m for m in ext_models if m.eval_suite_id == explicit_suite]
+            if explicit_suite is not None
+            else ext_models
+        )
+        external_items: list[ExternalModelItem] = []
+        for ext in filtered_ext:
+            rel_flops: float | None = None
+            if (
+                frontier_curve is not None
+                and ext.bpb > frontier_curve.irreducible_e
+                and ext.estimated_pretraining_flops > 0
+            ):
+                try:
+                    c_eq = frontier_curve.invert_compute(ext.bpb)
+                    rel_flops = c_eq / ext.estimated_pretraining_flops
+                except ValueError:
+                    rel_flops = None
+            external_items.append(
+                ExternalModelItem(
+                    model_id=ext.model_id,
+                    model_name=ext.display_name,
+                    organization=ext.organization,
+                    flops_source_type=ext.tokens_provenance,
+                    pretrain_flops=ext.estimated_pretraining_flops,
+                    bpb=ext.bpb,
+                    log_ppl=ext.monorepo_eval_log_ppl,
+                    relative_flops=rel_flops,
+                )
+            )
+
+        waterfall_items = [
+            WaterfallItem(
+                generation_seq=wf.generation_seq,
+                label=wf.label,
+                axis=wf.axis,
+                promoted_run_id=wf.promoted_run_id,
+                incremental_m_flop=wf.incremental_m_flop,
+                incremental_m_wallclock=wf.incremental_m_wallclock,
+                cumulative_m_flop=wf.cumulative_m_flop,
+                cumulative_m_wallclock=wf.cumulative_m_wallclock,
+                created_at=wf.promoted_at.isoformat(),
+            )
+            for wf in waterfalls
+        ]
+
+        bootstrap_mode = len(runs) < cfg.scaling.bootstrap_min_historical_runs
+        return FrontierViewResponse(
+            eval_suite_id=resolved_suite,
+            x_axis=x_axis,
+            bootstrap_mode=bootstrap_mode,
+            active_anchor=active_anchor_item,
+            internal_series=internal_series,
+            external_models=external_items,
+            waterfall=waterfall_items,
+        )
+
+    # -----------------------------------------------------------------------
+    # 3. Centerpiece View 2: Monorepo Log-PPL Progression
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/views/monorepo", response_model=MonorepoViewResponse)
+    def get_monorepo_view() -> MonorepoViewResponse:
+        with db.session() as sess:
+            runs = list(sess.execute(sa.select(Run).order_by(Run.created_at.asc())).scalars())
+            exps = list(sess.execute(sa.select(Experiment)).scalars())
+            thresholds = list(
+                sess.execute(
+                    sa.select(CapabilityThreshold).order_by(
+                        CapabilityThreshold.display_order.asc(),
+                        CapabilityThreshold.threshold_value.desc(),
+                    )
+                ).scalars()
+            )
+
+        runs_by_id = {r.run_id: r for r in runs}
+        exps_by_id = {e.experiment_id: e for e in exps}
+
+        with reader_lock:
+            reader.refresh()
+            q_res = reader.query_metrics_sql(
+                "SELECT run_id, ts, pretrain_log_ppl, eval_log_ppl, eval_bpb, "
+                "generalization_gap_log_ppl "
+                "FROM v_monorepo_progression "
+                "ORDER BY ts ASC, run_id ASC",
+                limit=2000,
+                max_bytes=2 * 1024 * 1024,
+            )
+
+        points: list[MonorepoPointItem] = []
+        seen_runs: set[str] = set()
+        for row_dict in _query_result_to_dicts(q_res):
+            rid = str(row_dict["run_id"])
+            seen_runs.add(rid)
+            run_obj = runs_by_id.get(rid)
+            exp_obj = exps_by_id.get(run_obj.experiment_id) if run_obj is not None else None
+            points.append(
+                MonorepoPointItem(
+                    run_id=rid,
+                    experiment_short_code=exp_obj.short_code if exp_obj is not None else None,
+                    ts=str(row_dict["ts"]),
+                    is_pareto_frontier=run_obj.is_pareto_frontier if run_obj is not None else False,
+                    pretrain_log_ppl=row_dict["pretrain_log_ppl"],
+                    eval_log_ppl=row_dict["eval_log_ppl"],
+                    eval_bpb=row_dict["eval_bpb"],
+                    generalization_gap_log_ppl=row_dict["generalization_gap_log_ppl"],
+                )
+            )
+
+        # Include runs that carry summary monorepo metrics even when Parquet view has no pairs yet.
+        for run_obj in runs:
+            if run_obj.run_id in seen_runs:
+                continue
+            pre_ppl = run_obj.final_monorepo_pretrain_log_ppl
+            eval_ppl = run_obj.final_monorepo_eval_log_ppl
+            if pre_ppl is None and eval_ppl is None:
+                continue
+            exp_obj = exps_by_id.get(run_obj.experiment_id)
+            gap = (eval_ppl - pre_ppl) if (eval_ppl is not None and pre_ppl is not None) else None
+            points.append(
+                MonorepoPointItem(
+                    run_id=run_obj.run_id,
+                    experiment_short_code=exp_obj.short_code if exp_obj is not None else None,
+                    ts=(run_obj.ended_at or run_obj.created_at).isoformat(),
+                    is_pareto_frontier=run_obj.is_pareto_frontier,
+                    pretrain_log_ppl=pre_ppl,
+                    eval_log_ppl=eval_ppl,
+                    eval_bpb=run_obj.final_monorepo_eval_bpb,
+                    generalization_gap_log_ppl=gap,
+                )
+            )
+
+        threshold_items = [
+            CapabilityThresholdItem(
+                threshold_id=t.threshold_id,
+                label=t.label,
+                metric_name=t.metric_name,
+                target_value=t.threshold_value,
+                suite_id=t.eval_suite_id,
+            )
+            for t in thresholds
+        ]
+        return MonorepoViewResponse(points=points, capability_thresholds=threshold_items)
+
+    # -----------------------------------------------------------------------
+    # 4. Experiments & Prior-Art
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/experiments", response_model=ExperimentListResponse)
+    def list_experiments(
+        axis: str | None = Query(default=None),
+        verdict: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> ExperimentListResponse:
+        cleaned_axis = axis.strip() if axis and axis.strip() else None
+        cleaned_verdict = verdict.strip() if verdict and verdict.strip() else None
+        cleaned_q = q.strip() if q and q.strip() else None
+
+        with db.session() as sess:
+            stmt = sa.select(Experiment)
+            if cleaned_axis:
+                stmt = stmt.where(Experiment.axis == cleaned_axis)
+            if cleaned_verdict:
+                stmt = stmt.where(Experiment.verdict == cleaned_verdict)
+            if cleaned_q:
+                pattern = f"%{cleaned_q}%"
+                stmt = stmt.where(
+                    sa.or_(
+                        Experiment.short_code.ilike(pattern),
+                        Experiment.title.ilike(pattern),
+                        Experiment.hypothesis.ilike(pattern),
+                        Experiment.diagnosis.ilike(pattern),
+                    )
+                )
+            total = int(
+                sess.execute(sa.select(sa.func.count()).select_from(stmt.subquery())).scalar_one()
+            )
+            rows = list(
+                sess.execute(
+                    stmt.order_by(Experiment.created_at.desc(), Experiment.short_code.desc()).limit(
+                        limit
+                    )
+                ).scalars()
+            )
+
+        best_metrics = _best_run_metrics(db, [exp.experiment_id for exp in rows])
+        items = [
+            _experiment_to_item(
+                exp,
+                best_m_flop=best_metrics.get(exp.experiment_id, (None, None))[0],
+                best_m_wallclock=best_metrics.get(exp.experiment_id, (None, None))[1],
+            )
+            for exp in rows
+        ]
+        return ExperimentListResponse(items=items, total=total)
+
+    @app.post(
+        "/api/experiments",
+        response_model=ExperimentItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_experiment(payload: ExperimentCreateRequest) -> ExperimentItem:
+        try:
+            axis_enum = ExperimentAxis(payload.axis)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid axis '{payload.axis}'.",
+            ) from exc
+        try:
+            novelty_enum = NoveltyStatus(payload.novelty_status)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid novelty_status '{payload.novelty_status}'.",
+            ) from exc
+
+        exp_create = ExperimentCreate(
+            title=payload.title,
+            axis=axis_enum,
+            hypothesis=payload.hypothesis,
+            minimal_diff_summary=payload.minimal_diff_summary or payload.title,
+            base_git_sha=payload.base_git_sha,
+            config_json=payload.config_json,
+            short_code=payload.short_code,
+            idempotency_key=payload.idempotency_key,
+            thread_id=payload.thread_id,
+            parent_experiment_id=payload.parent_experiment_id,
+            baseline_anchor_id=payload.baseline_anchor_id,
+            source_origin=payload.source_origin,
+            novelty_status=novelty_enum,
+            closest_precedent_ids=payload.closest_precedent_ids,
+            prior_art_delta_summary=payload.prior_art_delta_summary,
+            diff_categories=payload.diff_categories,
+            quantitative_prediction=payload.quantitative_prediction,
+            created_by=payload.created_by,
+        )
+        exp, _report = archive_repo.create_experiment(
+            exp_create,
+            duplicate_cosine_threshold=cfg.mcp.max_duplicate_idea_cosine,
+        )
+        return _experiment_to_item(exp)
+
+    @app.post("/api/experiments/prior-art")
+    def check_prior_art(payload: PriorArtCheckRequest) -> dict[str, Any]:
+        report = archive_repo.check_idea_prior_art(
+            PriorArtQuery(
+                title=payload.title,
+                hypothesis=payload.hypothesis,
+                axis=payload.axis,
+                diff_categories=payload.diff_categories,
+                config_diff=payload.config_diff,
+                top_k=payload.top_k,
+                duplicate_cosine_threshold=payload.duplicate_cosine_threshold,
+            )
+        )
+        return report.model_dump(mode="json")
+
+    @app.get("/api/experiments/{id_or_code}", response_model=ExperimentItem)
+    def get_experiment(id_or_code: str) -> ExperimentItem:
+        exp = archive_repo.get_experiment(id_or_code)
+        if exp is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Experiment '{id_or_code}' not found.",
+            )
+        best_metrics = _best_run_metrics(db, [exp.experiment_id])
+        best_flop, best_wall = best_metrics.get(exp.experiment_id, (None, None))
+        return _experiment_to_item(exp, best_m_flop=best_flop, best_m_wallclock=best_wall)
+
+    # -----------------------------------------------------------------------
+    # 5. Runs & Telemetry
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/runs", response_model=RunListResponse)
+    def list_runs(
+        status_filter: str | None = Query(default=None, alias="status"),
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> RunListResponse:
+        cleaned_status = status_filter.strip() if status_filter and status_filter.strip() else None
+        with db.session() as sess:
+            stmt = sa.select(Run)
+            if cleaned_status:
+                stmt = stmt.where(Run.status == cleaned_status)
+            total = int(
+                sess.execute(sa.select(sa.func.count()).select_from(stmt.subquery())).scalar_one()
+            )
+            runs = list(
+                sess.execute(
+                    stmt.order_by(Run.created_at.desc(), Run.run_id.asc()).limit(limit)
+                ).scalars()
+            )
+            exp_ids = list({r.experiment_id for r in runs})
+            short_codes: dict[str, str] = {}
+            if exp_ids:
+                for exp_id, sc in sess.execute(
+                    sa.select(Experiment.experiment_id, Experiment.short_code).where(
+                        Experiment.experiment_id.in_(exp_ids)
+                    )
+                ):
+                    short_codes[str(exp_id)] = str(sc)
+
+        return RunListResponse(
+            items=[_run_to_item(r, short_codes.get(r.experiment_id)) for r in runs],
+            total=total,
+        )
+
+    @app.get("/api/runs/{run_id}", response_model=RunItem)
+    def get_run(run_id: str) -> RunItem:
+        run = archive_repo.get_run(run_id)
+        if run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Run '{run_id}' not found.",
+            )
+        exp = archive_repo.get_experiment(run.experiment_id)
+        return _run_to_item(run, exp.short_code if exp is not None else None)
+
+    @app.get("/api/runs/{run_id}/telemetry", response_model=RunTelemetryResponse)
+    def get_run_telemetry(
+        run_id: str,
+        limit: int = Query(default=500, ge=1, le=5000),
+    ) -> RunTelemetryResponse:
+        escaped = _escape_sql_literal(run_id)
+
+        def _fetch_table(table_name: str, order_by: str = "step ASC") -> list[dict[str, Any]]:
+            res = reader.query_metrics_sql(
+                f"SELECT * FROM {table_name} WHERE run_id = '{escaped}' ORDER BY {order_by}",
+                limit=limit,
+                max_bytes=2 * 1024 * 1024,
+            )
+            return _query_result_to_dicts(res)
+
+        with reader_lock:
+            reader.refresh()
+            return RunTelemetryResponse(
+                run_id=run_id,
+                step_metrics=_fetch_table("step_metrics"),
+                resource_profiles=_fetch_table("resource_profiles", "step ASC, rank ASC"),
+                optimizer_metrics=_fetch_table("optimizer_metrics", "step ASC, param_group ASC"),
+                weight_spectrum_metrics=_fetch_table(
+                    "weight_spectrum_metrics", "step ASC, layer_idx ASC"
+                ),
+                precision_metrics=_fetch_table("precision_metrics", "step ASC, layer_idx ASC"),
+                loss_anomalies=_fetch_table("loss_anomalies"),
+            )
+
+    # -----------------------------------------------------------------------
+    # 6. Idea Inbox
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/idea-inbox", response_model=IdeaListResponse)
+    def list_ideas(
+        status_filter: str | None = Query(default=None, alias="status"),
+    ) -> IdeaListResponse:
+        cleaned_status = status_filter.strip() if status_filter and status_filter.strip() else None
+        ideas = archive_repo.list_idea_inbox(status=cleaned_status, limit=200)
+        return IdeaListResponse(items=[_idea_to_item(i) for i in ideas])
+
+    @app.post(
+        "/api/idea-inbox",
+        response_model=IdeaItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_idea(payload: IdeaCreateRequest) -> IdeaItem:
+        axis_enum: ExperimentAxis | None = None
+        if payload.axis is not None and payload.axis.strip():
+            try:
+                axis_enum = ExperimentAxis(payload.axis.strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Invalid axis '{payload.axis}'.",
+                ) from exc
+        idea = archive_repo.enqueue_idea(
+            IdeaCreate(
+                title=payload.title,
+                description=payload.description,
+                axis=axis_enum,
+                source=payload.source,
+                priority=payload.priority,
+            )
+        )
+        return _idea_to_item(idea)
+
+    @app.patch("/api/idea-inbox/{idea_id}", response_model=IdeaItem)
+    def patch_idea(idea_id: str, payload: IdeaPatchRequest) -> IdeaItem:
+        try:
+            idea = archive_repo.update_idea_status(idea_id, payload.status)
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return _idea_to_item(idea)
+
+    # -----------------------------------------------------------------------
+    # 7. Incidents
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/incidents", response_model=IncidentListResponse)
+    def list_incidents(
+        status_filter: str | None = Query(default=None, alias="status"),
+        category: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+    ) -> IncidentListResponse:
+        cleaned_status = status_filter.strip() if status_filter and status_filter.strip() else None
+        cleaned_cat = category.strip() if category and category.strip() else None
+        cleaned_q = q.strip() if q and q.strip() else None
+
+        if cleaned_q:
+            matches = incident_repo.search_incidents(
+                cleaned_q,
+                category=cleaned_cat,
+                statuses=[cleaned_status] if cleaned_status else None,
+                limit=100,
+            )
+            ids = [m.incident_id for m in matches]
+            if not ids:
+                return IncidentListResponse(items=[])
+            with db.session() as sess:
+                rows_map = {
+                    inc.incident_id: inc
+                    for inc in sess.execute(
+                        sa.select(Incident).where(Incident.incident_id.in_(ids))
+                    ).scalars()
+                }
+            ordered = [rows_map[i] for i in ids if i in rows_map]
+            return IncidentListResponse(items=[_incident_to_item(inc) for inc in ordered])
+
+        with db.session() as sess:
+            stmt = sa.select(Incident)
+            if cleaned_status:
+                stmt = stmt.where(Incident.status == cleaned_status)
+            if cleaned_cat:
+                stmt = stmt.where(Incident.category == cleaned_cat)
+            rows = list(
+                sess.execute(
+                    stmt.order_by(Incident.last_seen_at.desc(), Incident.short_code.desc()).limit(
+                        200
+                    )
+                ).scalars()
+            )
+        return IncidentListResponse(items=[_incident_to_item(inc) for inc in rows])
+
+    @app.post(
+        "/api/incidents",
+        response_model=IncidentItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_incident(payload: IncidentCreateRequest) -> IncidentItem:
+        try:
+            cat_enum = IncidentCategory(payload.category)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid incident category '{payload.category}'.",
+            ) from exc
+        inc = incident_repo.upsert_incident(
+            IncidentUpsert(
+                title=payload.title,
+                category=cat_enum,
+                symptoms_summary=payload.symptoms_summary,
+                severity=payload.severity,
+                status=IncidentStatus(payload.status),
+                short_code=payload.short_code,
+                symptom_metrics_json=payload.symptom_metrics_json,
+                exception_type=payload.exception_type,
+                error_signature_regex=payload.error_signature_regex,
+                hardware_skus=payload.hardware_skus,
+                framework_backends=payload.framework_backends,
+                affected_components=payload.affected_components,
+                first_seen_git_sha=payload.first_seen_git_sha,
+                investigation_notes=payload.investigation_notes,
+                discovered_by=payload.discovered_by,
+            )
+        )
+        return _incident_to_item(inc)
+
+    @app.post("/api/incidents/match-symptoms", response_model=IncidentMatchResponse)
+    def match_symptoms(payload: IncidentMatchRequest) -> IncidentMatchResponse:
+        matches = incident_repo.match_live_telemetry_symptoms(
+            payload.metrics,
+            hardware_sku=payload.hardware_sku,
+            limit=payload.limit,
+        )
+        return IncidentMatchResponse(
+            matches=[
+                IncidentMatchItem(
+                    incident_id=m.incident_id,
+                    short_code=m.short_code,
+                    title=m.title,
+                    category=m.category,
+                    severity=m.severity,
+                    status=m.status,
+                    match_score=m.match_score,
+                    matched_by=list(m.matched_by),
+                    symptoms_summary=m.symptoms_summary,
+                    root_cause=m.root_cause,
+                    resolution_summary=m.resolution_summary,
+                    prevention_guard=m.prevention_guard,
+                    occurrence_count=m.occurrence_count,
+                )
+                for m in matches
+            ]
+        )
+
+    @app.post("/api/incidents/{id_or_code}/resolve", response_model=IncidentItem)
+    def resolve_incident(id_or_code: str, payload: IncidentResolveRequest) -> IncidentItem:
+        try:
+            inc = incident_repo.resolve_incident(
+                id_or_code,
+                IncidentResolution(
+                    root_cause=payload.root_cause,
+                    resolution_summary=payload.resolution_summary,
+                    fixed_in_git_sha=payload.fixed_in_git_sha,
+                    fix_patch_uri=payload.fix_patch_uri,
+                    verified_impact_json=payload.verified_impact_json,
+                    prevention_guard=payload.prevention_guard,
+                    resolved_by=payload.resolved_by,
+                    status=IncidentStatus(payload.status),
+                ),
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return _incident_to_item(inc)
+
+    # -----------------------------------------------------------------------
+    # 8. Connectors & Model Providers
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/connectors", response_model=ConnectorsResponse)
+    def list_connectors() -> ConnectorsResponse:
+        with db.session() as sess:
+            nodes = list(
+                sess.execute(
+                    sa.select(ClusterNode).order_by(ClusterNode.last_heartbeat_at.desc())
+                ).scalars()
+            )
+        items = [
+            ConnectorItem(
+                node_id=n.node_id,
+                connector_kind=n.connector_kind,
+                dispatch_mode=n.dispatch_mode,
+                hardware_sku=n.hardware_sku,
+                total_gpus=n.total_gpus,
+                free_gpus=n.free_gpus,
+                allowed_tiers=list(n.allowed_tiers),
+                health_status=n.health_status,
+                weekly_quota_hours=n.weekly_quota_hours,
+                weekly_quota_used_hours=n.weekly_quota_used_hours,
+                session_expires_at=n.session_expires_at.isoformat() if n.session_expires_at else None,
+                last_heartbeat_at=n.last_heartbeat_at.isoformat(),
+            )
+            for n in nodes
+        ]
+        target_dir = base_dir if base_dir is not None else Path.cwd()
+        return ConnectorsResponse(connectors=items, local_host=_local_host_stats(target_dir))
+
+    @app.get("/api/providers", response_model=ProvidersResponse)
+    def list_providers() -> ProvidersResponse:
+        with db.session() as sess:
+            db_providers = {
+                p.provider_id: p
+                for p in sess.execute(
+                    sa.select(ModelProvider).order_by(ModelProvider.priority.asc())
+                ).scalars()
+            }
+
+        role_routing = {
+            role: list(chain) for role, chain in cfg.model_providers.role_routing.items()
+        }
+        roles_by_provider: dict[str, list[str]] = {}
+        for role, chain in role_routing.items():
+            for pid in chain:
+                roles_by_provider.setdefault(pid, []).append(role)
+
+        items: list[ProviderStatusItem] = []
+        seen_ids: set[str] = set()
+
+        for pid, row in db_providers.items():
+            seen_ids.add(pid)
+            items.append(
+                ProviderStatusItem(
+                    provider_id=row.provider_id,
+                    provider_kind=row.provider_kind,
+                    billing_mode=row.billing_mode,
+                    default_model=row.default_model,
+                    endpoint_or_command=row.endpoint_or_command,
+                    assigned_roles=list(row.assigned_roles) or roles_by_provider.get(pid, []),
+                    status=row.status,
+                    quota_window_reset_at=(
+                        row.quota_window_reset_at.isoformat()
+                        if row.quota_window_reset_at
+                        else None
+                    ),
+                )
+            )
+
+        for pid, entry in cfg.model_providers.providers().items():
+            if pid in seen_ids:
+                continue
+            items.append(
+                ProviderStatusItem(
+                    provider_id=pid,
+                    provider_kind=entry.kind.value,
+                    billing_mode=entry.billing_mode,
+                    default_model=entry.default_model or "",
+                    endpoint_or_command=entry.base_url or entry.command or "",
+                    assigned_roles=roles_by_provider.get(pid, []),
+                    status="healthy",
+                    quota_window_reset_at=None,
+                )
+            )
+
+        return ProvidersResponse(providers=items, role_routing=role_routing)
+
+    # -----------------------------------------------------------------------
+    # 9. Notebook Workbench (static `/gateway-status` registered BEFORE `/{notebook_id}`)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/notebooks", response_model=NotebookListResponse)
+    def list_notebooks() -> NotebookListResponse:
+        return NotebookListResponse(items=notebook_service.list_notebooks())
+
+    @app.get("/api/notebooks/gateway-status", response_model=GatewayStatusResponse)
+    def get_notebook_gateway_status() -> GatewayStatusResponse:
+        return notebook_service.check_gateway_status()
+
+    @app.post(
+        "/api/notebooks",
+        response_model=NotebookItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_notebook(payload: NotebookCreateRequest) -> NotebookItem:
+        try:
+            return notebook_service.create_notebook(
+                title=payload.title,
+                kernel_target=payload.kernel_target,
+                experiment_id=payload.experiment_id,
+                run_id=payload.run_id,
+                thread_id=payload.thread_id,
+                notebook_kind=payload.notebook_kind,
+                created_by=payload.created_by,
+                summary=payload.summary,
+                cells=payload.cells,
+            )
+        except NotebookValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    @app.get("/api/notebooks/{notebook_id}", response_model=NotebookDetail)
+    def get_notebook(notebook_id: str) -> NotebookDetail:
+        try:
+            return notebook_service.get_notebook(notebook_id)
+        except NotebookNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.post("/api/notebooks/{notebook_id}/execute", response_model=NotebookExecuteResult)
+    def execute_notebook_cell(
+        notebook_id: str,
+        payload: NotebookExecuteRequest,
+    ) -> NotebookExecuteResult:
+        try:
+            return notebook_service.execute_cell(
+                notebook_id,
+                payload.cell_index,
+                source=payload.source,
+                timeout_sec=payload.timeout_sec,
+            )
+        except NotebookNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except NotebookValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    # -----------------------------------------------------------------------
+    # 10. Sealed Audit (Hard HUMAN_ADMIN + optional token guard)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/sealed-audit/results", response_model=SealedEvalListResponse)
+    def list_sealed_eval_results(
+        x_reishi_admin_token: str | None = Header(default=None, alias="X-Reishi-Admin-Token"),
+    ) -> SealedEvalListResponse:
+        mgr = _require_sealed_admin(x_reishi_admin_token)
+        with mgr.sealed_session() as sess:
+            rows = list(
+                sess.execute(
+                    sa.select(SealedEvalResult).order_by(SealedEvalResult.evaluated_at.desc())
+                ).scalars()
+            )
+        return SealedEvalListResponse(
+            items=[
+                SealedEvalItem(
+                    audit_id=r.audit_id,
+                    run_id=r.run_id,
+                    step=r.step,
+                    sealed_suite_id=r.sealed_suite_id,
+                    eval_harness_sha=r.eval_harness_sha,
+                    trigger_reason=r.trigger_reason,
+                    bpb=r.bpb,
+                    log_ppl=r.log_ppl,
+                    dev_vs_sealed_gap_bpb=r.dev_vs_sealed_gap_bpb,
+                    evaluated_at=r.evaluated_at.isoformat(),
+                )
+                for r in rows
+            ]
+        )
+
+    @app.get("/api/sealed-audit/alerts", response_model=DivergenceAlertListResponse)
+    def list_sealed_divergence_alerts(
+        x_reishi_admin_token: str | None = Header(default=None, alias="X-Reishi-Admin-Token"),
+    ) -> DivergenceAlertListResponse:
+        mgr = _require_sealed_admin(x_reishi_admin_token)
+        with mgr.sealed_session() as sess:
+            rows = list(
+                sess.execute(
+                    sa.select(SealedDivergenceAlert).order_by(
+                        SealedDivergenceAlert.created_at.desc()
+                    )
+                ).scalars()
+            )
+        return DivergenceAlertListResponse(
+            items=[
+                DivergenceAlertItem(
+                    alert_id=a.alert_id,
+                    run_id=a.run_id,
+                    sealed_suite_id=a.sealed_suite_id,
+                    dev_bpb=a.dev_bpb,
+                    sealed_bpb=a.sealed_bpb,
+                    gap_delta_bpb=a.gap_delta_bpb,
+                    severity=a.severity,
+                    acknowledged=a.acknowledged,
+                    created_at=a.created_at.isoformat(),
+                )
+                for a in rows
+            ]
+        )
+
+    # -----------------------------------------------------------------------
+    # 11. Server-Sent Events (SSE)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/events/stream")
+    async def events_stream(
+        request: Request,
+        once: bool = Query(default=False),
+    ) -> StreamingResponse:
+        async def _event_gen() -> AsyncIterator[str]:
+            while True:
+                snapshot = await asyncio.to_thread(
+                    _build_health_snapshot,
+                    cfg,
+                    db,
+                    reader,
+                    reader_lock=reader_lock,
+                    human_admin_enabled=enable_human_admin,
+                )
+                yield f"event: snapshot\ndata: {snapshot.model_dump_json()}\n\n"
+                if once:
+                    return
+                await asyncio.sleep(2.0)
+                if await request.is_disconnected():
+                    return
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # -----------------------------------------------------------------------
+    # 12. Ephemeral Worker Relay (/api/relay/*)
+    # -----------------------------------------------------------------------
+
+    @app.post("/api/relay/register", response_model=RelayRegisterResponse)
+    def relay_register(payload: RelayRegisterRequest) -> RelayRegisterResponse:
+        try:
+            return relay_service.register_worker(
+                worker_id=payload.worker_id,
+                connector_kind=payload.connector_kind,
+                hardware_sku=payload.hardware_sku,
+                total_gpus=payload.total_gpus,
+                free_gpus=payload.free_gpus,
+                allowed_tiers=payload.allowed_tiers,
+                requested_hours=payload.requested_hours,
+                weekly_quota_hours=payload.weekly_quota_hours,
+                weekly_quota_used_hours=payload.weekly_quota_used_hours,
+                session_ttl_sec=payload.session_ttl_sec,
+            )
+        except RelayQuotaError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=str(exc),
+            ) from exc
+        except RelayValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    @app.post("/api/relay/jobs/poll", response_model=RelayPollResponse)
+    def relay_poll_job(
+        payload: RelayPollRequest | None = None,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> RelayPollResponse:
+        token = _extract_bearer_token(authorization)
+        try:
+            return relay_service.poll_job(
+                token,
+                allowed_tiers=payload.allowed_tiers if payload is not None else None,
+            )
+        except RelayAuthError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    @app.post("/api/relay/runs/{run_id}/telemetry", response_model=RelayTelemetryResponse)
+    def relay_upload_telemetry(
+        run_id: str,
+        payload: RelayTelemetryRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> RelayTelemetryResponse:
+        token = _extract_bearer_token(authorization)
+        try:
+            return relay_service.upload_telemetry(
+                token,
+                run_id,
+                payload.table_name,
+                payload.rows,
+            )
+        except RelayAuthError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        except RelayNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except RelayValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    @app.post("/api/relay/runs/{run_id}/checkpoint", response_model=RelayCheckpointResponse)
+    def relay_upload_checkpoint(
+        run_id: str,
+        payload: RelayCheckpointRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> RelayCheckpointResponse:
+        token = _extract_bearer_token(authorization)
+        try:
+            return relay_service.upload_checkpoint(
+                token,
+                run_id,
+                payload.step,
+                payload.payload_base64,
+                retention_policy=payload.retention_policy,
+            )
+        except RelayAuthError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        except RelayNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except RelayValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    @app.post("/api/relay/runs/{run_id}/handoff", response_model=RelayHandoffResponse)
+    def relay_handoff(
+        run_id: str,
+        payload: RelayHandoffRequest,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> RelayHandoffResponse:
+        token = _extract_bearer_token(authorization)
+        try:
+            return relay_service.handoff_preempted(
+                token,
+                run_id,
+                payload.resume_step,
+                reason=payload.reason,
+            )
+        except RelayAuthError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        except RelayNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except RelayValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    # -----------------------------------------------------------------------
+    # Optional SPA Static Fallback (registered AFTER all /api/* routes)
+    # -----------------------------------------------------------------------
+
+    if static_dist_dir is not None:
+        dist_root = static_dist_dir.expanduser().resolve()
+        index_html = dist_root / "index.html"
+        if index_html.is_file():
+
+            @app.get("/{full_path:path}", include_in_schema=False)
+            def serve_spa(full_path: str) -> FileResponse:
+                if full_path == "api" or full_path.startswith("api/"):
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="API endpoint not found.",
+                    )
+                if full_path:
+                    candidate = (dist_root / full_path).resolve()
+                    if candidate.is_relative_to(dist_root) and candidate.is_file():
+                        return FileResponse(candidate)
+                return FileResponse(index_html)
+
+    return app
+
+
+__all__ = ["create_app"]

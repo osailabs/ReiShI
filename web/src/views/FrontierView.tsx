@@ -1,0 +1,727 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { EChartsCoreOption } from 'echarts';
+import { Crosshair, Filter, Layers, TrendingDown } from 'lucide-react';
+import { reishiApi } from '../api/client';
+import type { FrontierViewResponse, FrontierXAxis } from '../api/types';
+import { EChart } from '../components/EChart';
+import { EmptyState } from '../components/EmptyState';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { Badge } from '../components/StatusBadges';
+import {
+  computeIsoLossCrosshair,
+  extractAnchorCurvePoints,
+  formatBpb,
+  formatMultiplier,
+  formatSci,
+  formatTimestamp,
+  formatXValue,
+} from '../utils/format';
+
+interface FrontierViewProps {
+  refreshToken: number;
+}
+
+const AXIS_LABELS: Record<FrontierXAxis, string> = {
+  direct_flops: 'Direct FLOPs',
+  all_in_flops: 'All-In FLOPs',
+  wallclock: 'Wallclock GPU-hrs',
+};
+
+const PARETO_COLORS = ['#22d3ee', '#34d399', '#38bdf8', '#a78bfa'];
+const CANDIDATE_COLORS = ['#64748b', '#475569', '#60a5fa', '#818cf8'];
+
+export function FrontierView({ refreshToken }: FrontierViewProps) {
+  const [xAxis, setXAxis] = useState<FrontierXAxis>('direct_flops');
+  const [suiteInput, setSuiteInput] = useState('');
+  const [evalSuiteId, setEvalSuiteId] = useState('');
+  const [data, setData] = useState<FrontierViewResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [isoLossBpb, setIsoLossBpb] = useState<number | null>(null);
+  const [waterfallMode, setWaterfallMode] = useState<'both' | 'flop' | 'wallclock'>('both');
+
+  const fetchData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await reishiApi.getFrontierView({
+        evalSuiteId: evalSuiteId || undefined,
+        xAxis,
+      });
+      setData(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [evalSuiteId, xAxis]);
+
+  useEffect(() => {
+    void fetchData();
+  }, [fetchData, refreshToken]);
+
+  const bpbRange = useMemo(() => {
+    if (!data) return null;
+    const values: number[] = [];
+    for (const s of data.internal_series) {
+      for (const p of s.points) {
+        if (Number.isFinite(p.bpb)) values.push(p.bpb);
+      }
+    }
+    if (xAxis !== 'wallclock') {
+      for (const m of data.external_models) {
+        if (m.bpb !== null && Number.isFinite(m.bpb)) values.push(m.bpb);
+      }
+    }
+    if (values.length === 0) return null;
+    return {
+      min: Math.min(...values),
+      max: Math.max(...values),
+    };
+  }, [data, xAxis]);
+
+  useEffect(() => {
+    if (!bpbRange) {
+      setIsoLossBpb(null);
+      return;
+    }
+    setIsoLossBpb((prev) => {
+      if (prev !== null && prev >= bpbRange.min && prev <= bpbRange.max) {
+        return prev;
+      }
+      return Number(((bpbRange.min + bpbRange.max) / 2).toFixed(4));
+    });
+  }, [bpbRange]);
+
+  const isoCrosshair = useMemo(() => {
+    if (!data || isoLossBpb === null) return null;
+    return computeIsoLossCrosshair(
+      isoLossBpb,
+      data.internal_series,
+      data.active_anchor,
+      data.external_models,
+      xAxis,
+    );
+  }, [data, isoLossBpb, xAxis]);
+
+  const frontierOption = useMemo<EChartsCoreOption>(() => {
+    if (!data) return {};
+    const allX: number[] = [];
+    const series: Record<string, unknown>[] = [];
+
+    let paretoIdx = 0;
+    let candidateIdx = 0;
+
+    for (const run of data.internal_series) {
+      const pts = run.points
+        .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb))
+        .sort((a, b) => a.x - b.x)
+        .map((p) => {
+          allX.push(p.x);
+          return {
+            value: [p.x, p.bpb],
+            step: p.step,
+            tokensSeen: p.tokens_seen,
+            wallclock: p.wallclock_gpu_hours,
+            ts: p.ts,
+          };
+        });
+      if (pts.length === 0) continue;
+
+      const label = run.experiment_short_code
+        ? `${run.experiment_short_code} · ${run.run_id}`
+        : run.run_id;
+      const color = run.is_pareto_frontier
+        ? PARETO_COLORS[paretoIdx++ % PARETO_COLORS.length]
+        : CANDIDATE_COLORS[candidateIdx++ % CANDIDATE_COLORS.length];
+
+      series.push({
+        name: label,
+        type: 'line',
+        data: pts,
+        showSymbol: pts.length <= 12,
+        symbolSize: run.is_pareto_frontier ? 7 : 5,
+        smooth: false,
+        lineStyle: {
+          color,
+          width: run.is_pareto_frontier ? 2.8 : 1.5,
+          type: run.is_pareto_frontier ? 'solid' : 'dashed',
+          opacity: run.is_pareto_frontier ? 1 : 0.72,
+        },
+        itemStyle: { color },
+        z: run.is_pareto_frontier ? 5 : 2,
+      });
+    }
+
+    if (xAxis !== 'wallclock') {
+      const publishedData = data.external_models
+        .filter((m) => m.bpb !== null && m.pretrain_flops > 0 && m.flops_source_type === 'published')
+        .map((m) => {
+          allX.push(m.pretrain_flops);
+          return {
+            name: m.model_name,
+            value: [m.pretrain_flops, m.bpb],
+            organization: m.organization,
+            sourceType: m.flops_source_type,
+            relativeFlops: m.relative_flops,
+          };
+        });
+
+      if (publishedData.length > 0) {
+        series.push({
+          name: 'External (published FLOPs)',
+          type: 'scatter',
+          symbol: 'diamond',
+          symbolSize: 12,
+          data: publishedData,
+          itemStyle: { color: '#f59e0b', borderColor: '#fef3c7', borderWidth: 1 },
+          label: {
+            show: true,
+            position: 'top',
+            formatter: (p: { data?: { name?: string } }) => p.data?.name ?? '',
+            color: '#fcd34d',
+            fontSize: 10,
+          },
+          z: 8,
+        });
+      }
+
+      const estimatedData = data.external_models
+        .filter((m) => m.bpb !== null && m.pretrain_flops > 0 && m.flops_source_type !== 'published')
+        .map((m) => {
+          allX.push(m.pretrain_flops);
+          return {
+            name: m.model_name,
+            value: [m.pretrain_flops, m.bpb],
+            organization: m.organization,
+            sourceType: m.flops_source_type,
+            relativeFlops: m.relative_flops,
+          };
+        });
+
+      if (estimatedData.length > 0) {
+        series.push({
+          name: 'External (estimated FLOPs)',
+          type: 'scatter',
+          symbol: 'triangle',
+          symbolSize: 11,
+          data: estimatedData,
+          itemStyle: { color: '#fb7185', borderColor: '#ffe4e6', borderWidth: 1 },
+          label: {
+            show: true,
+            position: 'top',
+            formatter: (p: { data?: { name?: string } }) => p.data?.name ?? '',
+            color: '#fda4af',
+            fontSize: 10,
+          },
+          z: 7,
+        });
+      }
+    }
+
+    const anchorCurve = extractAnchorCurvePoints(data.active_anchor, allX);
+    if (anchorCurve.length > 0) {
+      series.push({
+        name: `Anchor (${data.active_anchor?.version_tag ?? 'active'})`,
+        type: 'line',
+        data: anchorCurve,
+        showSymbol: false,
+        smooth: true,
+        lineStyle: {
+          color: '#e2e8f0',
+          width: 1.8,
+          type: 'dotted',
+          opacity: 0.85,
+        },
+        itemStyle: { color: '#e2e8f0' },
+        z: 4,
+      });
+    }
+
+    if (isoLossBpb !== null && series.length > 0) {
+      series[0] = {
+        ...series[0],
+        markLine: {
+          silent: true,
+          symbol: 'none',
+          lineStyle: {
+            color: '#22d3ee',
+            type: 'dashed',
+            width: 1.4,
+            opacity: 0.8,
+          },
+          label: {
+            show: true,
+            position: 'insideEndTop',
+            formatter: `Iso-loss ${isoLossBpb.toFixed(4)} BPB`,
+            color: '#67e8f9',
+            fontFamily: 'JetBrains Mono, monospace',
+            fontSize: 10,
+          },
+          data: [{ yAxis: isoLossBpb }],
+        },
+      };
+    }
+
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'item',
+        backgroundColor: '#0b1018',
+        borderColor: '#334155',
+        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
+        formatter: (params: unknown) => {
+          const p = params as {
+            seriesName?: string;
+            value?: number[];
+            data?: {
+              name?: string;
+              organization?: string;
+              sourceType?: string;
+              step?: number;
+              tokensSeen?: number;
+              relativeFlops?: number | null;
+            };
+          };
+          const val = p.value ?? [];
+          const xText = formatXValue(val[0], xAxis);
+          const yText = formatBpb(val[1], 4);
+          if (p.data?.organization) {
+            return [
+              `<strong>${p.data.name ?? p.seriesName}</strong>`,
+              `${p.data.organization} (${p.data.sourceType})`,
+              `${AXIS_LABELS[xAxis]}: ${xText}`,
+              `BPB: ${yText}`,
+              p.data.relativeFlops != null ? `Relative FLOPs: ${formatMultiplier(p.data.relativeFlops)}` : '',
+            ]
+              .filter(Boolean)
+              .join('<br/>');
+          }
+          return [
+            `<strong>${p.seriesName}</strong>`,
+            `${AXIS_LABELS[xAxis]}: ${xText}`,
+            `BPB: ${yText}`,
+            p.data?.step !== undefined ? `Step: ${p.data.step.toLocaleString()}` : '',
+            p.data?.tokensSeen !== undefined ? `Tokens: ${formatSci(p.data.tokensSeen, 2)}` : '',
+          ]
+            .filter(Boolean)
+            .join('<br/>');
+        },
+      },
+      legend: {
+        type: 'scroll',
+        bottom: 0,
+        textStyle: { color: '#94a3b8', fontSize: 11 },
+        pageIconColor: '#22d3ee',
+        pageTextStyle: { color: '#94a3b8' },
+      },
+      grid: { top: 30, left: 68, right: 28, bottom: 56 },
+      xAxis: {
+        type: 'log',
+        name: AXIS_LABELS[xAxis],
+        nameLocation: 'middle',
+        nameGap: 28,
+        nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+        axisLine: { lineStyle: { color: '#334155' } },
+        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+        axisLabel: {
+          color: '#94a3b8',
+          fontFamily: 'JetBrains Mono, monospace',
+          fontSize: 10,
+          formatter: (val: number) => (xAxis === 'wallclock' ? `${val}` : formatSci(val, 1)),
+        },
+      },
+      yAxis: {
+        type: 'value',
+        name: 'BPB ↓',
+        nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+        scale: true,
+        axisLine: { lineStyle: { color: '#334155' } },
+        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+        axisLabel: {
+          color: '#94a3b8',
+          fontFamily: 'JetBrains Mono, monospace',
+          fontSize: 10,
+          formatter: (val: number) => val.toFixed(3),
+        },
+      },
+      series,
+    };
+  }, [data, xAxis, isoLossBpb]);
+
+  const waterfallOption = useMemo<EChartsCoreOption>(() => {
+    if (!data || data.waterfall.length === 0) return {};
+    const sorted = [...data.waterfall].sort((a, b) => a.generation_seq - b.generation_seq);
+    const labels = sorted.map((w) => `G${w.generation_seq}: ${w.label}`);
+    const series: Record<string, unknown>[] = [];
+
+    if (waterfallMode === 'both' || waterfallMode === 'flop') {
+      series.push(
+        {
+          name: 'Incremental M_FLOP',
+          type: 'bar',
+          data: sorted.map((w) => w.incremental_m_flop),
+          itemStyle: { color: '#06b6d4', borderRadius: [4, 4, 0, 0] },
+          barMaxWidth: 28,
+        },
+        {
+          name: 'Cumulative M_FLOP',
+          type: 'line',
+          data: sorted.map((w) => w.cumulative_m_flop),
+          lineStyle: { color: '#22d3ee', width: 2.2 },
+          itemStyle: { color: '#22d3ee' },
+          symbolSize: 7,
+        },
+      );
+    }
+
+    if (waterfallMode === 'both' || waterfallMode === 'wallclock') {
+      series.push(
+        {
+          name: 'Incremental M_wallclock',
+          type: 'bar',
+          data: sorted.map((w) => w.incremental_m_wallclock),
+          itemStyle: { color: '#10b981', borderRadius: [4, 4, 0, 0] },
+          barMaxWidth: 28,
+        },
+        {
+          name: 'Cumulative M_wallclock',
+          type: 'line',
+          data: sorted.map((w) => w.cumulative_m_wallclock),
+          lineStyle: { color: '#34d399', width: 2.2, type: 'dashed' },
+          itemStyle: { color: '#34d399' },
+          symbolSize: 7,
+        },
+      );
+    }
+
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#0b1018',
+        borderColor: '#334155',
+        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
+      },
+      legend: {
+        bottom: 0,
+        textStyle: { color: '#94a3b8', fontSize: 11 },
+      },
+      grid: { top: 24, left: 56, right: 24, bottom: 64 },
+      xAxis: {
+        type: 'category',
+        data: labels,
+        axisLine: { lineStyle: { color: '#334155' } },
+        axisLabel: { color: '#94a3b8', fontSize: 10, rotate: labels.length > 5 ? 20 : 0 },
+      },
+      yAxis: {
+        type: 'value',
+        name: 'Multiplier (×)',
+        nameTextStyle: { color: '#94a3b8', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
+        axisLine: { lineStyle: { color: '#334155' } },
+        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+        axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+      },
+      series,
+    };
+  }, [data, waterfallMode]);
+
+  const isEmpty =
+    !loading &&
+    data !== null &&
+    data.internal_series.length === 0 &&
+    data.external_models.length === 0;
+
+  return (
+    <div className="space-y-5">
+      {/* Header Controls */}
+      <div className="telemetry-panel flex flex-wrap items-center justify-between gap-4 p-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
+            {(['direct_flops', 'all_in_flops', 'wallclock'] as FrontierXAxis[]).map((axis) => (
+              <button
+                key={axis}
+                type="button"
+                onClick={() => setXAxis(axis)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                  xAxis === axis
+                    ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-500/40'
+                    : 'text-slate-400 hover:bg-obsidian-800 hover:text-slate-200'
+                }`}
+              >
+                {AXIS_LABELS[axis]}
+              </button>
+            ))}
+          </div>
+
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setEvalSuiteId(suiteInput.trim());
+            }}
+          >
+            <Filter className="h-3.5 w-3.5 text-slate-500" />
+            <input
+              type="text"
+              value={suiteInput}
+              onChange={(e) => setSuiteInput(e.target.value)}
+              placeholder="eval_suite_id (optional)"
+              aria-label="Evaluation suite ID filter"
+              className="telemetry-input w-48 font-mono text-xs"
+            />
+            <button type="submit" className="telemetry-btn-secondary">
+              Apply
+            </button>
+            {evalSuiteId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSuiteInput('');
+                  setEvalSuiteId('');
+                }}
+                className="text-xs text-slate-400 hover:text-slate-200"
+              >
+                Clear
+              </button>
+            )}
+          </form>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {data?.eval_suite_id && (
+            <Badge tone="cyan">suite: {data.eval_suite_id}</Badge>
+          )}
+          {data?.bootstrap_mode && (
+            <Badge tone="amber">bootstrap mode</Badge>
+          )}
+          {data?.active_anchor ? (
+            <Badge tone="emerald">
+              anchor: {data.active_anchor.version_tag}
+            </Badge>
+          ) : (
+            <Badge tone="slate">no active anchor</Badge>
+          )}
+        </div>
+      </div>
+
+      {error && <ErrorBanner message={error} onRetry={fetchData} />}
+
+      {loading && !data ? (
+        <div className="telemetry-panel flex h-80 items-center justify-center font-mono text-xs text-slate-400">
+          Loading frontier telemetry…
+        </div>
+      ) : isEmpty ? (
+        <EmptyState
+          icon={<TrendingDown className="h-5 w-5" />}
+          title="No Frontier Runs or External Reference Models Yet"
+          description="The backend returned 0 internal evaluation trajectories and 0 external reference models for this suite. ReiShI never plots simulated scaling curves—ingest real experiment runs or external model baselines to populate the BPB vs. Compute frontier."
+          commandHint="reishi ingest --help&#10;reishi eval-suite list"
+        />
+      ) : data ? (
+        <>
+          {/* Main Frontier Chart + Iso-Loss Readout */}
+          <div className="grid gap-5 xl:grid-cols-4">
+            <div className="telemetry-panel p-4 xl:col-span-3">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Uncheatable Scaling Frontier — BPB ↓ vs. {AXIS_LABELS[xAxis]}
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    Click chart area or adjust target BPB to compute live iso-loss effective compute multipliers.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+                  <span>{data.internal_series.length} internal runs</span>
+                  <span className="text-slate-700">•</span>
+                  <span>
+                    {data.internal_series.filter((r) => r.is_pareto_frontier).length} Pareto
+                  </span>
+                  <span className="text-slate-700">•</span>
+                  <span>{data.external_models.length} external</span>
+                </div>
+              </div>
+              <EChart
+                option={frontierOption}
+                height={420}
+                ariaLabel={`Frontier chart BPB vs ${AXIS_LABELS[xAxis]}`}
+                testId="frontier-chart"
+                onZrClickY={(yVal) => {
+                  if (bpbRange && yVal >= bpbRange.min && yVal <= bpbRange.max) {
+                    setIsoLossBpb(Number(yVal.toFixed(4)));
+                  }
+                }}
+              />
+            </div>
+
+            <div className="space-y-4">
+              {/* Iso-Loss Crosshair Control & Readout */}
+              <div className="telemetry-panel p-4">
+                <div className="flex items-center gap-2 text-xs font-semibold text-cyan-300">
+                  <Crosshair className="h-4 w-4" />
+                  Iso-Loss Crosshair
+                </div>
+                {bpbRange ? (
+                  <div className="mt-3 space-y-3">
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-400">
+                        <label htmlFor="iso-loss-slider">Target BPB</label>
+                        <span className="font-mono text-cyan-200 tabular-nums">
+                          {isoLossBpb !== null ? isoLossBpb.toFixed(4) : '—'}
+                        </span>
+                      </div>
+                      <input
+                        id="iso-loss-slider"
+                        type="range"
+                        min={bpbRange.min}
+                        max={bpbRange.max}
+                        step={Math.max((bpbRange.max - bpbRange.min) / 200, 0.0001)}
+                        value={isoLossBpb ?? bpbRange.min}
+                        onChange={(e) => setIsoLossBpb(Number(e.target.value))}
+                        className="mt-1.5 w-full accent-cyan-400"
+                      />
+                    </div>
+
+                    <div className="space-y-2 rounded-lg border border-slate-800 bg-obsidian-950 p-3 font-mono text-[11px] tabular-nums">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Best Internal</span>
+                        <span className="truncate text-slate-100">
+                          {isoCrosshair?.bestInternalLabel ?? '—'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Required X</span>
+                        <span className="text-cyan-300">
+                          {formatXValue(isoCrosshair?.bestInternalX, xAxis)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Anchor X</span>
+                        <span className="text-slate-200">
+                          {formatXValue(isoCrosshair?.anchorX, xAxis)}
+                        </span>
+                      </div>
+                      <div className="border-t border-slate-800 pt-2 flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Effective Mult.</span>
+                        <span className="text-sm font-semibold text-emerald-300">
+                          {formatMultiplier(isoCrosshair?.effectiveMultiplierVsAnchor)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {isoCrosshair?.nearestExternal && (
+                      <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 p-3 font-mono text-[11px]">
+                        <div className="text-amber-300">Nearest External</div>
+                        <div className="mt-1 font-semibold text-slate-100">
+                          {isoCrosshair.nearestExternal.modelName}
+                        </div>
+                        <div className="text-slate-400">
+                          {isoCrosshair.nearestExternal.organization} · BPB{' '}
+                          {formatBpb(isoCrosshair.nearestExternal.bpb)}
+                        </div>
+                        <div className="mt-1 text-amber-200">
+                          vs Best Internal:{' '}
+                          {formatMultiplier(isoCrosshair.nearestExternal.multiplierVsBest)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="mt-2 text-xs text-slate-500">
+                    No BPB trajectory points available for crosshair interpolation.
+                  </p>
+                )}
+              </div>
+
+              {/* Active Anchor Metadata */}
+              <div className="telemetry-panel p-4">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                  <Layers className="h-4 w-4 text-slate-400" />
+                  Active Anchor
+                </div>
+                {data.active_anchor ? (
+                  <dl className="mt-3 space-y-1.5 font-mono text-[11px]">
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-500">Tag</dt>
+                      <dd className="text-slate-100">{data.active_anchor.version_tag}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-500">Promoted From</dt>
+                      <dd className="truncate text-cyan-300">
+                        {data.active_anchor.promoted_from_run_id ?? '—'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-500">Created</dt>
+                      <dd className="text-slate-300">
+                        {formatTimestamp(data.active_anchor.created_at)}
+                      </dd>
+                    </div>
+                    {Object.keys(data.active_anchor.curve_fit_params).length > 0 && (
+                      <div className="mt-2 rounded border border-slate-800 bg-obsidian-950 p-2 text-[10px] text-slate-400">
+                        {Object.entries(data.active_anchor.curve_fit_params).map(([k, v]) => (
+                          <div key={k} className="flex justify-between">
+                            <span>{k}</span>
+                            <span className="text-slate-200">{formatSci(v, 3)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </dl>
+                ) : (
+                  <p className="mt-2 text-xs text-slate-500">
+                    No active frontier anchor promoted yet for this suite and axis.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Compounded Multiplier Waterfall */}
+          <div className="telemetry-panel p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Compounded Multiplier Waterfall
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  Incremental and cumulative M_FLOP &amp; M_wallclock per promoted frontier generation.
+                </p>
+              </div>
+              <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
+                {(['both', 'flop', 'wallclock'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setWaterfallMode(m)}
+                    className={`rounded px-2.5 py-1 font-mono text-[11px] ${
+                      waterfallMode === m
+                        ? 'bg-cyan-500/20 text-cyan-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {m === 'both' ? 'Both' : m === 'flop' ? 'M_FLOP' : 'M_wallclock'}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {data.waterfall.length === 0 ? (
+              <EmptyState
+                title="No Frontier Promotions Recorded"
+                description="Compounded multiplier bars appear automatically as candidate runs beat the active frontier anchor and are promoted."
+              />
+            ) : (
+              <EChart
+                option={waterfallOption}
+                height={300}
+                ariaLabel="Compounded multiplier waterfall chart"
+                testId="waterfall-chart"
+              />
+            )}
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}

@@ -118,7 +118,9 @@ from reishi.storage.telemetry_query import (
     TELEMETRY_VIEWS,
     DuckDBTelemetryReader,
     QueryResult,
+    RemoteS3ParquetConfig,
     SqlSandboxError,
+    build_s3_config_statements,
     validate_readonly_sql,
 )
 
@@ -201,6 +203,7 @@ __all__ = [
     "ProtectedArtifactError",
     "QueryResult",
     "ReishiBase",
+    "RemoteS3ParquetConfig",
     "ResearchThread",
     "RetentionPolicy",
     "RolePermissionError",
@@ -221,6 +224,7 @@ __all__ = [
     "WatchdogAlert",
     "WaterfallEntryCreate",
     "WeightIntervention",
+    "build_s3_config_statements",
     "compute_prior_art_similarity",
     "config_overlap_similarity",
     "cosine_similarity",

@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import time
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 import duckdb
 import pyarrow as pa
 import sqlglot
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from reishi.common.config import ReishiConfig
+from reishi.common.enums import StorageMode
 from reishi.common.paths import resolve_path
 from reishi.storage.parquet_schemas import TABLE_PARTITION_KEY, TELEMETRY_TABLE_SCHEMAS
 
@@ -428,13 +431,134 @@ def _escape_sql_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
+def _strip_endpoint_scheme(endpoint: str) -> tuple[str, bool]:
+    """Return `(host_port_path, use_ssl)` from an S3/MinIO endpoint URL or host string."""
+    raw = endpoint.strip()
+    if not raw:
+        raise ValueError("s3_endpoint must be a non-empty host or URL.")
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(
+                f"s3_endpoint must use http:// or https:// scheme with a valid host, got {endpoint!r}."
+            )
+        use_ssl = parsed.scheme == "https"
+        stripped = f"{parsed.netloc}{parsed.path}".rstrip("/")
+        return stripped, use_ssl
+    return raw.rstrip("/"), True
+
+
+class RemoteS3ParquetConfig(BaseModel):
+    """Configuration for reading Hive-partitioned Parquet telemetry over DuckDB `httpfs`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    remote_parquet_uri: str
+    s3_endpoint: str
+    s3_region: str = "us-east-1"
+    access_key: str
+    secret_key: str
+    use_ssl: bool = True
+    url_style: Literal["path", "vhost"] = "path"
+
+    @field_validator("remote_parquet_uri")
+    @classmethod
+    def _validate_s3_uri(cls, value: str) -> str:
+        raw = value.strip()
+        parsed = urlparse(raw)
+        if parsed.scheme != "s3" or not parsed.netloc:
+            raise ValueError(
+                f"remote_parquet_uri must be a valid s3://bucket/prefix URI, got {value!r}."
+            )
+        return raw.rstrip("/")
+
+    @field_validator("s3_endpoint")
+    @classmethod
+    def _validate_endpoint(cls, value: str) -> str:
+        stripped, _ = _strip_endpoint_scheme(value)
+        return stripped
+
+    def normalized_endpoint(self) -> str:
+        """Return endpoint without scheme or trailing slash, suitable for DuckDB `httpfs`."""
+        stripped, _ = _strip_endpoint_scheme(self.s3_endpoint)
+        return stripped
+
+    def table_glob_uri(self, table_name: str) -> str:
+        """Return `s3://<bucket>/<prefix>/<table_name>/**/*.parquet`."""
+        parsed = urlparse(self.remote_parquet_uri)
+        bucket = parsed.netloc
+        prefix = parsed.path.strip("/")
+        if prefix:
+            return f"s3://{bucket}/{prefix}/{table_name}/**/*.parquet"
+        return f"s3://{bucket}/{table_name}/**/*.parquet"
+
+
+def build_s3_config_statements(
+    remote_s3: RemoteS3ParquetConfig,
+    *,
+    load_httpfs: bool = True,
+    redact_secrets: bool = False,
+) -> list[str]:
+    """Build DuckDB SQL statements to configure `httpfs` and the `reishi_s3` secret."""
+    stmts: list[str] = []
+    if load_httpfs:
+        stmts.append("LOAD httpfs")
+    endpoint = _escape_sql_literal(remote_s3.normalized_endpoint())
+    region = _escape_sql_literal(remote_s3.s3_region)
+    key_id = "***REDACTED***" if redact_secrets else _escape_sql_literal(remote_s3.access_key)
+    secret = "***REDACTED***" if redact_secrets else _escape_sql_literal(remote_s3.secret_key)
+    use_ssl_sql = "true" if remote_s3.use_ssl else "false"
+    url_style = _escape_sql_literal(remote_s3.url_style)
+    stmts.append(
+        "CREATE OR REPLACE SECRET reishi_s3 ("
+        "TYPE s3, "
+        f"KEY_ID '{key_id}', "
+        f"SECRET '{secret}', "
+        f"REGION '{region}', "
+        f"ENDPOINT '{endpoint}', "
+        f"URL_STYLE '{url_style}', "
+        f"USE_SSL {use_ssl_sql}"
+        ")"
+    )
+    return stmts
+
+
+def _build_remote_view_sql(remote_s3: RemoteS3ParquetConfig, table_name: str) -> str:
+    glob_uri = _escape_sql_literal(remote_s3.table_glob_uri(table_name))
+    part_key = TABLE_PARTITION_KEY[table_name]
+    return (
+        f'CREATE OR REPLACE VIEW "{table_name}" AS '
+        f"SELECT * FROM read_parquet('{glob_uri}', "
+        f"hive_partitioning=true, hive_types={{'{part_key}': 'VARCHAR'}}, "
+        "union_by_name=true)"
+    )
+
+
+def _is_missing_remote_parquet_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    markers = (
+        "no files found",
+        "404",
+        "not found",
+        "does not exist",
+        "no such key",
+        "unable to connect",
+        "http error",
+        "io error",
+        "httpfs",
+    )
+    return any(marker in msg for marker in markers)
+
+
 class DuckDBTelemetryReader:
     """In-memory read-only DuckDB analytical reader over Hive-partitioned Parquet telemetry."""
 
     def __init__(
         self,
-        parquet_root: Path,
+        parquet_root: Path | None = None,
         *,
+        remote_s3: RemoteS3ParquetConfig | None = None,
+        load_httpfs: bool = True,
         default_limit: int = 500,
         default_max_bytes: int = 65536,
         default_timeout_sec: float = 10.0,
@@ -445,12 +569,18 @@ class DuckDBTelemetryReader:
             raise ValueError("default_max_bytes must be > 0")
         if default_timeout_sec <= 0:
             raise ValueError("default_timeout_sec must be > 0")
+        if parquet_root is None and remote_s3 is None:
+            raise ValueError("Either parquet_root or remote_s3 must be provided.")
 
-        self.parquet_root = parquet_root.resolve()
+        self.parquet_root: Path | None = parquet_root.resolve() if parquet_root is not None else None
+        self.remote_s3: RemoteS3ParquetConfig | None = remote_s3
+        self.load_httpfs: bool = load_httpfs
         self.default_limit = default_limit
         self.default_max_bytes = default_max_bytes
         self.default_timeout_sec = default_timeout_sec
         self.allowed_relations: frozenset[str] = ALLOWED_TELEMETRY_RELATIONS
+        self.s3_config_statements: list[str] = []
+        self.mounted_table_sql: dict[str, str] = {}
 
         self._conn = duckdb.connect(":memory:")
         self._lock = threading.Lock()
@@ -462,17 +592,113 @@ class DuckDBTelemetryReader:
         cls,
         cfg: ReishiConfig,
         base_dir: Path | None = None,
+        *,
+        load_httpfs: bool = True,
     ) -> DuckDBTelemetryReader:
+        if cfg.profile.mode == StorageMode.LOCAL:
+            return cls(
+                parquet_root=resolve_path(cfg.analytics_db.local_parquet_root, base_dir),
+                default_limit=cfg.mcp.sql_max_rows,
+                default_max_bytes=cfg.mcp.sql_max_bytes,
+                default_timeout_sec=float(cfg.mcp.sql_query_timeout_sec),
+            )
+
+        analytics = cfg.analytics_db
+        remote_uri = analytics.remote_parquet_uri.strip()
+        if not remote_uri.startswith("s3://"):
+            raise ValueError(
+                "Remote telemetry mode requires analytics_db.remote_parquet_uri "
+                f"to start with 's3://', got {analytics.remote_parquet_uri!r}."
+            )
+        access_key = os.environ.get(analytics.s3_access_key_env, "").strip()
+        if not access_key:
+            raise ValueError(
+                f"Missing S3 access key for remote telemetry mode: "
+                f"environment variable '{analytics.s3_access_key_env}' is unset or empty."
+            )
+        secret_key = os.environ.get(analytics.s3_secret_key_env, "").strip()
+        if not secret_key:
+            raise ValueError(
+                f"Missing S3 secret key for remote telemetry mode: "
+                f"environment variable '{analytics.s3_secret_key_env}' is unset or empty."
+            )
+        endpoint_host, use_ssl = _strip_endpoint_scheme(analytics.s3_endpoint)
+        remote_cfg = RemoteS3ParquetConfig(
+            remote_parquet_uri=remote_uri,
+            s3_endpoint=endpoint_host,
+            s3_region=analytics.s3_region,
+            access_key=access_key,
+            secret_key=secret_key,
+            use_ssl=use_ssl,
+            url_style="path",
+        )
         return cls(
-            parquet_root=resolve_path(cfg.analytics_db.local_parquet_root, base_dir),
+            parquet_root=None,
+            remote_s3=remote_cfg,
+            load_httpfs=load_httpfs,
             default_limit=cfg.mcp.sql_max_rows,
             default_max_bytes=cfg.mcp.sql_max_bytes,
             default_timeout_sec=float(cfg.mcp.sql_query_timeout_sec),
         )
 
-    def refresh(self) -> None:
-        """Re-scan `parquet_root` and remount all 12 tables and 8 analytical views."""
-        with self._lock:
+    def _register_empty_table_view(self, table_name: str, schema: pa.Schema) -> None:
+        empty_name = f"__empty_{table_name}"
+        empty_tbl = pa.Table.from_pydict(
+            {field.name: pa.array([], type=field.type) for field in schema},
+            schema=schema,
+        )
+        self._conn.register(empty_name, empty_tbl)
+        self._registered_empty.add(empty_name)
+        self._conn.execute(
+            f'CREATE OR REPLACE VIEW "{table_name}" AS SELECT * FROM "{empty_name}"'
+        )
+
+    def _configure_remote_s3(self, remote_s3: RemoteS3ParquetConfig) -> None:
+        self.s3_config_statements = build_s3_config_statements(
+            remote_s3,
+            load_httpfs=self.load_httpfs,
+            redact_secrets=True,
+        )
+        if not self.load_httpfs:
+            return
+        exec_stmts = build_s3_config_statements(
+            remote_s3,
+            load_httpfs=self.load_httpfs,
+            redact_secrets=False,
+        )
+        try:
+            self._conn.execute("LOAD httpfs")
+        except duckdb.Error:
+            self._conn.execute("INSTALL httpfs")
+            self._conn.execute("LOAD httpfs")
+        for stmt in exec_stmts:
+            if stmt == "LOAD httpfs":
+                continue
+            self._conn.execute(stmt)
+
+    def _mount_relations(self) -> None:
+        self.mounted_table_sql.clear()
+        if self.remote_s3 is not None:
+            self._configure_remote_s3(self.remote_s3)
+            for table_name, schema in TELEMETRY_TABLE_SCHEMAS.items():
+                empty_name = f"__empty_{table_name}"
+                view_sql = _build_remote_view_sql(self.remote_s3, table_name)
+                self.mounted_table_sql[table_name] = view_sql
+                if not self.load_httpfs:
+                    self._register_empty_table_view(table_name, schema)
+                    continue
+                try:
+                    self._conn.execute(view_sql)
+                    if empty_name in self._registered_empty:
+                        self._conn.unregister(empty_name)
+                        self._registered_empty.discard(empty_name)
+                except duckdb.Error as exc:
+                    if _is_missing_remote_parquet_error(exc):
+                        self._register_empty_table_view(table_name, schema)
+                    else:
+                        raise
+        else:
+            assert self.parquet_root is not None
             for table_name, schema in TELEMETRY_TABLE_SCHEMAS.items():
                 table_dir = self.parquet_root / table_name
                 empty_name = f"__empty_{table_name}"
@@ -486,28 +712,37 @@ class DuckDBTelemetryReader:
                         (table_dir / "**" / "*.parquet").resolve().as_posix()
                     )
                     part_key = TABLE_PARTITION_KEY[table_name]
-                    self._conn.execute(
+                    view_sql = (
                         f'CREATE OR REPLACE VIEW "{table_name}" AS '
                         f"SELECT * FROM read_parquet('{glob_posix}', "
                         f"hive_partitioning=true, hive_types={{'{part_key}': 'VARCHAR'}}, "
                         "union_by_name=true)"
                     )
+                    self.mounted_table_sql[table_name] = view_sql
+                    self._conn.execute(view_sql)
                     if empty_name in self._registered_empty:
                         self._conn.unregister(empty_name)
                         self._registered_empty.discard(empty_name)
                 else:
-                    empty_tbl = pa.Table.from_pydict(
-                        {field.name: pa.array([], type=field.type) for field in schema},
-                        schema=schema,
-                    )
-                    self._conn.register(empty_name, empty_tbl)
-                    self._registered_empty.add(empty_name)
-                    self._conn.execute(
-                        f'CREATE OR REPLACE VIEW "{table_name}" AS SELECT * FROM "{empty_name}"'
-                    )
+                    self._register_empty_table_view(table_name, schema)
 
-            for view_sql in TELEMETRY_VIEWS.values():
-                self._conn.execute(view_sql)
+        for view_sql in TELEMETRY_VIEWS.values():
+            self._conn.execute(view_sql)
+
+    def get_s3_config_sql(self, *, redact_secrets: bool = True) -> list[str]:
+        """Return DuckDB S3/MinIO configuration statements (redacted by default)."""
+        if self.remote_s3 is None:
+            return []
+        return build_s3_config_statements(
+            self.remote_s3,
+            load_httpfs=self.load_httpfs,
+            redact_secrets=redact_secrets,
+        )
+
+    def refresh(self) -> None:
+        """Re-scan telemetry source and remount all 12 tables and 8 analytical views."""
+        with self._lock:
+            self._mount_relations()
 
     def query_metrics_sql(
         self,
