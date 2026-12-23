@@ -8,6 +8,13 @@ import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { Badge } from '../components/StatusBadges';
 import { formatBpb, formatShortDate, formatTimestamp } from '../utils/format';
+import {
+  PRIME_COLORS,
+  PRIME_MONO_FONT,
+  createVerticalCurtainFill,
+  primeDataZoomSlider,
+  primeTooltipBase,
+} from '../utils/primeChartTheme';
 
 interface MonorepoViewProps {
   refreshToken: number;
@@ -87,78 +94,53 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
       label: {
         formatter: `${th.label} (${th.target_value.toFixed(3)})`,
         position: 'insideEndTop',
-        color: '#fcd34d',
-        fontFamily: 'JetBrains Mono, monospace',
+        color: PRIME_COLORS.threshold,
+        backgroundColor: 'rgba(0, 0, 0, 0.85)',
+        padding: [2, 6],
+        fontFamily: PRIME_MONO_FONT,
         fontSize: 10,
       },
     }));
 
     return {
-      backgroundColor: 'transparent',
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: '#0b1018',
-        borderColor: '#334155',
-        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
-      },
+      backgroundColor: PRIME_COLORS.stageBg,
+      tooltip: primeTooltipBase('axis'),
       legend: {
-        bottom: 4,
-        itemGap: 16,
-        textStyle: { color: '#94a3b8', fontSize: 11 },
+        top: 2,
+        right: 12,
+        itemGap: 18,
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
       },
-      grid: { top: 48, left: 72, right: 44, bottom: 100 },
+      grid: { top: 44, left: 70, right: 44, bottom: 72 },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
         { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
-        {
-          type: 'slider',
-          xAxisIndex: 0,
-          bottom: 36,
-          height: 18,
-          filterMode: 'none',
-          borderColor: '#1e293b',
-          backgroundColor: '#0b1018',
-          fillerColor: 'rgba(52, 211, 153, 0.16)',
-          handleStyle: { color: '#34d399', borderColor: '#34d399' },
-          textStyle: { color: '#64748b', fontSize: 9 },
-        },
-        {
-          type: 'slider',
-          yAxisIndex: 0,
-          right: 8,
-          top: 48,
-          bottom: 100,
-          width: 14,
-          filterMode: 'none',
-          borderColor: '#1e293b',
-          backgroundColor: '#0b1018',
-          fillerColor: 'rgba(52, 211, 153, 0.16)',
-          handleStyle: { color: '#34d399', borderColor: '#34d399' },
-          textStyle: { color: '#64748b', fontSize: 9 },
-        },
+        primeDataZoomSlider({ xAxisIndex: 0, bottom: 10, height: 14 }),
+        primeDataZoomSlider({ yAxisIndex: 0, right: 8, top: 44, bottom: 72, width: 12 }),
       ],
       xAxis: {
         type: 'time',
-        axisLine: { lineStyle: { color: '#334155' } },
-        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+        axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
         axisLabel: {
-          color: '#94a3b8',
-          fontFamily: 'JetBrains Mono, monospace',
+          color: PRIME_COLORS.textMuted,
+          fontFamily: PRIME_MONO_FONT,
           fontSize: 10,
+          margin: 10,
         },
       },
       yAxis: {
         type: yScale === 'log' ? 'log' : 'value',
-        name: yScale === 'log' ? 'Log-PPL ↓ (log)' : 'Log-PPL ↓',
-        nameGap: 14,
         scale: true,
-        nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-        axisLine: { lineStyle: { color: '#334155' } },
-        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+        axisLine: { show: false },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
         axisLabel: {
-          color: '#94a3b8',
-          fontFamily: 'JetBrains Mono, monospace',
-          fontSize: 10,
+          color: PRIME_COLORS.textMuted,
+          fontFamily: PRIME_MONO_FONT,
+          fontSize: 11,
+          margin: 10,
           formatter: (val: number) => val.toFixed(2),
         },
       },
@@ -168,24 +150,35 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
           type: 'line',
           data: pretrainSeries,
           smooth: false,
+          symbol: 'circle',
           symbolSize: 7,
-          lineStyle: { color: '#38bdf8', width: 2 },
-          itemStyle: { color: '#38bdf8' },
+          lineStyle: { color: PRIME_COLORS.white, width: 1.8, opacity: 0.85 },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.white, borderWidth: 1.8 },
         },
         {
           name: 'eval_log_ppl',
           type: 'line',
           data: evalSeries,
           smooth: false,
+          symbol: 'circle',
           symbolSize: 8,
-          lineStyle: { color: '#34d399', width: 2.4 },
-          itemStyle: { color: '#34d399' },
+          lineStyle: {
+            color: PRIME_COLORS.hero,
+            width: 2.5,
+            shadowBlur: 10,
+            shadowColor: 'rgba(147, 180, 255, 0.30)',
+          },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2.2 },
+          areaStyle: {
+            color: createVerticalCurtainFill('rgba(147, 180, 255, 0.18)', 5),
+            origin: 'start',
+          },
           markLine:
             markLineData.length > 0
               ? {
                   silent: true,
                   symbol: 'none',
-                  lineStyle: { color: '#f59e0b', type: 'dashed', width: 1.4 },
+                  lineStyle: { color: PRIME_COLORS.threshold, type: 'dotted', width: 1.3 },
                   data: markLineData,
                 }
               : undefined,
@@ -260,18 +253,21 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
             </div>
           </div>
 
-          <div className="telemetry-panel p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="prime-chart-stage p-5">
+            <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold text-slate-100">
+                <div className="prime-axis-kicker">
+                  LOG-PPL PROGRESSION ↓ {yScale === 'log' ? '· LOG SCALE' : ''}
+                </div>
+                <h2 className="mt-0.5 text-base font-medium tracking-tight text-white">
                   Monorepo Progression — pretrain_log_ppl vs. eval_log_ppl
                 </h2>
-                <p className="text-[11px] text-slate-400">
+                <p className="mt-0.5 text-xs text-slate-400">
                   Tracks real-world generalization over time with calibrated capability threshold lines.
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                <div className="flex items-center gap-0.5 rounded-md border border-slate-800 bg-obsidian-950 p-0.5 font-mono text-[10px]">
+                <div className="flex items-center gap-0.5 rounded-md border border-white/10 bg-white/[0.03] p-0.5 font-mono text-[10px]">
                   {(
                     [
                       ['linear', 'Linear Y'],
@@ -284,7 +280,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
                       onClick={() => setYScale(mode)}
                       className={`rounded px-2 py-0.5 transition ${
                         yScale === mode
-                          ? 'bg-emerald-500/20 text-emerald-200'
+                          ? 'bg-[#93b4ff]/20 text-[#bfd2ff]'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >

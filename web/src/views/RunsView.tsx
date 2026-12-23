@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { EChartsCoreOption } from 'echarts';
-import { Activity, AlertOctagon, Cpu, GitCompare, Search, X } from 'lucide-react';
+import { Activity, AlertOctagon, GitCompare, Search, X } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import {
   RUN_STATUS_OPTIONS,
@@ -20,6 +20,13 @@ import {
   formatSci,
   toNumeric,
 } from '../utils/format';
+import {
+  PRIME_COLORS,
+  PRIME_MONO_FONT,
+  createVerticalCurtainFill,
+  primeDataZoomSlider,
+  primeTooltipBase,
+} from '../utils/primeChartTheme';
 
 interface RunsViewProps {
   refreshToken: number;
@@ -102,15 +109,10 @@ const COMPARE_AXIS_LABELS: Record<CompareXAxis, string> = {
 };
 
 const COMPARE_COLORS = [
-  '#22d3ee',
-  '#34d399',
-  '#f59e0b',
-  '#a78bfa',
-  '#fb7185',
-  '#38bdf8',
-  '#f472b6',
-  '#4ade80',
-  '#facc15',
+  ...PRIME_COLORS.compareSeries,
+  '#c4b5fd',
+  '#fda4af',
+  '#fde68a',
   '#94a3b8',
 ];
 
@@ -288,62 +290,58 @@ export function RunsView({ refreshToken }: RunsViewProps) {
 
     const isLogX = compareAxis === 'direct_flops' || compareAxis === 'all_in_flops';
     return {
-      backgroundColor: 'transparent',
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: '#0b1018',
-        borderColor: '#334155',
-        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
-      },
+      backgroundColor: PRIME_COLORS.stageBg,
+      tooltip: primeTooltipBase('axis'),
       legend: {
         type: 'scroll',
-        bottom: 4,
+        top: 2,
+        right: 12,
         itemGap: 14,
-        textStyle: { color: '#94a3b8', fontSize: 11 },
-        pageIconColor: '#22d3ee',
-        pageTextStyle: { color: '#94a3b8' },
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        pageIconColor: PRIME_COLORS.hero,
+        pageTextStyle: { color: PRIME_COLORS.textMuted },
       },
-      grid: { top: 44, left: 70, right: 44, bottom: 108 },
+      grid: { top: 44, left: 70, right: 36, bottom: 86 },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
         { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
-        {
-          type: 'slider',
-          xAxisIndex: 0,
-          bottom: 36,
-          height: 18,
-          filterMode: 'none',
-          borderColor: '#1e293b',
-          backgroundColor: '#0b1018',
-          fillerColor: 'rgba(34, 211, 238, 0.16)',
-          handleStyle: { color: '#22d3ee', borderColor: '#22d3ee' },
-          textStyle: { color: '#64748b', fontSize: 9 },
-        },
+        primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 }),
       ],
       xAxis: {
         type: isLogX ? 'log' : 'value',
-        name: COMPARE_AXIS_LABELS[compareAxis],
+        name: `${COMPARE_AXIS_LABELS[compareAxis].toUpperCase()}${isLogX ? ' · LOG SCALE' : ''}`,
         nameLocation: 'middle',
-        nameGap: 30,
-        nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-        axisLine: { lineStyle: { color: '#334155' } },
-        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
-        axisLabel: {
-          color: '#94a3b8',
-          fontFamily: 'JetBrains Mono, monospace',
+        nameGap: 32,
+        nameTextStyle: {
+          color: PRIME_COLORS.textMuted,
           fontSize: 10,
+          fontFamily: PRIME_MONO_FONT,
+          letterSpacing: 1,
+        },
+        axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
+        axisLabel: {
+          color: PRIME_COLORS.textMuted,
+          fontFamily: PRIME_MONO_FONT,
+          fontSize: 10,
+          margin: 10,
           formatter: (val: number) =>
             compareAxis === 'step' ? String(val) : formatSci(val, 1),
         },
       },
       yAxis: {
         type: 'value',
-        name: compareMetric === 'loss' ? 'Train Loss' : 'BPB',
-        nameGap: 14,
         scale: true,
-        axisLine: { lineStyle: { color: '#334155' } },
-        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
-        axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+        axisLine: { show: false },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
+        axisLabel: {
+          color: PRIME_COLORS.textMuted,
+          fontFamily: PRIME_MONO_FONT,
+          fontSize: 10,
+          margin: 10,
+        },
       },
       series,
     };
@@ -361,19 +359,67 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       (a, b) => (toNumeric(a.step) ?? 0) - (toNumeric(b.step) ?? 0),
     );
     const steps = sorted.map((r) => String(r.step ?? ''));
+    const denseCloud = sorted.length > 60;
     const series: Record<string, unknown>[] = [];
+
+    const cooldownIndices: number[] = [];
+    sorted.forEach((r, idx) => {
+      if (r.is_wsd_cooldown === true || r.schedule_phase === 'wsd_cooldown') {
+        cooldownIndices.push(idx);
+      }
+    });
+    const cooldownArea =
+      cooldownIndices.length >= 2
+        ? {
+            silent: true,
+            itemStyle: { color: 'rgba(147, 180, 255, 0.08)' },
+            label: {
+              show: true,
+              position: 'insideTop',
+              formatter: 'LEARNING RATE DECAY',
+              color: PRIME_COLORS.heroBright,
+              fontFamily: PRIME_MONO_FONT,
+              fontSize: 9,
+              letterSpacing: 1,
+            },
+            data: [
+              [
+                { xAxis: steps[cooldownIndices[0]] },
+                { xAxis: steps[cooldownIndices[cooldownIndices.length - 1]] },
+              ],
+            ],
+          }
+        : undefined;
 
     const trainBpb = sorted.map((r) => toNumeric(r.train_bpb));
     if (trainBpb.some((v) => v !== null)) {
-      series.push({
-        name: 'train_bpb',
-        type: 'line',
-        data: trainBpb,
-        smooth: false,
-        showSymbol: sorted.length <= 20,
-        lineStyle: { color: '#22d3ee', width: 2 },
-        itemStyle: { color: '#22d3ee' },
-      });
+      if (denseCloud) {
+        series.push({
+          name: 'train_bpb',
+          type: 'scatter',
+          data: trainBpb,
+          symbolSize: 3.2,
+          itemStyle: { color: 'rgba(147, 180, 255, 0.48)' },
+          ...(cooldownArea ? { markArea: cooldownArea } : {}),
+        });
+      } else {
+        series.push({
+          name: 'train_bpb',
+          type: 'line',
+          data: trainBpb,
+          smooth: false,
+          symbol: 'circle',
+          showSymbol: sorted.length <= 24,
+          symbolSize: 6,
+          lineStyle: { color: PRIME_COLORS.hero, width: 2.3 },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2 },
+          areaStyle: {
+            color: createVerticalCurtainFill('rgba(147, 180, 255, 0.18)', 5),
+            origin: 'start',
+          },
+          ...(cooldownArea ? { markArea: cooldownArea } : {}),
+        });
+      }
     }
 
     const valBpb = sorted.map((r) => toNumeric(r.val_bpb_overall));
@@ -383,9 +429,10 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         type: 'line',
         data: valBpb,
         connectNulls: true,
-        symbolSize: 6,
-        lineStyle: { color: '#34d399', width: 2.2 },
-        itemStyle: { color: '#34d399' },
+        symbol: 'circle',
+        symbolSize: 7,
+        lineStyle: { color: PRIME_COLORS.white, width: 2.2 },
+        itemStyle: { color: '#000000', borderColor: PRIME_COLORS.white, borderWidth: 2 },
       });
     }
 
@@ -393,71 +440,144 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     if (trainLoss.some((v) => v !== null)) {
       series.push({
         name: 'train_loss',
-        type: 'line',
+        type: denseCloud ? 'scatter' : 'line',
         yAxisIndex: 1,
         data: trainLoss,
-        showSymbol: false,
-        lineStyle: { color: '#a78bfa', width: 1.5, type: 'dashed' },
-        itemStyle: { color: '#a78bfa' },
+        ...(denseCloud
+          ? { symbolSize: 2.8, itemStyle: { color: 'rgba(203, 213, 225, 0.35)' } }
+          : {
+              showSymbol: false,
+              lineStyle: { color: 'rgba(203, 213, 225, 0.65)', width: 1.4, type: 'dashed' },
+              itemStyle: { color: PRIME_COLORS.textPrimary },
+            }),
       });
     }
 
     return {
-      backgroundColor: 'transparent',
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: '#0b1018',
-        borderColor: '#334155',
-        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
+      backgroundColor: PRIME_COLORS.stageBg,
+      tooltip: primeTooltipBase('axis'),
+      legend: {
+        top: 2,
+        right: 12,
+        itemGap: 14,
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
       },
-      legend: { bottom: 4, itemGap: 14, textStyle: { color: '#94a3b8', fontSize: 11 } },
-      grid: { top: 44, left: 64, right: 64, bottom: 90 },
+      grid: { top: 44, left: 60, right: 60, bottom: 76 },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
-        {
-          type: 'slider',
-          xAxisIndex: 0,
-          bottom: 34,
-          height: 16,
-          filterMode: 'none',
-          borderColor: '#1e293b',
-          backgroundColor: '#0b1018',
-          fillerColor: 'rgba(34, 211, 238, 0.16)',
-          handleStyle: { color: '#22d3ee', borderColor: '#22d3ee' },
-          textStyle: { color: '#64748b', fontSize: 9 },
-        },
+        primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 }),
       ],
       xAxis: {
         type: 'category',
         data: steps,
-        name: 'Step',
+        name: 'STEP',
         nameLocation: 'middle',
         nameGap: 26,
-        nameTextStyle: { color: '#94a3b8', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
-        axisLine: { lineStyle: { color: '#334155' } },
-        axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+        nameTextStyle: {
+          color: PRIME_COLORS.textMuted,
+          fontSize: 10,
+          fontFamily: PRIME_MONO_FONT,
+          letterSpacing: 1,
+        },
+        axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
       },
       yAxis: [
         {
           type: 'value',
           name: 'BPB',
           nameGap: 14,
+          nameTextStyle: { color: PRIME_COLORS.hero, fontSize: 10, fontFamily: PRIME_MONO_FONT },
           scale: true,
-          axisLine: { lineStyle: { color: '#334155' } },
-          splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
-          axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+          axisLine: { show: false },
+          axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+          splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
+          axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
         },
         {
           type: 'value',
-          name: 'Loss',
+          name: 'LOSS',
           nameGap: 14,
+          nameTextStyle: {
+            color: PRIME_COLORS.textMuted,
+            fontSize: 10,
+            fontFamily: PRIME_MONO_FONT,
+          },
           scale: true,
-          axisLine: { lineStyle: { color: '#334155' } },
+          axisLine: { show: false },
+          axisTick: { show: false },
           splitLine: { show: false },
-          axisLabel: { color: '#a78bfa', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+          axisLabel: { color: PRIME_COLORS.textDim, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
         },
       ],
       series,
+    };
+  }, [telemetry]);
+
+  const gradNormChartOption = useMemo<EChartsCoreOption | null>(() => {
+    const stepRows = telemetry?.step_metrics ?? [];
+    const points: [number, number][] = [];
+    for (const r of stepRows) {
+      const s = toNumeric(r.step);
+      const g = toNumeric(r.grad_norm) ?? toNumeric(r.global_grad_norm);
+      if (s !== null && g !== null && g >= 0) {
+        points.push([s, g]);
+      }
+    }
+    if (points.length === 0) return null;
+    points.sort((a, b) => a[0] - b[0]);
+    const dense = points.length > 60;
+    return {
+      backgroundColor: PRIME_COLORS.stageBg,
+      tooltip: primeTooltipBase('axis'),
+      grid: { top: 20, left: 60, right: 24, bottom: 44 },
+      xAxis: {
+        type: 'value',
+        name: 'STEP',
+        nameLocation: 'middle',
+        nameGap: 26,
+        nameTextStyle: {
+          color: PRIME_COLORS.textMuted,
+          fontSize: 10,
+          fontFamily: PRIME_MONO_FONT,
+          letterSpacing: 1,
+        },
+        axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { show: false },
+        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+      },
+      yAxis: {
+        type: 'value',
+        min: 0,
+        axisLine: { show: false },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
+        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+      },
+      series: [
+        {
+          name: 'grad_l2_norm',
+          type: dense ? 'scatter' : 'line',
+          data: points,
+          ...(dense
+            ? {
+                symbolSize: 3,
+                itemStyle: { color: 'rgba(147, 180, 255, 0.45)' },
+              }
+            : {
+                symbol: 'circle',
+                symbolSize: 5,
+                lineStyle: { color: PRIME_COLORS.hero, width: 1.8 },
+                itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 1.8 },
+                areaStyle: {
+                  color: createVerticalCurtainFill('rgba(147, 180, 255, 0.14)', 6),
+                  origin: 'start',
+                },
+              }),
+        },
+      ],
     };
   }, [telemetry]);
 
@@ -480,39 +600,34 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     const stepTimeMs = sorted.map((r) => toNumeric(r.step_time_ms));
 
     return {
-      backgroundColor: 'transparent',
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: '#0b1018',
-        borderColor: '#334155',
-        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
+      backgroundColor: PRIME_COLORS.stageBg,
+      tooltip: primeTooltipBase('axis'),
+      legend: {
+        top: 2,
+        right: 12,
+        itemGap: 14,
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
       },
-      legend: { bottom: 4, itemGap: 14, textStyle: { color: '#94a3b8', fontSize: 11 } },
-      grid: { top: 44, left: 60, right: 68, bottom: 90 },
+      grid: { top: 44, left: 56, right: 64, bottom: 76 },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
-        {
-          type: 'slider',
-          xAxisIndex: 0,
-          bottom: 34,
-          height: 16,
-          filterMode: 'none',
-          borderColor: '#1e293b',
-          backgroundColor: '#0b1018',
-          fillerColor: 'rgba(52, 211, 153, 0.16)',
-          handleStyle: { color: '#34d399', borderColor: '#34d399' },
-          textStyle: { color: '#64748b', fontSize: 9 },
-        },
+        primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 }),
       ],
       xAxis: {
         type: 'category',
         data: steps,
-        name: 'Step',
+        name: 'STEP',
         nameLocation: 'middle',
         nameGap: 26,
-        nameTextStyle: { color: '#94a3b8', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
-        axisLine: { lineStyle: { color: '#334155' } },
-        axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+        nameTextStyle: {
+          color: PRIME_COLORS.textMuted,
+          fontSize: 10,
+          fontFamily: PRIME_MONO_FONT,
+          letterSpacing: 1,
+        },
+        axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
       },
       yAxis: [
         {
@@ -521,18 +636,26 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           nameGap: 14,
           min: 0,
           max: 100,
-          axisLine: { lineStyle: { color: '#334155' } },
-          splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
-          axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+          nameTextStyle: { color: PRIME_COLORS.hero, fontSize: 10, fontFamily: PRIME_MONO_FONT },
+          axisLine: { show: false },
+          axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+          splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
+          axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
         },
         {
           type: 'value',
           name: 'GB / ms',
           nameGap: 14,
           scale: true,
-          axisLine: { lineStyle: { color: '#334155' } },
+          nameTextStyle: {
+            color: PRIME_COLORS.textMuted,
+            fontSize: 10,
+            fontFamily: PRIME_MONO_FONT,
+          },
+          axisLine: { show: false },
+          axisTick: { show: false },
           splitLine: { show: false },
-          axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+          axisLabel: { color: PRIME_COLORS.textDim, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
         },
       ],
       series: [
@@ -541,16 +664,16 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           type: 'line',
           data: smUtil,
           showSymbol: false,
-          lineStyle: { color: '#22d3ee', width: 2 },
-          itemStyle: { color: '#22d3ee' },
+          lineStyle: { color: PRIME_COLORS.hero, width: 2.2 },
+          itemStyle: { color: PRIME_COLORS.hero },
         },
         {
           name: 'mfu_pct',
           type: 'line',
           data: mfuPct,
           showSymbol: false,
-          lineStyle: { color: '#34d399', width: 2 },
-          itemStyle: { color: '#34d399' },
+          lineStyle: { color: PRIME_COLORS.emerald, width: 2.2 },
+          itemStyle: { color: PRIME_COLORS.emerald },
         },
         {
           name: 'hbm_alloc_gb',
@@ -558,8 +681,8 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           yAxisIndex: 1,
           data: hbmAlloc,
           showSymbol: false,
-          lineStyle: { color: '#f59e0b', width: 1.8 },
-          itemStyle: { color: '#f59e0b' },
+          lineStyle: { color: PRIME_COLORS.threshold, width: 1.8 },
+          itemStyle: { color: PRIME_COLORS.threshold },
         },
         {
           name: 'step_time_ms',
@@ -567,8 +690,8 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           yAxisIndex: 1,
           data: stepTimeMs,
           showSymbol: false,
-          lineStyle: { color: '#fb7185', width: 1.5, type: 'dashed' },
-          itemStyle: { color: '#fb7185' },
+          lineStyle: { color: PRIME_COLORS.rose, width: 1.5, type: 'dashed' },
+          itemStyle: { color: PRIME_COLORS.rose },
         },
       ],
     };
@@ -678,14 +801,19 @@ export function RunsView({ refreshToken }: RunsViewProps) {
             {compareRunIds.length > 0 && (
               <div
                 data-testid="multi-run-compare-panel"
-                className="telemetry-panel space-y-3 p-4"
+                className="prime-chart-stage space-y-3 p-5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <GitCompare className="h-4 w-4 text-cyan-400" />
-                    <h2 className="text-xs font-semibold text-slate-100">
-                      Multi-Run Comparison ({compareRunIds.length} selected)
-                    </h2>
+                  <div>
+                    <div className="prime-axis-kicker">
+                      ● {compareMetric === 'loss' ? 'TRAIN LOSS' : 'BITS PER BYTE'} · MULTI-RUN OVERLAY
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-2">
+                      <GitCompare className="h-4 w-4 text-[#93b4ff]" />
+                      <h2 className="text-sm font-medium text-white">
+                        Multi-Run Comparison ({compareRunIds.length} selected)
+                      </h2>
+                    </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <div
@@ -823,29 +951,47 @@ export function RunsView({ refreshToken }: RunsViewProps) {
             ) : telemetry ? (
               <>
                 <div className="grid gap-5 lg:grid-cols-2">
-                  <div className="telemetry-panel p-4">
-                    <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-slate-200">
-                      <Activity className="h-4 w-4 text-cyan-400" />
-                      Step Loss / BPB Trajectory
+                  <div className="prime-chart-stage p-5">
+                    <div className="mb-2 flex items-center gap-2">
+                      <span className="inline-block h-2 w-2 rounded-full bg-[#93b4ff]" />
+                      <span className="prime-axis-kicker">LOSS &amp; BPB · STEP TRAJECTORY</span>
                     </div>
                     {telemetry.step_metrics.length === 0 ? (
                       <div className="flex h-60 items-center justify-center text-xs text-slate-500">
                         No step_metrics emitted for this run yet.
                       </div>
                     ) : (
-                      <EChart
-                        option={stepChartOption}
-                        height={360}
-                        ariaLabel={`Step loss and BPB chart for ${telemetry.run_id}`}
-                        testId="run-step-chart"
-                      />
+                      <div className="space-y-4">
+                        <EChart
+                          option={stepChartOption}
+                          height={360}
+                          ariaLabel={`Step loss and BPB chart for ${telemetry.run_id}`}
+                          testId="run-step-chart"
+                        />
+                        {gradNormChartOption && (
+                          <div className="border-t border-white/[0.08] pt-3">
+                            <div className="mb-1.5 flex items-center gap-2">
+                              <span className="inline-block h-2 w-2 rounded-full bg-[#93b4ff]" />
+                              <span className="prime-axis-kicker">
+                                GRADIENT L₂ NORM · BEFORE GLOBAL CLIPPING
+                              </span>
+                            </div>
+                            <EChart
+                              option={gradNormChartOption}
+                              height={200}
+                              ariaLabel={`Gradient L2 norm chart for ${telemetry.run_id}`}
+                              testId="run-grad-norm-chart"
+                            />
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
 
-                  <div className="telemetry-panel p-4">
-                    <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-slate-200">
-                      <Cpu className="h-4 w-4 text-emerald-400" />
-                      Continuous Resource Timeline
+                  <div className="prime-chart-stage p-5">
+                    <div className="mb-2 flex items-center gap-2">
+                      <span className="inline-block h-2 w-2 rounded-full bg-[#6ee7b7]" />
+                      <span className="prime-axis-kicker">CONTINUOUS RESOURCE TIMELINE</span>
                     </div>
                     {telemetry.resource_profiles.length === 0 ? (
                       <div className="flex h-60 items-center justify-center text-xs text-slate-500">

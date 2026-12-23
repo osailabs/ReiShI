@@ -22,6 +22,14 @@ import {
   formatTimestamp,
   formatXValue,
 } from '../utils/format';
+import {
+  PRIME_COLORS,
+  PRIME_MONO_FONT,
+  createVerticalCurtainFill,
+  formatRelativeRatio,
+  primeDataZoomSlider,
+  primeTooltipBase,
+} from '../utils/primeChartTheme';
 
 interface FrontierViewProps {
   refreshToken: number;
@@ -33,8 +41,8 @@ const AXIS_LABELS: Record<FrontierXAxis, string> = {
   wallclock: 'Wallclock GPU-hrs',
 };
 
-const PARETO_COLORS = ['#22d3ee', '#34d399', '#38bdf8', '#a78bfa'];
-const CANDIDATE_COLORS = ['#64748b', '#475569', '#60a5fa', '#818cf8'];
+const PARETO_COLORS = PRIME_COLORS.secondaryPareto;
+const CANDIDATE_COLORS = PRIME_COLORS.candidate;
 
 export function FrontierView({ refreshToken }: FrontierViewProps) {
   const [xAxis, setXAxis] = useState<FrontierXAxis>('direct_flops');
@@ -47,6 +55,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
   const [waterfallMode, setWaterfallMode] = useState<'both' | 'flop' | 'wallclock'>('both');
   const [waterfallScale, setWaterfallScale] = useState<'dual' | 'log'>('dual');
   const [yAxisMode, setYAxisMode] = useState<'auto_tight' | 'full' | 'log'>('auto_tight');
+  const [relativeFlops, setRelativeFlops] = useState(false);
   const [tallCharts, setTallCharts] = useState(false);
   const [frontierOnly, setFrontierOnly] = useState(false);
   const [axisFilter, setAxisFilter] = useState('');
@@ -168,31 +177,109 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
     );
   }, [data, filteredSeries, isoLossBpb, xAxis]);
 
+  const heroRunInfo = useMemo<{
+    run: FrontierInternalSeries;
+    bestX: number;
+    bestBpb: number;
+    pointCount: number;
+  } | null>(() => {
+    const paretoRuns = filteredSeries.filter((r) => r.is_pareto_frontier);
+    const pool = paretoRuns.length > 0 ? paretoRuns : filteredSeries;
+    let best: {
+      run: FrontierInternalSeries;
+      bestX: number;
+      bestBpb: number;
+      pointCount: number;
+    } | null = null;
+
+    for (const run of pool) {
+      const valid = run.points.filter(
+        (p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb),
+      );
+      if (valid.length === 0) continue;
+      const minPt = valid.reduce((acc, pt) => (pt.bpb < acc.bpb ? pt : acc), valid[0]);
+      if (
+        best === null ||
+        minPt.bpb < best.bestBpb - 1e-6 ||
+        (Math.abs(minPt.bpb - best.bestBpb) <= 1e-6 && valid.length > best.pointCount)
+      ) {
+        best = {
+          run,
+          bestX: minPt.x,
+          bestBpb: minPt.bpb,
+          pointCount: valid.length,
+        };
+      }
+    }
+    return best;
+  }, [filteredSeries]);
+
+  const useRelativeX = relativeFlops && xAxis !== 'wallclock' && heroRunInfo !== null && heroRunInfo.bestX > 0;
+  const xScaleDivisor = useRelativeX && heroRunInfo ? heroRunInfo.bestX : 1;
+
   const frontierOption = useMemo<EChartsCoreOption>(() => {
     if (!data) return {};
-    const allX: number[] = [];
+    const allRawX: number[] = [];
     const series: Record<string, unknown>[] = [];
 
-    let paretoIdx = 0;
+    const computeYBounds = (): { min?: number; max?: number } => {
+      if (!bpbStats || yAxisMode === 'log') return {};
+      const upperBase =
+        yAxisMode === 'auto_tight' && bpbStats.max > bpbStats.p90 * 1.6
+          ? bpbStats.p90
+          : bpbStats.max;
+      const span = Math.max(upperBase - bpbStats.min, 0.04);
+      const pad = span * 0.14;
+      return {
+        min: Number(Math.max(0, bpbStats.min - pad).toFixed(4)),
+        max: Number((upperBase + pad).toFixed(4)),
+      };
+    };
+    const yBounds = computeYBounds();
+
+    const heroKey = heroRunInfo
+      ? `${heroRunInfo.run.run_id}::${heroRunInfo.run.eval_suite_id ?? ''}`
+      : null;
+
+    let paretoIdx = 1; // 0 is reserved for hero `#93b4ff`
     let candidateIdx = 0;
+    let heroSeriesIdx = -1;
 
     for (const run of filteredSeries) {
-      const pts = run.points
+      const runKey = `${run.run_id}::${run.eval_suite_id ?? ''}`;
+      const isHero = heroKey !== null && runKey === heroKey;
+
+      const sortedPts = run.points
         .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb))
-        .sort((a, b) => a.x - b.x)
-        .map((p) => {
-          allX.push(p.x);
-          return {
-            value: [p.x, p.bpb],
-            runId: run.run_id,
-            experimentShortCode: run.experiment_short_code,
-            step: p.step,
-            tokensSeen: p.tokens_seen,
-            wallclock: p.wallclock_gpu_hours,
-            ts: p.ts,
-          };
-        });
-      if (pts.length === 0) continue;
+        .sort((a, b) => a.x - b.x);
+      if (sortedPts.length === 0) continue;
+
+      const pts = sortedPts.map((p, idx) => {
+        allRawX.push(p.x);
+        const displayX = p.x / xScaleDivisor;
+        const isHeroEndpoint = isHero && idx === sortedPts.length - 1;
+        return {
+          value: [displayX, p.bpb],
+          rawX: p.x,
+          runId: run.run_id,
+          experimentShortCode: run.experiment_short_code,
+          step: p.step,
+          tokensSeen: p.tokens_seen,
+          wallclock: p.wallclock_gpu_hours,
+          ts: p.ts,
+          ...(isHeroEndpoint
+            ? {
+                symbol: 'circle',
+                symbolSize: 10,
+                itemStyle: {
+                  color: PRIME_COLORS.heroBright,
+                  borderColor: '#000000',
+                  borderWidth: 1.8,
+                },
+              }
+            : {}),
+        };
+      });
 
       const baseLabel = run.experiment_short_code
         ? `${run.experiment_short_code} · ${run.run_id}`
@@ -201,36 +288,87 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         evalSuiteId === '__all__' && run.eval_suite_id
           ? `${baseLabel} [${run.eval_suite_id}]`
           : baseLabel;
-      const color = run.is_pareto_frontier
-        ? PARETO_COLORS[paretoIdx++ % PARETO_COLORS.length]
-        : CANDIDATE_COLORS[candidateIdx++ % CANDIDATE_COLORS.length];
 
-      series.push({
+      const color = isHero
+        ? PRIME_COLORS.hero
+        : run.is_pareto_frontier
+          ? PARETO_COLORS[paretoIdx++ % PARETO_COLORS.length]
+          : CANDIDATE_COLORS[candidateIdx++ % CANDIDATE_COLORS.length];
+
+      const isSinglePt = pts.length === 1;
+      const seriesObj: Record<string, unknown> = {
         name: label,
         type: 'line',
         data: pts,
-        showSymbol: pts.length <= 12,
-        symbolSize: run.is_pareto_frontier ? 7 : 5,
+        showSymbol: isSinglePt || pts.length <= 14,
+        symbol: 'circle',
+        symbolSize: isHero ? (isSinglePt ? 10 : 7) : run.is_pareto_frontier ? 8 : 6,
         smooth: false,
         lineStyle: {
           color,
-          width: run.is_pareto_frontier ? 2.8 : 1.5,
-          type: run.is_pareto_frontier ? 'solid' : 'dashed',
-          opacity: run.is_pareto_frontier ? 1 : 0.72,
+          width: isHero ? 2.8 : run.is_pareto_frontier ? 2.1 : 1.3,
+          type: run.is_pareto_frontier || isHero ? 'solid' : 'dashed',
+          opacity: isHero ? 1 : run.is_pareto_frontier ? 0.92 : 0.65,
+          ...(isHero
+            ? { shadowBlur: 12, shadowColor: 'rgba(147, 180, 255, 0.35)' }
+            : {}),
         },
-        itemStyle: { color },
-        z: run.is_pareto_frontier ? 5 : 2,
-      });
+        itemStyle:
+          isHero || run.is_pareto_frontier
+            ? {
+                color: isHero ? PRIME_COLORS.heroBright : '#000000',
+                borderColor: color,
+                borderWidth: 2,
+              }
+            : {
+                color: '#000000',
+                borderColor: 'rgba(203, 213, 225, 0.72)',
+                borderWidth: 1.4,
+              },
+        emphasis: {
+          focus: 'series',
+          lineStyle: { width: 3, opacity: 1 },
+        },
+        ...(isHero && pts.length >= 2
+          ? {
+              areaStyle: {
+                color: createVerticalCurtainFill('rgba(147, 180, 255, 0.25)', 5),
+                origin: 'start',
+              },
+            }
+          : {}),
+        ...(isSinglePt && run.is_pareto_frontier && !isHero
+          ? {
+              label: {
+                show: true,
+                position: 'top',
+                distance: 8,
+                formatter: run.run_id,
+                color: PRIME_COLORS.textPrimary,
+                fontFamily: PRIME_MONO_FONT,
+                fontSize: 10,
+              },
+              labelLayout: { hideOverlap: true },
+            }
+          : {}),
+        z: isHero ? 9 : run.is_pareto_frontier ? 6 : 3,
+      };
+
+      if (isHero) {
+        heroSeriesIdx = series.length;
+      }
+      series.push(seriesObj);
     }
 
     if (xAxis !== 'wallclock') {
       const publishedData = data.external_models
         .filter((m) => m.bpb !== null && m.pretrain_flops > 0 && m.flops_source_type === 'published')
         .map((m) => {
-          allX.push(m.pretrain_flops);
+          allRawX.push(m.pretrain_flops);
           return {
             name: m.model_name,
-            value: [m.pretrain_flops, m.bpb],
+            value: [m.pretrain_flops / xScaleDivisor, m.bpb],
+            rawX: m.pretrain_flops,
             organization: m.organization,
             sourceType: m.flops_source_type,
             relativeFlops: m.relative_flops,
@@ -241,28 +379,33 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         series.push({
           name: 'External (published FLOPs)',
           type: 'scatter',
-          symbol: 'diamond',
-          symbolSize: 12,
+          symbol: 'circle',
+          symbolSize: 8,
           data: publishedData,
-          itemStyle: { color: '#f59e0b', borderColor: '#fef3c7', borderWidth: 1 },
+          itemStyle: { color: PRIME_COLORS.white, borderColor: '#000000', borderWidth: 1 },
           label: {
             show: true,
             position: 'top',
+            distance: 7,
             formatter: (p: { data?: { name?: string } }) => p.data?.name ?? '',
-            color: '#fcd34d',
-            fontSize: 10,
+            color: PRIME_COLORS.white,
+            fontFamily: 'Inter, system-ui, sans-serif',
+            fontSize: 11,
+            fontWeight: 500,
           },
-          z: 8,
+          labelLayout: { hideOverlap: true },
+          z: 10,
         });
       }
 
       const estimatedData = data.external_models
         .filter((m) => m.bpb !== null && m.pretrain_flops > 0 && m.flops_source_type !== 'published')
         .map((m) => {
-          allX.push(m.pretrain_flops);
+          allRawX.push(m.pretrain_flops);
           return {
             name: m.model_name,
-            value: [m.pretrain_flops, m.bpb],
+            value: [m.pretrain_flops / xScaleDivisor, m.bpb],
+            rawX: m.pretrain_flops,
             organization: m.organization,
             sourceType: m.flops_source_type,
             relativeFlops: m.relative_flops,
@@ -273,24 +416,29 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         series.push({
           name: 'External (estimated FLOPs)',
           type: 'scatter',
-          symbol: 'triangle',
-          symbolSize: 11,
+          symbol: 'diamond',
+          symbolSize: 10,
           data: estimatedData,
-          itemStyle: { color: '#fb7185', borderColor: '#ffe4e6', borderWidth: 1 },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.white, borderWidth: 1.8 },
           label: {
             show: true,
             position: 'top',
+            distance: 7,
             formatter: (p: { data?: { name?: string } }) => p.data?.name ?? '',
-            color: '#fda4af',
-            fontSize: 10,
+            color: PRIME_COLORS.textPrimary,
+            fontFamily: 'Inter, system-ui, sans-serif',
+            fontSize: 11,
+            fontWeight: 500,
           },
-          z: 7,
+          labelLayout: { hideOverlap: true },
+          z: 10,
         });
       }
     }
 
-    const anchorCurve = extractAnchorCurvePoints(data.active_anchor, allX);
-    if (anchorCurve.length > 0) {
+    const rawAnchorCurve = extractAnchorCurvePoints(data.active_anchor, allRawX);
+    if (rawAnchorCurve.length > 0) {
+      const anchorCurve = rawAnchorCurve.map(([xVal, yVal]) => [xVal / xScaleDivisor, yVal]);
       series.push({
         name: `Anchor (${data.active_anchor?.version_tag ?? 'active'})`,
         type: 'line',
@@ -298,69 +446,120 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         showSymbol: false,
         smooth: true,
         lineStyle: {
-          color: '#e2e8f0',
-          width: 1.8,
+          color: 'rgba(255, 255, 255, 0.45)',
+          width: 1.5,
           type: 'dotted',
-          opacity: 0.85,
         },
-        itemStyle: { color: '#e2e8f0' },
+        itemStyle: { color: 'rgba(255, 255, 255, 0.55)' },
         z: 4,
       });
     }
 
-    if (isoLossBpb !== null && series.length > 0) {
-      series[0] = {
-        ...series[0],
-        markLine: {
-          silent: true,
-          symbol: 'none',
+    // Attach glowing halo endpoint + orthogonal dashed projections to the hero series
+    // (using markPoint + markLine so series.length reflects exact real trajectories).
+    const markTargetIdx = heroSeriesIdx >= 0 ? heroSeriesIdx : 0;
+    if (series.length > 0) {
+      const markLineData: unknown[] = [];
+      if (isoLossBpb !== null) {
+        markLineData.push({
+          yAxis: isoLossBpb,
           lineStyle: {
-            color: '#22d3ee',
+            color: PRIME_COLORS.hero,
             type: 'dashed',
-            width: 1.4,
-            opacity: 0.8,
+            width: 1.2,
+            opacity: 0.72,
           },
           label: {
             show: true,
-            position: 'insideEndTop',
-            formatter: `Iso-loss ${isoLossBpb.toFixed(4)} BPB`,
-            color: '#67e8f9',
-            fontFamily: 'JetBrains Mono, monospace',
+            position: 'insideStartTop',
+            formatter: `${isoLossBpb.toFixed(4)} BPB`,
+            color: PRIME_COLORS.heroBright,
+            backgroundColor: '#000000',
+            padding: [2, 6],
+            fontFamily: PRIME_MONO_FONT,
             fontSize: 10,
           },
-          data: [{ yAxis: isoLossBpb }],
-        },
+        });
+      }
+
+      let markPoint: Record<string, unknown> | undefined;
+      if (heroRunInfo && heroSeriesIdx >= 0) {
+        const heroDisplayX = heroRunInfo.bestX / xScaleDivisor;
+        const dropBottom = yBounds.min ?? Math.max(0.01, heroRunInfo.bestBpb * 0.85);
+        markLineData.push([
+          {
+            coord: [heroDisplayX, dropBottom],
+            lineStyle: {
+              color: PRIME_COLORS.hero,
+              type: 'dashed',
+              width: 1.2,
+              opacity: 0.65,
+            },
+          },
+          { coord: [heroDisplayX, heroRunInfo.bestBpb] },
+        ]);
+        markPoint = {
+          silent: true,
+          animation: false,
+          data: [
+            {
+              coord: [heroDisplayX, heroRunInfo.bestBpb],
+              symbol: 'circle',
+              symbolSize: 24,
+              itemStyle: {
+                color: PRIME_COLORS.heroGlow,
+                borderColor: PRIME_COLORS.hero,
+                borderWidth: 1.8,
+              },
+              label: {
+                show: true,
+                position: 'bottom',
+                distance: 10,
+                formatter: heroRunInfo.run.run_id,
+                color: PRIME_COLORS.heroBright,
+                backgroundColor: 'rgba(0, 0, 0, 0.85)',
+                padding: [2, 6],
+                borderRadius: 3,
+                fontFamily: PRIME_MONO_FONT,
+                fontSize: 11,
+                fontWeight: 600,
+              },
+            },
+          ],
+        };
+      }
+
+      series[markTargetIdx] = {
+        ...series[markTargetIdx],
+        ...(markPoint ? { markPoint } : {}),
+        ...(markLineData.length > 0
+          ? {
+              markLine: {
+                silent: true,
+                symbol: 'none',
+                animation: false,
+                data: markLineData,
+              },
+            }
+          : {}),
       };
     }
 
-    const computeYBounds = (): { min?: number; max?: number } => {
-      if (!bpbStats || yAxisMode === 'log') return {};
-      const upperBase =
-        yAxisMode === 'auto_tight' && bpbStats.max > bpbStats.p90 * 1.6
-          ? bpbStats.p90
-          : bpbStats.max;
-      const span = Math.max(upperBase - bpbStats.min, 0.04);
-      const pad = span * 0.12;
-      return {
-        min: Number(Math.max(0, bpbStats.min - pad).toFixed(4)),
-        max: Number((upperBase + pad).toFixed(4)),
-      };
-    };
-    const yBounds = computeYBounds();
+    const xCaption = useRelativeX && heroRunInfo
+      ? `ESTIMATED PRETRAINING FLOPS (RELATIVE TO ${heroRunInfo.run.run_id.toUpperCase()}) · LOG SCALE`
+      : `${AXIS_LABELS[xAxis].toUpperCase()} · LOG SCALE`;
 
     return {
-      backgroundColor: 'transparent',
+      backgroundColor: PRIME_COLORS.stageBg,
       tooltip: {
-        trigger: 'item',
-        backgroundColor: '#0b1018',
-        borderColor: '#334155',
-        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
+        ...primeTooltipBase('item'),
         formatter: (params: unknown) => {
           const p = params as {
             seriesName?: string;
             value?: number[];
             data?: {
               name?: string;
+              rawX?: number;
               organization?: string;
               sourceType?: string;
               step?: number;
@@ -369,23 +568,29 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
             };
           };
           const val = p.value ?? [];
-          const xText = formatXValue(val[0], xAxis);
+          const rawXVal = p.data?.rawX ?? val[0];
+          const xText = formatXValue(rawXVal, xAxis);
+          const relText = useRelativeX && typeof val[0] === 'number'
+            ? ` (${formatRelativeRatio(val[0])})`
+            : '';
           const yText = formatBpb(val[1], 4);
           if (p.data?.organization) {
             return [
-              `<strong>${p.data.name ?? p.seriesName}</strong>`,
-              `${p.data.organization} (${p.data.sourceType})`,
-              `${AXIS_LABELS[xAxis]}: ${xText}`,
-              `BPB: ${yText}`,
-              p.data.relativeFlops != null ? `Relative FLOPs: ${formatMultiplier(p.data.relativeFlops)}` : '',
+              `<strong style="color:#f8fafc">${p.data.name ?? p.seriesName}</strong>`,
+              `<span style="color:#9ca3af">${p.data.organization} · ${p.data.sourceType}</span>`,
+              `${AXIS_LABELS[xAxis]}: <span style="color:#93b4ff">${xText}${relText}</span>`,
+              `BPB: <span style="color:#f8fafc">${yText}</span>`,
+              p.data.relativeFlops != null
+                ? `Relative FLOPs: <span style="color:#6ee7b7">${formatMultiplier(p.data.relativeFlops)}</span>`
+                : '',
             ]
               .filter(Boolean)
               .join('<br/>');
           }
           return [
-            `<strong>${p.seriesName}</strong>`,
-            `${AXIS_LABELS[xAxis]}: ${xText}`,
-            `BPB: ${yText}`,
+            `<strong style="color:#f8fafc">${p.seriesName}</strong>`,
+            `${AXIS_LABELS[xAxis]}: <span style="color:#93b4ff">${xText}${relText}</span>`,
+            `BPB: <span style="color:#f8fafc">${yText}</span>`,
             p.data?.step !== undefined ? `Step: ${p.data.step.toLocaleString()}` : '',
             p.data?.tokensSeen !== undefined ? `Tokens: ${formatSci(p.data.tokensSeen, 2)}` : '',
           ]
@@ -393,94 +598,80 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
             .join('<br/>');
         },
       },
-      legend: {
-        type: 'scroll',
-        bottom: 4,
-        itemGap: 14,
-        textStyle: { color: '#94a3b8', fontSize: 11 },
-        pageIconColor: '#22d3ee',
-        pageTextStyle: { color: '#94a3b8' },
-      },
-      grid: { top: 48, left: 76, right: 56, bottom: 112 },
+      grid: { top: 26, left: 74, right: 44, bottom: 92 },
       dataZoom: [
-        {
-          type: 'inside',
-          xAxisIndex: 0,
-          filterMode: 'none',
-        },
-        {
-          type: 'inside',
-          yAxisIndex: 0,
-          filterMode: 'none',
-          zoomOnMouseWheel: 'shift',
-        },
-        {
-          type: 'slider',
-          xAxisIndex: 0,
-          bottom: 36,
-          height: 18,
-          filterMode: 'none',
-          borderColor: '#1e293b',
-          backgroundColor: '#0b1018',
-          fillerColor: 'rgba(34, 211, 238, 0.16)',
-          handleStyle: { color: '#22d3ee', borderColor: '#22d3ee' },
-          textStyle: { color: '#64748b', fontSize: 9 },
-        },
-        {
-          type: 'slider',
-          yAxisIndex: 0,
-          right: 8,
-          top: 48,
-          bottom: 112,
-          width: 16,
-          filterMode: 'none',
-          borderColor: '#1e293b',
-          backgroundColor: '#0b1018',
-          fillerColor: 'rgba(34, 211, 238, 0.16)',
-          handleStyle: { color: '#22d3ee', borderColor: '#22d3ee' },
-          textStyle: { color: '#64748b', fontSize: 9 },
-        },
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+        { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
+        primeDataZoomSlider({ xAxisIndex: 0, bottom: 10, height: 14 }),
+        primeDataZoomSlider({ yAxisIndex: 0, right: 8, top: 26, bottom: 92, width: 12 }),
       ],
       xAxis: {
         type: 'log',
-        name: AXIS_LABELS[xAxis],
+        name: xCaption,
         nameLocation: 'middle',
-        nameGap: 32,
-        nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-        axisLine: { lineStyle: { color: '#334155' } },
-        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
-        axisLabel: {
-          color: '#94a3b8',
-          fontFamily: 'JetBrains Mono, monospace',
+        nameGap: 36,
+        nameTextStyle: {
+          color: PRIME_COLORS.textMuted,
           fontSize: 10,
-          formatter: (val: number) => (xAxis === 'wallclock' ? `${val}` : formatSci(val, 1)),
+          fontFamily: PRIME_MONO_FONT,
+          letterSpacing: 1,
+        },
+        axisLine: { show: true, lineStyle: { color: PRIME_COLORS.spine, width: 1 } },
+        axisTick: { show: true, length: 5, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { show: true, lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
+        axisLabel: {
+          color: PRIME_COLORS.textMuted,
+          fontFamily: PRIME_MONO_FONT,
+          fontSize: 11,
+          margin: 10,
+          formatter: (val: number) =>
+            useRelativeX
+              ? formatRelativeRatio(val)
+              : xAxis === 'wallclock'
+                ? `${val}h`
+                : formatSci(val, 1),
         },
       },
       yAxis: {
         type: yAxisMode === 'log' ? 'log' : 'value',
-        name: 'BPB ↓',
-        nameGap: 14,
-        nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
         scale: true,
         ...(yBounds.min !== undefined ? { min: yBounds.min } : {}),
         ...(yBounds.max !== undefined ? { max: yBounds.max } : {}),
-        axisLine: { lineStyle: { color: '#334155' } },
-        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+        axisLine: { show: false },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { show: true, lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
         axisLabel: {
-          color: '#94a3b8',
-          fontFamily: 'JetBrains Mono, monospace',
-          fontSize: 10,
+          color: PRIME_COLORS.textMuted,
+          fontFamily: PRIME_MONO_FONT,
+          fontSize: 11,
+          margin: 10,
           formatter: (val: number) => val.toFixed(3),
         },
       },
       series,
     };
-  }, [data, filteredSeries, xAxis, isoLossBpb, evalSuiteId, bpbStats, yAxisMode]);
+  }, [
+    data,
+    filteredSeries,
+    xAxis,
+    isoLossBpb,
+    evalSuiteId,
+    bpbStats,
+    yAxisMode,
+    heroRunInfo,
+    useRelativeX,
+    xScaleDivisor,
+  ]);
+
+  const sortedWaterfall = useMemo(
+    () =>
+      data ? [...data.waterfall].sort((a, b) => a.generation_seq - b.generation_seq) : [],
+    [data],
+  );
 
   const waterfallOption = useMemo<EChartsCoreOption>(() => {
-    if (!data || data.waterfall.length === 0) return {};
-    const sorted = [...data.waterfall].sort((a, b) => a.generation_seq - b.generation_seq);
-    const labels = sorted.map((w) => `G${w.generation_seq}: ${w.label}`);
+    if (sortedWaterfall.length === 0) return {};
+    const labels = sortedWaterfall.map((w) => `G${w.generation_seq}\n${w.label}`);
     const useDualAxis = waterfallScale === 'dual';
     const barAxisIndex = useDualAxis ? 1 : 0;
     const series: Record<string, unknown>[] = [];
@@ -491,17 +682,22 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
           name: 'Incremental M_FLOP',
           type: 'bar',
           yAxisIndex: barAxisIndex,
-          data: sorted.map((w) => w.incremental_m_flop),
-          itemStyle: { color: '#06b6d4', borderRadius: [4, 4, 0, 0] },
-          barMaxWidth: 32,
-          barGap: '20%',
+          data: sortedWaterfall.map((w) => w.incremental_m_flop),
+          itemStyle: {
+            color: 'rgba(147, 180, 255, 0.22)',
+            borderColor: PRIME_COLORS.hero,
+            borderWidth: 1,
+            borderRadius: [3, 3, 0, 0],
+          },
+          barMaxWidth: 28,
+          barGap: '24%',
           label: {
             show: true,
             position: 'top',
             formatter: (p: { value?: unknown }) =>
               typeof p.value === 'number' ? `${p.value.toFixed(2)}×` : '',
-            color: '#67e8f9',
-            fontFamily: 'JetBrains Mono, monospace',
+            color: PRIME_COLORS.heroBright,
+            fontFamily: PRIME_MONO_FONT,
             fontSize: 10,
           },
         },
@@ -509,10 +705,15 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
           name: 'Cumulative M_FLOP',
           type: 'line',
           yAxisIndex: 0,
-          data: sorted.map((w) => w.cumulative_m_flop),
-          lineStyle: { color: '#22d3ee', width: 2.5 },
-          itemStyle: { color: '#22d3ee' },
+          data: sortedWaterfall.map((w) => w.cumulative_m_flop),
+          symbol: 'circle',
           symbolSize: 8,
+          lineStyle: { color: PRIME_COLORS.hero, width: 2.4 },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2.2 },
+          areaStyle: {
+            color: createVerticalCurtainFill('rgba(147, 180, 255, 0.16)', 6),
+            origin: 'start',
+          },
         },
       );
     }
@@ -523,16 +724,21 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
           name: 'Incremental M_wallclock',
           type: 'bar',
           yAxisIndex: barAxisIndex,
-          data: sorted.map((w) => w.incremental_m_wallclock),
-          itemStyle: { color: '#10b981', borderRadius: [4, 4, 0, 0] },
-          barMaxWidth: 32,
+          data: sortedWaterfall.map((w) => w.incremental_m_wallclock),
+          itemStyle: {
+            color: 'rgba(110, 231, 183, 0.18)',
+            borderColor: PRIME_COLORS.emerald,
+            borderWidth: 1,
+            borderRadius: [3, 3, 0, 0],
+          },
+          barMaxWidth: 28,
           label: {
             show: true,
             position: 'top',
             formatter: (p: { value?: unknown }) =>
               typeof p.value === 'number' ? `${p.value.toFixed(2)}×` : '',
-            color: '#6ee7b7',
-            fontFamily: 'JetBrains Mono, monospace',
+            color: PRIME_COLORS.emerald,
+            fontFamily: PRIME_MONO_FONT,
             fontSize: 10,
           },
         },
@@ -540,10 +746,11 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
           name: 'Cumulative M_wallclock',
           type: 'line',
           yAxisIndex: 0,
-          data: sorted.map((w) => w.cumulative_m_wallclock),
-          lineStyle: { color: '#34d399', width: 2.5, type: 'dashed' },
-          itemStyle: { color: '#34d399' },
+          data: sortedWaterfall.map((w) => w.cumulative_m_wallclock),
+          symbol: 'circle',
           symbolSize: 8,
+          lineStyle: { color: PRIME_COLORS.white, width: 2.2, type: 'dashed' },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.white, borderWidth: 2 },
         },
       );
     }
@@ -552,28 +759,38 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       ? [
           {
             type: 'value',
-            name: 'Cumulative (×)',
-            nameGap: 14,
-            nameTextStyle: { color: '#cbd5e1', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-            axisLine: { lineStyle: { color: '#334155' } },
-            splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+            name: 'CUMULATIVE (×)',
+            nameGap: 16,
+            nameTextStyle: {
+              color: PRIME_COLORS.textMuted,
+              fontSize: 10,
+              fontFamily: PRIME_MONO_FONT,
+            },
+            axisLine: { show: false },
+            axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+            splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
             axisLabel: {
-              color: '#94a3b8',
-              fontFamily: 'JetBrains Mono, monospace',
+              color: PRIME_COLORS.textMuted,
+              fontFamily: PRIME_MONO_FONT,
               fontSize: 10,
               formatter: (val: number) => `${val}×`,
             },
           },
           {
             type: 'value',
-            name: 'Incremental (×)',
-            nameGap: 14,
-            nameTextStyle: { color: '#67e8f9', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-            axisLine: { lineStyle: { color: '#334155' } },
+            name: 'INCREMENTAL (×)',
+            nameGap: 16,
+            nameTextStyle: {
+              color: PRIME_COLORS.hero,
+              fontSize: 10,
+              fontFamily: PRIME_MONO_FONT,
+            },
+            axisLine: { show: false },
+            axisTick: { show: false },
             splitLine: { show: false },
             axisLabel: {
-              color: '#67e8f9',
-              fontFamily: 'JetBrains Mono, monospace',
+              color: PRIME_COLORS.hero,
+              fontFamily: PRIME_MONO_FONT,
               fontSize: 10,
               formatter: (val: number) => `${val}×`,
             },
@@ -581,51 +798,55 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         ]
       : {
           type: 'log',
-          name: 'Multiplier (×, log)',
-          nameGap: 14,
+          name: 'MULTIPLIER (×, LOG)',
+          nameGap: 16,
           min: 0.8,
-          nameTextStyle: { color: '#94a3b8', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-          axisLine: { lineStyle: { color: '#334155' } },
-          splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+          nameTextStyle: {
+            color: PRIME_COLORS.textMuted,
+            fontSize: 10,
+            fontFamily: PRIME_MONO_FONT,
+          },
+          axisLine: { show: false },
+          axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+          splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
           axisLabel: {
-            color: '#94a3b8',
-            fontFamily: 'JetBrains Mono, monospace',
+            color: PRIME_COLORS.textMuted,
+            fontFamily: PRIME_MONO_FONT,
             fontSize: 10,
             formatter: (val: number) => `${val}×`,
           },
         };
 
     return {
-      backgroundColor: 'transparent',
-      tooltip: {
-        trigger: 'axis',
-        backgroundColor: '#0b1018',
-        borderColor: '#334155',
-        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
-      },
+      backgroundColor: PRIME_COLORS.stageBg,
+      tooltip: primeTooltipBase('axis'),
       legend: {
-        bottom: 4,
+        top: 2,
+        right: 12,
         itemGap: 16,
-        textStyle: { color: '#94a3b8', fontSize: 11 },
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
       },
-      grid: { top: 48, left: 68, right: useDualAxis ? 68 : 32, bottom: 96 },
+      grid: { top: 54, left: 66, right: useDualAxis ? 66 : 30, bottom: 72 },
       xAxis: {
         type: 'category',
         data: labels,
-        axisLine: { lineStyle: { color: '#334155' } },
+        axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
+        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
         axisLabel: {
-          color: '#cbd5e1',
+          color: PRIME_COLORS.textPrimary,
+          fontFamily: PRIME_MONO_FONT,
           fontSize: 10,
           interval: 0,
-          width: 150,
+          width: 155,
           overflow: 'break',
           lineHeight: 14,
+          margin: 12,
         },
       },
       yAxis: yAxisConfig,
       series,
     };
-  }, [data, waterfallMode, waterfallScale]);
+  }, [sortedWaterfall, waterfallMode, waterfallScale]);
 
   const isEmpty =
     !loading &&
@@ -806,21 +1027,33 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
         <>
           {/* Main Frontier Chart + Iso-Loss Readout */}
           <div className="grid gap-5 xl:grid-cols-4">
-            <div className="telemetry-panel p-4 xl:col-span-3">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="prime-chart-stage p-5 xl:col-span-3">
+              <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-100">
-                    Uncheatable Scaling Frontier — BPB ↓ vs. {AXIS_LABELS[xAxis]}
+                  <div className="prime-axis-kicker">LOSS IN BITS PER BYTE ↓</div>
+                  <h2 className="mt-0.5 text-base font-medium tracking-tight text-white">
+                    Uncheatable Scaling Frontier
                   </h2>
-                  <p className="text-[11px] text-slate-400">
-                    Click chart area or adjust target BPB to compute live iso-loss effective compute multipliers.
-                  </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+                  {xAxis !== 'wallclock' && heroRunInfo && (
+                    <button
+                      type="button"
+                      aria-pressed={relativeFlops}
+                      onClick={() => setRelativeFlops((prev) => !prev)}
+                      className={`rounded-md border px-2 py-1 text-[10px] transition ${
+                        relativeFlops
+                          ? 'border-[#93b4ff]/60 bg-[#93b4ff]/15 text-[#bfd2ff]'
+                          : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/25'
+                      }`}
+                    >
+                      Relative (1×)
+                    </button>
+                  )}
                   <div
                     role="group"
                     aria-label="Frontier Y-axis scale"
-                    className="flex items-center gap-0.5 rounded-md border border-slate-800 bg-obsidian-950 p-0.5"
+                    className="flex items-center gap-0.5 rounded-md border border-white/10 bg-white/[0.03] p-0.5"
                   >
                     {(
                       [
@@ -835,7 +1068,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                         onClick={() => setYAxisMode(mode)}
                         className={`rounded px-2 py-0.5 text-[10px] transition ${
                           yAxisMode === mode
-                            ? 'bg-cyan-500/20 text-cyan-200'
+                            ? 'bg-[#93b4ff]/20 text-[#bfd2ff]'
                             : 'text-slate-400 hover:text-slate-200'
                         }`}
                       >
@@ -847,7 +1080,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                     type="button"
                     onClick={() => setTallCharts((prev) => !prev)}
                     aria-pressed={tallCharts}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-obsidian-950 px-2 py-1 text-[10px] text-slate-300 hover:border-slate-600 hover:text-slate-100"
+                    className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-1 text-[10px] text-slate-300 hover:border-white/25 hover:text-white"
                   >
                     {tallCharts ? (
                       <>
@@ -859,25 +1092,45 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                       </>
                     )}
                   </button>
-                  <span className="text-slate-700">•</span>
-                  <span>
-                    {filteredSeries.length}
-                    {filteredSeries.length !== data.internal_series.length
-                      ? ` / ${data.internal_series.length}`
-                      : ''}{' '}
-                    runs
-                  </span>
-                  <span className="text-slate-700">•</span>
-                  <span>
-                    {filteredSeries.filter((r) => r.is_pareto_frontier).length} Pareto
-                  </span>
-                  <span className="text-slate-700">•</span>
-                  <span>{data.external_models.length} external</span>
                 </div>
               </div>
+
+              {/* Prime-style minimal top legend strip */}
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5 font-mono text-[11px] text-slate-400">
+                <div className="flex flex-wrap items-center gap-4">
+                  <span className="inline-flex items-center gap-1.5 text-[#bfd2ff]">
+                    <span className="inline-block h-2 w-2 rounded-full bg-[#93b4ff] ring-2 ring-[#93b4ff]/30" />
+                    Hero Pareto
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-slate-300">
+                    <span className="inline-block h-2 w-2 rounded-full border border-slate-400 bg-black" />
+                    Candidate ({filteredSeries.length} runs)
+                  </span>
+                  {data.active_anchor && (
+                    <span className="inline-flex items-center gap-1.5 text-slate-400">
+                      <span className="inline-block w-3 border-t border-dotted border-white/50" />
+                      Anchor
+                    </span>
+                  )}
+                </div>
+                {xAxis !== 'wallclock' && (
+                  <div className="flex items-center gap-3 text-slate-300">
+                    <span className="text-slate-500">External FLOPs:</span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="inline-block h-2 w-2 rounded-full bg-white" />
+                      Published
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="inline-block h-2 w-2 rotate-45 border border-white bg-black" />
+                      Estimated
+                    </span>
+                  </div>
+                )}
+              </div>
+
               <EChart
                 option={frontierOption}
-                height={tallCharts ? 680 : 540}
+                height={tallCharts ? 660 : 520}
                 ariaLabel={`Frontier chart BPB vs ${AXIS_LABELS[xAxis]}`}
                 testId="frontier-chart"
                 onPointClick={(params) => {
@@ -1172,19 +1425,20 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
             </div>
           </div>
 
-          {/* Compounded Multiplier Waterfall */}
-          <div className="telemetry-panel p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          {/* Compounded Multiplier Waterfall — Prime Editorial Forest-Plot + Progression */}
+          <div className="prime-chart-stage p-5">
+            <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h2 className="text-sm font-semibold text-slate-100">
+                <div className="prime-axis-kicker">COMPOUNDED EFFICIENCY GAINS</div>
+                <h2 className="mt-0.5 text-base font-medium tracking-tight text-white">
                   Compounded Multiplier Waterfall
                 </h2>
-                <p className="text-[11px] text-slate-400">
+                <p className="mt-0.5 text-xs text-slate-400">
                   Incremental and cumulative M_FLOP &amp; M_wallclock per promoted frontier generation.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
+                <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-1">
                   {(
                     [
                       ['dual', 'Dual Axis'],
@@ -1197,7 +1451,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                       onClick={() => setWaterfallScale(scale)}
                       className={`rounded px-2.5 py-1 font-mono text-[11px] ${
                         waterfallScale === scale
-                          ? 'bg-emerald-500/20 text-emerald-200'
+                          ? 'bg-[#93b4ff]/20 text-[#bfd2ff]'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -1205,7 +1459,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
+                <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] p-1">
                   {(['both', 'flop', 'wallclock'] as const).map((m) => (
                     <button
                       key={m}
@@ -1213,7 +1467,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                       onClick={() => setWaterfallMode(m)}
                       className={`rounded px-2.5 py-1 font-mono text-[11px] ${
                         waterfallMode === m
-                          ? 'bg-cyan-500/20 text-cyan-200'
+                          ? 'bg-white/15 text-white'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -1223,18 +1477,99 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                 </div>
               </div>
             </div>
-            {data.waterfall.length === 0 ? (
+            {sortedWaterfall.length === 0 ? (
               <EmptyState
                 title="No Frontier Promotions Recorded"
                 description="Compounded multiplier bars appear automatically as candidate runs beat the active frontier anchor and are promoted."
               />
             ) : (
-              <EChart
-                option={waterfallOption}
-                height={tallCharts ? 460 : 380}
-                ariaLabel="Compounded multiplier waterfall chart"
-                testId="waterfall-chart"
-              />
+              <div className="space-y-5">
+                {/* Prime Forest-Plot Generation Strip */}
+                {(() => {
+                  const maxCum = Math.max(
+                    ...sortedWaterfall.map((w) =>
+                      Math.max(w.cumulative_m_flop, w.cumulative_m_wallclock, 1),
+                    ),
+                    1,
+                  );
+                  return (
+                    <div className="overflow-x-auto border-y border-white/[0.08] py-2">
+                      <div className="grid min-w-[640px] grid-cols-[minmax(220px,2fr)_110px_minmax(180px,2fr)_90px_95px] items-center gap-3 px-2 py-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-500">
+                        <span>Promoted Generation</span>
+                        <span>Axis</span>
+                        <span>Cumulative Speedup Scale</span>
+                        <span className="text-right">Cum. FLOP</span>
+                        <span className="text-right">Cum. Wall</span>
+                      </div>
+                      <div className="divide-y divide-white/[0.05]">
+                        {sortedWaterfall.map((w, idx) => {
+                          const isLatest = idx === sortedWaterfall.length - 1;
+                          const flopPct = Math.min(100, (w.cumulative_m_flop / maxCum) * 100);
+                          const wallPct = Math.min(100, (w.cumulative_m_wallclock / maxCum) * 100);
+                          return (
+                            <div
+                              key={w.generation_seq}
+                              className={`grid min-w-[640px] grid-cols-[minmax(220px,2fr)_110px_minmax(180px,2fr)_90px_95px] items-center gap-3 rounded px-2 py-2.5 text-xs ${
+                                isLatest ? 'bg-[#93b4ff]/[0.08]' : 'hover:bg-white/[0.02]'
+                              }`}
+                            >
+                              <div className="truncate">
+                                <span className="mr-2 font-mono text-[11px] text-slate-500">
+                                  G{w.generation_seq}
+                                </span>
+                                <span
+                                  className={
+                                    isLatest
+                                      ? 'font-medium text-[#bfd2ff]'
+                                      : 'text-slate-200'
+                                  }
+                                >
+                                  {w.label}
+                                </span>
+                              </div>
+                              <div className="truncate font-mono text-[10px] text-slate-400">
+                                {w.axis}
+                              </div>
+                              <div className="relative h-5 flex items-center">
+                                <div className="absolute inset-x-0 top-1/2 h-px bg-white/10" />
+                                <div
+                                  className="absolute left-0 top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-white/25"
+                                  style={{ width: `${wallPct}%` }}
+                                />
+                                <div
+                                  className="absolute left-0 top-1/2 h-0.5 -translate-y-1/2 bg-[#93b4ff]"
+                                  style={{ width: `${flopPct}%` }}
+                                />
+                                <span
+                                  className="absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#93b4ff] bg-black"
+                                  style={{ left: `${flopPct}%` }}
+                                />
+                                <span
+                                  className="absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white bg-black"
+                                  style={{ left: `${wallPct}%` }}
+                                />
+                              </div>
+                              <div className="text-right font-mono text-xs font-semibold text-[#93b4ff] tabular-nums">
+                                {w.cumulative_m_flop.toFixed(2)}×
+                              </div>
+                              <div className="text-right font-mono text-xs font-semibold text-white tabular-nums">
+                                {w.cumulative_m_wallclock.toFixed(2)}×
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <EChart
+                  option={waterfallOption}
+                  height={tallCharts ? 440 : 360}
+                  ariaLabel="Compounded multiplier waterfall chart"
+                  testId="waterfall-chart"
+                />
+              </div>
             )}
           </div>
         </>
