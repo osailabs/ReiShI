@@ -20,7 +20,9 @@ import {
   formatMultiplier,
   formatSci,
   formatTimestamp,
+  formatWallclockTick,
   formatXValue,
+  resolveFrontierPointX,
 } from '../utils/format';
 import {
   PRIME_COLORS,
@@ -166,16 +168,18 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
     });
   }, [bpbStats]);
 
+  const activeAnchorForAxis = data && data.x_axis === xAxis ? data.active_anchor : null;
+
   const isoCrosshair = useMemo(() => {
     if (!data || isoLossBpb === null) return null;
     return computeIsoLossCrosshair(
       isoLossBpb,
       filteredSeries,
-      data.active_anchor,
+      activeAnchorForAxis,
       data.external_models,
       xAxis,
     );
-  }, [data, filteredSeries, isoLossBpb, xAxis]);
+  }, [data, filteredSeries, activeAnchorForAxis, isoLossBpb, xAxis]);
 
   const heroRunInfo = useMemo<{
     run: FrontierInternalSeries;
@@ -193,9 +197,9 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
     } | null = null;
 
     for (const run of pool) {
-      const valid = run.points.filter(
-        (p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb),
-      );
+      const valid = run.points
+        .map((p) => ({ x: resolveFrontierPointX(p, xAxis), bpb: p.bpb }))
+        .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb));
       if (valid.length === 0) continue;
       const minPt = valid.reduce((acc, pt) => (pt.bpb < acc.bpb ? pt : acc), valid[0]);
       if (
@@ -212,7 +216,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       }
     }
     return best;
-  }, [filteredSeries]);
+  }, [filteredSeries, xAxis]);
 
   const useRelativeX = relativeFlops && xAxis !== 'wallclock' && heroRunInfo !== null && heroRunInfo.bestX > 0;
   const xScaleDivisor = useRelativeX && heroRunInfo ? heroRunInfo.bestX : 1;
@@ -250,17 +254,18 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       const isHero = heroKey !== null && runKey === heroKey;
 
       const sortedPts = run.points
-        .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb))
-        .sort((a, b) => a.x - b.x);
+        .map((p) => ({ ...p, resolvedX: resolveFrontierPointX(p, xAxis) }))
+        .filter((p) => Number.isFinite(p.resolvedX) && p.resolvedX > 0 && Number.isFinite(p.bpb))
+        .sort((a, b) => a.resolvedX - b.resolvedX);
       if (sortedPts.length === 0) continue;
 
       const pts = sortedPts.map((p, idx) => {
-        allRawX.push(p.x);
-        const displayX = p.x / xScaleDivisor;
+        allRawX.push(p.resolvedX);
+        const displayX = p.resolvedX / xScaleDivisor;
         const isHeroEndpoint = isHero && idx === sortedPts.length - 1;
         return {
           value: [displayX, p.bpb],
-          rawX: p.x,
+          rawX: p.resolvedX,
           runId: run.run_id,
           experimentShortCode: run.experiment_short_code,
           step: p.step,
@@ -436,11 +441,11 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       }
     }
 
-    const rawAnchorCurve = extractAnchorCurvePoints(data.active_anchor, allRawX);
+    const rawAnchorCurve = extractAnchorCurvePoints(activeAnchorForAxis, allRawX);
     if (rawAnchorCurve.length > 0) {
       const anchorCurve = rawAnchorCurve.map(([xVal, yVal]) => [xVal / xScaleDivisor, yVal]);
       series.push({
-        name: `Anchor (${data.active_anchor?.version_tag ?? 'active'})`,
+        name: `Anchor (${activeAnchorForAxis?.version_tag ?? 'active'})`,
         type: 'line',
         data: anchorCurve,
         showSymbol: false,
@@ -600,10 +605,10 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       },
       grid: { top: 26, left: 74, right: 44, bottom: 92 },
       dataZoom: [
-        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
-        { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
-        primeDataZoomSlider({ xAxisIndex: 0, bottom: 10, height: 14 }),
-        primeDataZoomSlider({ yAxisIndex: 0, right: 8, top: 26, bottom: 92, width: 12 }),
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none', start: 0, end: 100 },
+        { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift', start: 0, end: 100 },
+        primeDataZoomSlider({ xAxisIndex: 0, bottom: 10, height: 14, start: 0, end: 100 }),
+        primeDataZoomSlider({ yAxisIndex: 0, right: 8, top: 26, bottom: 92, width: 12, start: 0, end: 100 }),
       ],
       xAxis: {
         type: 'log',
@@ -628,7 +633,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
             useRelativeX
               ? formatRelativeRatio(val)
               : xAxis === 'wallclock'
-                ? `${val}h`
+                ? formatWallclockTick(val)
                 : formatSci(val, 1),
         },
       },
@@ -653,6 +658,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
   }, [
     data,
     filteredSeries,
+    activeAnchorForAxis,
     xAxis,
     isoLossBpb,
     evalSuiteId,

@@ -2,6 +2,7 @@ import type {
   ExternalModelPoint,
   FrontierAnchor,
   FrontierInternalSeries,
+  FrontierPoint,
   FrontierXAxis,
 } from '../api/types';
 
@@ -18,10 +19,38 @@ export function formatSci(value: number | null | undefined, digits = 2): string 
   return value.toFixed(digits);
 }
 
+export function resolveFrontierPointX(p: FrontierPoint, xAxis: FrontierXAxis): number {
+  if (xAxis === 'wallclock') {
+    return Number.isFinite(p.wallclock_gpu_hours) && p.wallclock_gpu_hours > 0
+      ? p.wallclock_gpu_hours
+      : p.x;
+  }
+  if (xAxis === 'all_in_flops') {
+    return Number.isFinite(p.all_in_flops) && p.all_in_flops > 0 ? p.all_in_flops : p.x;
+  }
+  return Number.isFinite(p.direct_flops) && p.direct_flops > 0 ? p.direct_flops : p.x;
+}
+
+export function formatWallclockTick(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '0h';
+  if (hours < 1 / 60) {
+    return `${Math.max(1, Math.round(hours * 3600))}s`;
+  }
+  if (hours < 1) {
+    return `${Number((hours * 60).toFixed(1))}m`;
+  }
+  if (hours < 1000) {
+    return `${Number(hours.toFixed(hours < 10 ? 2 : 1))}h`;
+  }
+  return `${formatSci(hours, 1)}h`;
+}
+
 export function formatXValue(value: number | null | undefined, xAxis: FrontierXAxis): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   if (xAxis === 'wallclock') {
-    return `${value < 10 ? value.toFixed(2) : value.toFixed(1)} GPU-h`;
+    if (value < 0.1) return `${value.toFixed(4)} GPU-h (${formatWallclockTick(value)})`;
+    if (value < 1000) return `${value < 10 ? value.toFixed(2) : value.toFixed(1)} GPU-h`;
+    return `${formatSci(value, 2)} GPU-h`;
   }
   return `${formatSci(value, 2)} FLOPs`;
 }
@@ -133,10 +162,12 @@ export function invertAnchorCurve(
  * Log-linear interpolation of X where a trajectory crosses `targetBpb`.
  */
 export function interpolateCrossX(
-  points: { x: number; bpb: number }[],
+  points: FrontierPoint[],
   targetBpb: number,
+  xAxis: FrontierXAxis,
 ): number | null {
   const valid = points
+    .map((p) => ({ x: resolveFrontierPointX(p, xAxis), bpb: p.bpb }))
     .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb))
     .sort((a, b) => a.x - b.x);
   if (valid.length === 0) return null;
@@ -183,7 +214,7 @@ export function computeIsoLossCrosshair(
   let bestInternalLabel: string | null = null;
 
   for (const series of internalSeries) {
-    const crossX = interpolateCrossX(series.points, targetBpb);
+    const crossX = interpolateCrossX(series.points, targetBpb, xAxis);
     if (crossX !== null && (bestInternalX === null || crossX < bestInternalX)) {
       bestInternalX = crossX;
       bestInternalRunId = series.run_id;
