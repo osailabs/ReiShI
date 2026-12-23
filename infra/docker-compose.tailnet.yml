@@ -27,39 +27,42 @@ services:
       retries: 5
 
   minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
+    image: rustfs/rustfs:latest
     restart: unless-stopped
     environment:
-      MINIO_ROOT_USER: ${REISHI_S3_ACCESS_KEY:?REISHI_S3_ACCESS_KEY is required}
-      MINIO_ROOT_PASSWORD: ${REISHI_S3_SECRET_KEY:?REISHI_S3_SECRET_KEY is required}
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_CONSOLE_ADDRESS: "0.0.0.0:9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_VOLUMES: "/data"
+      RUSTFS_ACCESS_KEY: ${REISHI_S3_ACCESS_KEY:?REISHI_S3_ACCESS_KEY is required}
+      RUSTFS_SECRET_KEY: ${REISHI_S3_SECRET_KEY:?REISHI_S3_SECRET_KEY is required}
     ports:
       - "${REISHI_BIND_IP:-127.0.0.1}:9000:9000"
       - "${REISHI_BIND_IP:-127.0.0.1}:9001:9001"
     volumes:
       - reishi_minio_data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health >/dev/null || curl -sf http://127.0.0.1:9000/minio/health/live >/dev/null"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 6
 
   minio-init:
-    image: minio/mc:latest
+    image: amazon/aws-cli:latest
     depends_on:
       minio:
         condition: service_healthy
     environment:
-      MINIO_ROOT_USER: ${REISHI_S3_ACCESS_KEY:?REISHI_S3_ACCESS_KEY is required}
-      MINIO_ROOT_PASSWORD: ${REISHI_S3_SECRET_KEY:?REISHI_S3_SECRET_KEY is required}
+      AWS_ACCESS_KEY_ID: ${REISHI_S3_ACCESS_KEY:?REISHI_S3_ACCESS_KEY is required}
+      AWS_SECRET_ACCESS_KEY: ${REISHI_S3_SECRET_KEY:?REISHI_S3_SECRET_KEY is required}
+      AWS_DEFAULT_REGION: us-east-1
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -eu
-        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
-        mc mb --ignore-existing local/reishi-telemetry
-        mc mb --ignore-existing local/reishi-artifacts
+        aws --endpoint-url http://minio:9000 s3api head-bucket --bucket reishi-telemetry 2>/dev/null || aws --endpoint-url http://minio:9000 s3 mb s3://reishi-telemetry
+        aws --endpoint-url http://minio:9000 s3api head-bucket --bucket reishi-artifacts 2>/dev/null || aws --endpoint-url http://minio:9000 s3 mb s3://reishi-artifacts
     restart: "no"
 
   tailscale:
