@@ -1,4 +1,4 @@
-"""ReiShI Layer 2 telemetry SDK core probes."""
+"""ReiShI Layer 2 telemetry SDK: probes, steering IPC, and training session runtime."""
 
 from reishi.sdk.grokking_radar import (
     GrokkingRadarTracker,
@@ -14,7 +14,14 @@ from reishi.sdk.nll_metrics import (
     LossSpikeDetector,
     compute_decomposed_nll,
 )
+from reishi.sdk.optimizer_probe import (
+    LayerMetricSnapshot,
+    OptimizerMetricSnapshot,
+    analyze_layer_step,
+    analyze_optimizer_step,
+)
 from reishi.sdk.precision_probe import (
+    DEFAULT_MAX_SQNR_DB,
     NumericFormat,
     PrecisionMetricSnapshot,
     analyze_tensor_precision,
@@ -29,19 +36,40 @@ from reishi.sdk.resource_profiler import (
     classify_roofline_regime,
     compute_energy_metrics,
 )
+from reishi.sdk.session import AsyncTelemetryFlusher, TrainingTelemetrySession
+from reishi.sdk.steering import (
+    FileSteeringChannel,
+    SteerAck,
+    SteerActionKind,
+    SteerCommand,
+    WeightNudgeGuard,
+    register_wakeup_handler,
+)
 
 __all__ = [
+    "DEFAULT_MAX_SQNR_DB",
     "DEFAULT_POS_BUCKETS",
+    "AsyncTelemetryFlusher",
     "DecomposedNLLMetrics",
     "EnergyMetrics",
+    "FileSteeringChannel",
     "GrokkingRadarTracker",
+    "LayerMetricSnapshot",
     "LossAnomalyEvent",
     "LossSpikeDetector",
     "NumericFormat",
+    "OptimizerMetricSnapshot",
     "PrecisionMetricSnapshot",
     "ResourceProfileSample",
     "ResourceProfiler",
+    "SteerAck",
+    "SteerActionKind",
+    "SteerCommand",
+    "TrainingTelemetrySession",
+    "WeightNudgeGuard",
     "WeightSpectrumSnapshot",
+    "analyze_layer_step",
+    "analyze_optimizer_step",
     "analyze_tensor_precision",
     "classify_hardware_validity",
     "classify_roofline_regime",
@@ -52,4 +80,5 @@ __all__ = [
     "compute_specialization_entropy",
     "outlier_kurtosis",
     "quantize_dequantize",
+    "register_wakeup_handler",
 ]

@@ -56,14 +56,15 @@ ReiShI/
 │       └── 001_telemetry_tables.sql     # DuckDB/Parquet step, layer, resource & eval schemas + views
 ├── packages/
 │   ├── common/                          # Layer 0 (Implemented): config, enums, provenance, FLOPs, paths
-│   ├── storage/                         # Layer 1 (Implemented core): 31-table DB + role isolation, Parquet/DuckDB, artifacts, embeddings
-│   ├── sdk/                             # Layer 2 (Implemented core): Grokking Radar, precision probe, decomposed NLL, resource profiler
-│   ├── connectors/                      # Layer 2 (Implemented core): model1-recipe scanner, HF Hub, ACP/local LLM router, worker leases
+│   ├── storage/                         # Layer 1 (Implemented): 31-table DB + role isolation, Archive/Incident repos, Parquet/DuckDB, artifacts, embeddings
+│   ├── sdk/                             # Layer 2 (Implemented): Grokking Radar, precision/NLL/optimizer/layer probes, steering IPC, async session
+│   ├── eval/                            # Layer 2 (Implemented): BPB/monorepo metrics, proxies, contamination guard, pretrain-eval adapter, sealed_audit worker
+│   ├── corpus/                          # Layer 2 (Implemented): dedup/tokenizer/packing analytics, flywheel collapse guard, bad-batch forensics
+│   ├── connectors/                      # Layer 2 (Implemented): model1-recipe scanner, HF Hub, ACP/local LLM router, worker leases
+│   ├── orchestrator/                    # Layer 3 (Implemented core): RunnerAdapter, bare-metal adapter, Pre-Flight/Three-Zone gate, budgets, reaper, scoring
 │   ├── cli/                             # Layer 4 (Implemented): `reishi init`, `doctor`, `check`
-│   ├── mcp/                             # (Planned) Progressive-disclosure MCP server & chart renderer
-│   ├── orchestrator/                    # (Planned) Pluggable runner, bare-metal adapter & pre-flight gate
-│   ├── eval/                            # (Planned) Uncheatable BPB, external registry & monorepo evaluator
-│   └── corpus/                          # (Planned) Corpus analytics, mixture attribution & bad-batch forensics
+│   ├── mcp/                             # (Next — Wave 3) Progressive-disclosure MCP server & server-side chart renderer
+│   └── api/                             # (Next — Wave 3) FastAPI REST/SSE backend, ephemeral worker relay & notebook gateway
 ├── notebooks/                           # (Planned) 1-click Colab/Kaggle worker & research workbench notebooks
 ├── tools/
 │   └── check_layering.py                # Enforces bottom-up package DAG, dep isolation & cross-OS hygiene

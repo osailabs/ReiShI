@@ -9,7 +9,10 @@ dependencies = [
     "reishi-common",
     "reishi-storage",
     "reishi-sdk",
+    "reishi-eval",
+    "reishi-corpus",
     "reishi-connectors",
+    "reishi-orchestrator",
     "reishi-cli",
 ]
 
@@ -27,7 +30,10 @@ members = [
     "packages/common",
     "packages/storage",
     "packages/sdk",
+    "packages/eval",
+    "packages/corpus",
     "packages/connectors",
+    "packages/orchestrator",
     "packages/cli",
 ]
 
@@ -35,7 +41,10 @@ members = [
 reishi-common = { workspace = true }
 reishi-storage = { workspace = true }
 reishi-sdk = { workspace = true }
+reishi-eval = { workspace = true }
+reishi-corpus = { workspace = true }
 reishi-connectors = { workspace = true }
+reishi-orchestrator = { workspace = true }
 reishi-cli = { workspace = true }
 
 [tool.ruff]
@@ -59,7 +68,10 @@ mypy_path = [
     "packages/common/src",
     "packages/storage/src",
     "packages/sdk/src",
+    "packages/eval/src",
+    "packages/corpus/src",
     "packages/connectors/src",
+    "packages/orchestrator/src",
     "packages/cli/src",
 ]
 

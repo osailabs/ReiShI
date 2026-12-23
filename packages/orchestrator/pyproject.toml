@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reishi-orchestrator"
+version = "0.1.0"
+description = "Layer 3 decoupled orchestrator: RunnerAdapter, bare-metal adapter, Pre-Flight & Three-Zone Gate, budget enforcer, deadlock reaper, and Archive-as-Baseline scoring"
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "reishi-storage",
+    "reishi-sdk",
+    "reishi-eval",
+    "reishi-corpus",
+    "reishi-connectors",
+    "numpy>=2.1.0",
+    "psutil>=6.1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reishi"]

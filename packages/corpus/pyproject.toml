@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reishi-corpus"
+version = "0.1.0"
+description = "Layer 2 corpus analytics, synthetic data flywheel collapse defense, and bad-batch forensics"
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "reishi-storage",
+    "numpy>=2.1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reishi"]

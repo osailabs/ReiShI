@@ -1,0 +1,71 @@
+"""ReiShI Layer 2 evaluation engine public API."""
+
+from reishi.eval.contamination import (
+    VALID_SUITE_KINDS,
+    ContaminationReport,
+    EvalSuiteManifest,
+    build_suite_manifest,
+    check_ngram_contamination,
+    verify_suite_manifest,
+)
+from reishi.eval.metrics import (
+    ArchiveNoiseModel,
+    CapabilityThresholdLike,
+    CapabilityThresholdSpec,
+    EvalMetricSummary,
+    MonorepoEvalSummary,
+    NoiseEstimate,
+    compute_bpb_and_log_ppl,
+    compute_brier_score,
+    compute_continuous_pass_at_k,
+    compute_normalized_answer_prob,
+    evaluate_monorepo_pair,
+    pass_at_k_unbiased,
+)
+from reishi.eval.pretrain_eval_adapter import (
+    DEFAULT_EVAL_SUBMODULES,
+    EvalResultRow,
+    ExternalBenchmarkSpec,
+    MicroProbeResult,
+    PretrainEvalAdapter,
+    register_external_reference_model,
+    score_exact_match_probe,
+    write_eval_results_to_parquet,
+)
+from reishi.eval.sealed_worker import (
+    VALID_TRIGGER_REASONS,
+    SealedAuditOutcome,
+    SealedAuditWorker,
+)
+
+__all__ = [
+    "DEFAULT_EVAL_SUBMODULES",
+    "VALID_SUITE_KINDS",
+    "VALID_TRIGGER_REASONS",
+    "ArchiveNoiseModel",
+    "CapabilityThresholdLike",
+    "CapabilityThresholdSpec",
+    "ContaminationReport",
+    "EvalMetricSummary",
+    "EvalResultRow",
+    "EvalSuiteManifest",
+    "ExternalBenchmarkSpec",
+    "MicroProbeResult",
+    "MonorepoEvalSummary",
+    "NoiseEstimate",
+    "PretrainEvalAdapter",
+    "SealedAuditOutcome",
+    "SealedAuditWorker",
+    "build_suite_manifest",
+    "check_ngram_contamination",
+    "compute_bpb_and_log_ppl",
+    "compute_brier_score",
+    "compute_continuous_pass_at_k",
+    "compute_normalized_answer_prob",
+    "evaluate_monorepo_pair",
+    "pass_at_k_unbiased",
+    "register_external_reference_model",
+    "score_exact_match_probe",
+    "verify_suite_manifest",
+    "write_eval_results_to_parquet",
+]

@@ -12,6 +12,9 @@ members = [
     "reishi-cli",
     "reishi-common",
     "reishi-connectors",
+    "reishi-corpus",
+    "reishi-eval",
+    "reishi-orchestrator",
     "reishi-sdk",
     "reishi-storage",
 ]
@@ -879,6 +882,9 @@ dependencies = [
     { name = "reishi-cli" },
     { name = "reishi-common" },
     { name = "reishi-connectors" },
+    { name = "reishi-corpus" },
+    { name = "reishi-eval" },
+    { name = "reishi-orchestrator" },
     { name = "reishi-sdk" },
     { name = "reishi-storage" },
 ]
@@ -900,6 +906,9 @@ requires-dist = [
     { name = "reishi-cli", editable = "packages/cli" },
     { name = "reishi-common", editable = "packages/common" },
     { name = "reishi-connectors", editable = "packages/connectors" },
+    { name = "reishi-corpus", editable = "packages/corpus" },
+    { name = "reishi-eval", editable = "packages/eval" },
+    { name = "reishi-orchestrator", editable = "packages/orchestrator" },
     { name = "reishi-sdk", editable = "packages/sdk" },
     { name = "reishi-storage", editable = "packages/storage" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9.0" },
@@ -953,6 +962,67 @@ dependencies = [
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "reishi-common", editable = "packages/common" },
+    { name = "reishi-storage", editable = "packages/storage" },
+]
+
+[[package]]
+name = "reishi-corpus"
+version = "0.1.0"
+source = { editable = "packages/corpus" }
+dependencies = [
+    { name = "numpy" },
+    { name = "reishi-common" },
+    { name = "reishi-storage" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.1.0" },
+    { name = "reishi-common", editable = "packages/common" },
+    { name = "reishi-storage", editable = "packages/storage" },
+]
+
+[[package]]
+name = "reishi-eval"
+version = "0.1.0"
+source = { editable = "packages/eval" }
+dependencies = [
+    { name = "numpy" },
+    { name = "reishi-common" },
+    { name = "reishi-storage" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.1.0" },
+    { name = "reishi-common", editable = "packages/common" },
+    { name = "reishi-storage", editable = "packages/storage" },
+]
+
+[[package]]
+name = "reishi-orchestrator"
+version = "0.1.0"
+source = { editable = "packages/orchestrator" }
+dependencies = [
+    { name = "numpy" },
+    { name = "psutil" },
+    { name = "reishi-common" },
+    { name = "reishi-connectors" },
+    { name = "reishi-corpus" },
+    { name = "reishi-eval" },
+    { name = "reishi-sdk" },
+    { name = "reishi-storage" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=2.1.0" },
+    { name = "psutil", specifier = ">=6.1.0" },
+    { name = "reishi-common", editable = "packages/common" },
+    { name = "reishi-connectors", editable = "packages/connectors" },
+    { name = "reishi-corpus", editable = "packages/corpus" },
+    { name = "reishi-eval", editable = "packages/eval" },
+    { name = "reishi-sdk", editable = "packages/sdk" },
     { name = "reishi-storage", editable = "packages/storage" },
 ]
 

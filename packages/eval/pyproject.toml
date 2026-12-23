@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reishi-eval"
+version = "0.1.0"
+description = "Layer 2 evaluation engine: uncheatable BPB, monorepo log-PPL, pretrain-eval adapter, contamination guard, and isolated sealed_audit worker"
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "reishi-storage",
+    "numpy>=2.1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reishi"]
