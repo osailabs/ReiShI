@@ -14,11 +14,14 @@
 
 ---
 
-## 0. Cross-OS Workspace, Layering & Developer Experience (Slice 1A)
+## 0. Cross-OS Workspace, Layering & Verified Foundation Modules (Slice 1A & Wave 1)
 - [x] Agent operating manual ([AGENTS.md](../AGENTS.md)) enforcing strict completion honesty, bottom-up DAG, cross-OS discipline, and Zone A/B/C governance
 - [x] Cross-OS `uv` Python 3.12+ workspace ([pyproject.toml](../pyproject.toml) + `uv.lock`) with `ruff`, `mypy --strict`, and `pytest` passing on CPU
 - [x] Automated bottom-up DAG, heavy-dependency isolation, and cross-OS signal linter ([tools/check_layering.py](../tools/check_layering.py))
 - [x] Layer 0 `packages/common` (`reishi-common`): strict Pydantic config loader, canonical enums, SHA-256 env/config/error fingerprinting, canonical FLOP & compute-multiplier math library (`flops.py`), atomic file writes, and Three-Zone path classifier
+- [x] Layer 1 `packages/storage` (`reishi-storage` core): dual SQLite/PostgreSQL SQLAlchemy 2.0 ORM covering all 31 tables + runtime 3-tier role isolation & physical `sealed_audit` separation; lock-free ZSTD Hive-partitioned Parquet spool writer & flusher + in-memory DuckDB mounting all 12 tables & 8 analytical views + `sqlglot` AST Layer 3 SQL sandbox; atomic local/S3 artifact store with retention GC; deterministic pure-Python semantic embedder + `OpenAICompatEmbedder` + hybrid similarity scoring
+- [x] Layer 2 `packages/sdk` (`reishi-sdk` core probes): 20-feature permutation-/orthogonal-invariant Grokking Radar + rank-$r$ SVD delta compressor, vectorized BF16/FP8/MXFP8/NVFP4/FP4/BFP8_B precision probe, decomposed NLL + unbiased tie-handled accuracy/MRR + rolling loss-spike detector, and cross-OS `psutil` + lazy NVML resource profiler
+- [x] Layer 2 `packages/connectors` (`reishi-connectors` core): `model1-recipe` filesystem/git/kernel/eval scanner, Hugging Face Hub (`OSAILABS`) paginated client, ACP/AGY CLI & OpenAI-compat provider router with rate-limit failover, and HMAC-SHA256 ephemeral Colab/Kaggle worker lease & quota manager
 - [x] Layer 4 `packages/cli` (`reishi-cli`): real `reishi init`, `reishi doctor` (real OS/toolchain/disk/CPU/RAM/accelerator checks), and cross-OS `reishi check`
 
 ## 1. Unified Data Backbone, Local-First/Tailscale Sync & MCP Access Layer

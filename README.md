@@ -56,8 +56,10 @@ ReiShI/
 │       └── 001_telemetry_tables.sql     # DuckDB/Parquet step, layer, resource & eval schemas + views
 ├── packages/
 │   ├── common/                          # Layer 0 (Implemented): config, enums, provenance, FLOPs, paths
+│   ├── storage/                         # Layer 1 (Implemented core): 31-table DB + role isolation, Parquet/DuckDB, artifacts, embeddings
+│   ├── sdk/                             # Layer 2 (Implemented core): Grokking Radar, precision probe, decomposed NLL, resource profiler
+│   ├── connectors/                      # Layer 2 (Implemented core): model1-recipe scanner, HF Hub, ACP/local LLM router, worker leases
 │   ├── cli/                             # Layer 4 (Implemented): `reishi init`, `doctor`, `check`
-│   ├── sdk/                             # (Planned) Telemetry hooks, Grokking Radar, NVML profiler & spool
 │   ├── mcp/                             # (Planned) Progressive-disclosure MCP server & chart renderer
 │   ├── orchestrator/                    # (Planned) Pluggable runner, bare-metal adapter & pre-flight gate
 │   ├── eval/                            # (Planned) Uncheatable BPB, external registry & monorepo evaluator

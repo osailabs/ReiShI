@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reishi-connectors"
+version = "0.1.0"
+description = "Layer 2 connectors: model1-recipe scanner, Hugging Face Hub, ACP/local model providers, and ephemeral worker leases"
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "reishi-storage",
+    "httpx>=0.28.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reishi"]

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reishi-sdk"
+version = "0.1.0"
+description = "Layer 2 training telemetry SDK: 20-feature Grokking Radar, precision shadow probes, decomposed NLL, and resource profiler"
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "reishi-storage",
+    "numpy>=2.1.0",
+    "psutil>=6.1.0",
+]
+
+[project.optional-dependencies]
+gpu-nvidia = [
+    "nvidia-ml-py>=12.560.30",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reishi"]

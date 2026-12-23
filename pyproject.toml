@@ -7,6 +7,9 @@ license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "reishi-common",
+    "reishi-storage",
+    "reishi-sdk",
+    "reishi-connectors",
     "reishi-cli",
 ]
 
@@ -16,16 +19,23 @@ dev = [
     "ruff>=0.9.0",
     "mypy>=1.14.0",
     "types-psutil>=6.1.0",
+    "pyarrow-stubs>=19.0",
 ]
 
 [tool.uv.workspace]
 members = [
     "packages/common",
+    "packages/storage",
+    "packages/sdk",
+    "packages/connectors",
     "packages/cli",
 ]
 
 [tool.uv.sources]
 reishi-common = { workspace = true }
+reishi-storage = { workspace = true }
+reishi-sdk = { workspace = true }
+reishi-connectors = { workspace = true }
 reishi-cli = { workspace = true }
 
 [tool.ruff]
@@ -47,8 +57,26 @@ namespace_packages = true
 explicit_package_bases = true
 mypy_path = [
     "packages/common/src",
+    "packages/storage/src",
+    "packages/sdk/src",
+    "packages/connectors/src",
     "packages/cli/src",
 ]
+
+[[tool.mypy.overrides]]
+module = [
+    "duckdb",
+    "duckdb.*",
+    "pyarrow",
+    "pyarrow.*",
+    "sqlglot",
+    "sqlglot.*",
+    "pgvector.*",
+    "boto3",
+    "botocore.*",
+    "pynvml",
+]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
