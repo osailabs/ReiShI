@@ -57,14 +57,14 @@ ReiShI/
 ├── packages/
 │   ├── common/                          # Layer 0 (Implemented): config, enums, provenance, FLOPs, paths
 │   ├── storage/                         # Layer 1 (Implemented): 31-table DB + role isolation, Archive/Incident repos, Parquet/DuckDB, artifacts, embeddings
-│   ├── sdk/                             # Layer 2 (Implemented): Grokking Radar, precision/NLL/optimizer/layer probes, steering IPC, async session
-│   ├── eval/                            # Layer 2 (Implemented): BPB/monorepo metrics, proxies, contamination guard, pretrain-eval adapter, sealed_audit worker
-│   ├── corpus/                          # Layer 2 (Implemented): dedup/tokenizer/packing analytics, flywheel collapse guard, bad-batch forensics
-│   ├── connectors/                      # Layer 2 (Implemented): model1-recipe scanner, HF Hub, ACP/local LLM router, worker leases
-│   ├── orchestrator/                    # Layer 3 (Implemented): RunnerAdapter, bare-metal, Pre-Flight, budgets, reaper, scoring, Headroom, T0_kernel_bench, Promotion, ReishiDaemon
-│   ├── mcp/                             # Layer 3 (Implemented): MCP v2 server (33 Layer 0-3 tools) & headless Matplotlib PNG chart renderer
-│   ├── api/                             # Layer 3 (Implemented): FastAPI REST/SSE backend, sealed_audit admin guard, Colab/Kaggle relay & notebook workbench
-│   └── cli/                             # Layer 4 (Implemented): `reishi init`, `doctor`, `check`, `ingest`, `serve`, `mcp`, `daemon`
+│   ├── sdk/                             # Layer 2: Grokking Radar, precision/NLL/optimizer/layer probes, steering IPC, async session, lazy PyTorch/JAX hooks
+│   ├── eval/                            # Layer 2: BPB/monorepo metrics, proxies, micro-probes, inference/PTQ & 4k-64k parity, suite rotation, sealed_audit
+│   ├── corpus/                          # Layer 2: dedup/tokenizer/packing analytics, flywheel collapse guard, bad-batch forensics
+│   ├── connectors/                      # Layer 2: model1-recipe scanner, HF Hub + publish, GitHub automation, arXiv/release distiller, ACP/local LLM router, leases
+│   ├── orchestrator/                    # Layer 3: RunnerAdapter, bare-metal, Pre-Flight, budgets, reaper, scoring, Headroom, T0_kernel_bench, Surrogate/BO-ASHA, Pool Router, Promotion, Multi-Agent RSI, Transfer-Drift, Operator Replay, ReishiDaemon
+│   ├── mcp/                             # Layer 3: MCP v2 server (33 Layer 0-3 tools) & headless Matplotlib PNG chart renderer
+│   ├── api/                             # Layer 3: FastAPI REST/SSE backend, anomaly forensics, multi-run compare, sealed_audit admin guard, Colab/Kaggle relay & notebooks
+│   └── cli/                             # Layer 4: `reishi init`, `doctor`, `check`, `ingest`, `serve`, `mcp`, `daemon`
 ├── notebooks/                           # 1-click Colab/Kaggle ephemeral pull-worker & standalone research workbench `.ipynb` templates
 ├── infra/                               # Self-hosted Postgres (`pgvector`) + MinIO + Tailscale Compose stack (`docker-compose.tailnet.yml`)
 ├── tools/

@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 XAxisType = Literal["direct_flops", "all_in_flops", "wallclock"]
+CompareXAxisType = Literal["step", "tokens", "direct_flops", "all_in_flops", "wallclock"]
 
 
 class _ApiModel(BaseModel):
@@ -237,6 +238,79 @@ class RunTelemetryResponse(_ApiModel):
     weight_spectrum_metrics: list[dict[str, Any]]
     precision_metrics: list[dict[str, Any]]
     loss_anomalies: list[dict[str, Any]]
+
+
+class AnomalyForensicsResponse(_ApiModel):
+    run_id: str
+    step: int
+    anomalies: list[dict[str, Any]]
+    step_window: list[dict[str, Any]]
+    layer_metrics: list[dict[str, Any]]
+    resource_profiles: list[dict[str, Any]]
+    bad_batch_hash: str | None = None
+    suspect_documents: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Run Comparison & Headroom Overview
+# ---------------------------------------------------------------------------
+
+
+class ComparePointItem(_ApiModel):
+    step: int
+    x: float
+    train_loss: float | None = None
+    train_bpb: float | None = None
+    val_bpb_overall: float | None = None
+    lr: float | None = None
+
+
+class CompareSeriesItem(_ApiModel):
+    run_id: str
+    experiment_short_code: str | None = None
+    hardware_sku: str
+    schedule_phase: str
+    points: list[ComparePointItem]
+
+
+class CompareRunsResponse(_ApiModel):
+    x_axis: CompareXAxisType
+    series: list[CompareSeriesItem]
+
+
+class MetaEfficiencyItem(_ApiModel):
+    snapshot_id: str
+    window_start: str
+    window_end: str
+    rsi_log_m_flop_per_week: float | None = None
+    rsi_log_m_wallclock_per_week: float | None = None
+    rsi_log_m_per_1k_usd: float | None = None
+    research_overhead_ratio: float | None = None
+    total_gpu_cost_usd: float | None = None
+    operator_api_cost_usd: float | None = None
+    generated_at: str
+
+
+class TransferDriftCheckItem(_ApiModel):
+    check_id: str
+    frontier_run_id: str
+    proxy_suite_id: str
+    downstream_suite_id: str
+    spearman_corr_window: float
+    regression_matrix_json: dict[str, Any] = Field(default_factory=dict)
+    drift_detected: bool
+    checked_at: str
+
+
+class HeadroomOverviewResponse(_ApiModel):
+    latest_meta_efficiency: MetaEfficiencyItem | None = None
+    meta_efficiency_history: list[MetaEfficiencyItem] = Field(default_factory=list)
+    latest_transfer_drift: TransferDriftCheckItem | None = None
+    transfer_drift_checks: list[TransferDriftCheckItem] = Field(default_factory=list)
+    resource_summary: list[dict[str, Any]] = Field(default_factory=list)
+    precision_health_summary: list[dict[str, Any]] = Field(default_factory=list)
+    optimizer_efficiency_summary: list[dict[str, Any]] = Field(default_factory=list)
+    corpus_windows: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

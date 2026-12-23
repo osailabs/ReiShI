@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { EChartsCoreOption } from 'echarts';
-import { Activity, AlertOctagon, Cpu } from 'lucide-react';
+import { Activity, AlertOctagon, Cpu, GitCompare, Search, X } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import {
   RUN_STATUS_OPTIONS,
+  type AnomalyForensicsResponse,
+  type CompareRunsResponse,
+  type CompareXAxis,
   type RunItem,
   type RunTelemetryResponse,
 } from '../api/types';
@@ -90,6 +93,27 @@ function CompactTelemetryTable({
   );
 }
 
+const COMPARE_AXIS_LABELS: Record<CompareXAxis, string> = {
+  step: 'Step',
+  tokens: 'Tokens',
+  direct_flops: 'Direct FLOPs',
+  all_in_flops: 'All-In FLOPs',
+  wallclock: 'Wallclock',
+};
+
+const COMPARE_COLORS = [
+  '#22d3ee',
+  '#34d399',
+  '#f59e0b',
+  '#a78bfa',
+  '#fb7185',
+  '#38bdf8',
+  '#f472b6',
+  '#4ade80',
+  '#facc15',
+  '#94a3b8',
+];
+
 export function RunsView({ refreshToken }: RunsViewProps) {
   const [runs, setRuns] = useState<RunItem[]>([]);
   const [totalRuns, setTotalRuns] = useState(0);
@@ -100,6 +124,72 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   const [telemetryLoading, setTelemetryLoading] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
+
+  // Multi-run comparison state
+  const [compareRunIds, setCompareRunIds] = useState<string[]>([]);
+  const [compareAxis, setCompareAxis] = useState<CompareXAxis>('step');
+  const [compareMetric, setCompareMetric] = useState<'bpb' | 'loss'>('bpb');
+  const [compareData, setCompareData] = useState<CompareRunsResponse | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+
+  // Anomaly forensics inspector state
+  const [inspectedStep, setInspectedStep] = useState<number | null>(null);
+  const [forensics, setForensics] = useState<AnomalyForensicsResponse | null>(null);
+  const [forensicsLoading, setForensicsLoading] = useState(false);
+  const [forensicsError, setForensicsError] = useState<string | null>(null);
+
+  const toggleCompareRun = useCallback((runId: string) => {
+    setCompareRunIds((prev) => {
+      if (prev.includes(runId)) return prev.filter((id) => id !== runId);
+      if (prev.length >= 10) return prev;
+      return [...prev, runId];
+    });
+  }, []);
+
+  const fetchComparison = useCallback(async (runIds: string[], axis: CompareXAxis) => {
+    if (runIds.length === 0) {
+      setCompareData(null);
+      setCompareError(null);
+      return;
+    }
+    setCompareLoading(true);
+    setCompareError(null);
+    try {
+      const res = await reishiApi.compareRuns(runIds, axis);
+      setCompareData(res);
+    } catch (err) {
+      setCompareError(err instanceof Error ? err.message : String(err));
+      setCompareData(null);
+    } finally {
+      setCompareLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchComparison(compareRunIds, compareAxis);
+  }, [compareRunIds, compareAxis, fetchComparison, refreshToken]);
+
+  const inspectAnomalyStep = useCallback(async (runId: string, step: number) => {
+    setInspectedStep(step);
+    setForensics(null);
+    setForensicsError(null);
+    setForensicsLoading(true);
+    try {
+      const res = await reishiApi.getAnomalyForensics(runId, step);
+      setForensics(res);
+    } catch (err) {
+      setForensicsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setForensicsLoading(false);
+    }
+  }, []);
+
+  const closeForensics = useCallback(() => {
+    setInspectedStep(null);
+    setForensics(null);
+    setForensicsError(null);
+  }, []);
 
   const fetchRuns = useCallback(async () => {
     setRunsLoading(true);
@@ -141,12 +231,105 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   }, []);
 
   useEffect(() => {
+    setInspectedStep(null);
+    setForensics(null);
+    setForensicsError(null);
     if (!selectedRunId) {
       setTelemetry(null);
       return;
     }
     void fetchTelemetry(selectedRunId);
   }, [selectedRunId, fetchTelemetry, refreshToken]);
+
+  const compareChartOption = useMemo<EChartsCoreOption>(() => {
+    if (!compareData || compareData.series.length === 0) return {};
+    const series: Record<string, unknown>[] = [];
+    compareData.series.forEach((s, idx) => {
+      const color = COMPARE_COLORS[idx % COMPARE_COLORS.length];
+      const baseName = s.experiment_short_code ? `${s.experiment_short_code} · ${s.run_id}` : s.run_id;
+      const pts = [...s.points]
+        .sort((a, b) => a.x - b.x)
+        .map((p) => {
+          const y = compareMetric === 'loss' ? p.train_loss : (p.train_bpb ?? p.val_bpb_overall);
+          return y !== null ? [p.x, y] : null;
+        })
+        .filter((pair): pair is [number, number] => pair !== null);
+
+      if (pts.length > 0) {
+        series.push({
+          name: `${baseName} (${compareMetric === 'loss' ? 'loss' : 'train_bpb'})`,
+          type: 'line',
+          data: pts,
+          showSymbol: pts.length <= 16,
+          symbolSize: 5,
+          lineStyle: { color, width: 2 },
+          itemStyle: { color },
+        });
+      }
+
+      if (compareMetric === 'bpb') {
+        const valPts = [...s.points]
+          .sort((a, b) => a.x - b.x)
+          .filter((p) => p.val_bpb_overall !== null)
+          .map((p) => [p.x, p.val_bpb_overall as number]);
+        if (valPts.length > 0) {
+          series.push({
+            name: `${baseName} (val_bpb)`,
+            type: 'line',
+            data: valPts,
+            showSymbol: true,
+            symbolSize: 6,
+            lineStyle: { color, width: 1.8, type: 'dashed' },
+            itemStyle: { color },
+          });
+        }
+      }
+    });
+
+    const isLogX = compareAxis === 'direct_flops' || compareAxis === 'all_in_flops';
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#0b1018',
+        borderColor: '#334155',
+        textStyle: { color: '#e2e8f0', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 },
+      },
+      legend: {
+        type: 'scroll',
+        bottom: 0,
+        textStyle: { color: '#94a3b8', fontSize: 11 },
+        pageIconColor: '#22d3ee',
+        pageTextStyle: { color: '#94a3b8' },
+      },
+      grid: { top: 24, left: 56, right: 24, bottom: 52 },
+      xAxis: {
+        type: isLogX ? 'log' : 'value',
+        name: COMPARE_AXIS_LABELS[compareAxis],
+        nameLocation: 'middle',
+        nameGap: 26,
+        nameTextStyle: { color: '#94a3b8', fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
+        axisLine: { lineStyle: { color: '#334155' } },
+        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+        axisLabel: {
+          color: '#94a3b8',
+          fontFamily: 'JetBrains Mono, monospace',
+          fontSize: 10,
+          formatter: (val: number) =>
+            compareAxis === 'step' ? String(val) : formatSci(val, 1),
+        },
+      },
+      yAxis: {
+        type: 'value',
+        name: compareMetric === 'loss' ? 'Train Loss' : 'BPB',
+        scale: true,
+        axisLine: { lineStyle: { color: '#334155' } },
+        splitLine: { lineStyle: { color: '#1e293b', type: 'dashed' } },
+        axisLabel: { color: '#94a3b8', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 },
+      },
+      series,
+    };
+  }, [compareData, compareAxis, compareMetric]);
 
   const selectedRun = useMemo(
     () => runs.find((r) => r.run_id === selectedRunId) ?? null,
@@ -353,8 +536,17 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           {/* Run Selector Sidebar */}
           <div className="telemetry-panel flex flex-col overflow-hidden xl:col-span-3">
             <div className="space-y-2 border-b border-slate-800 p-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="text-xs font-semibold text-slate-100">Runs ({totalRuns})</h2>
+                {compareRunIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCompareRunIds([])}
+                    className="font-mono text-[10px] text-cyan-300 hover:text-cyan-200"
+                  >
+                    Clear ({compareRunIds.length})
+                  </button>
+                )}
               </div>
               <select
                 value={statusFilter}
@@ -369,39 +561,54 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                   </option>
                 ))}
               </select>
+              <div className="text-[10px] text-slate-500">
+                Check runs to overlay in Multi-Run Comparison (max 10).
+              </div>
             </div>
             <div className="max-h-[700px] divide-y divide-slate-800/70 overflow-y-auto">
               {runs.map((run) => {
                 const active = run.run_id === selectedRunId;
+                const checked = compareRunIds.includes(run.run_id);
                 return (
-                  <button
+                  <div
                     key={run.run_id}
-                    type="button"
-                    onClick={() => setSelectedRunId(run.run_id)}
-                    className={`w-full px-3.5 py-3 text-left transition ${
+                    className={`flex items-start gap-2.5 px-3 py-3 transition ${
                       active
                         ? 'border-l-2 border-cyan-400 bg-cyan-500/10'
                         : 'hover:bg-obsidian-850/70'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-mono text-xs font-semibold text-slate-100">
-                        {run.run_id}
-                      </span>
-                      <RunStatusBadge status={run.status} />
-                    </div>
-                    {run.experiment_short_code && (
-                      <div className="mt-1 truncate text-[11px] text-cyan-300">
-                        {run.experiment_short_code}
-                        {run.experiment_title ? ` · ${run.experiment_title}` : ''}
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleCompareRun(run.run_id)}
+                      aria-label={`Compare ${run.run_id}`}
+                      className="mt-0.5 h-3.5 w-3.5 rounded border-slate-600 bg-obsidian-950 accent-cyan-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRunId(run.run_id)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-mono text-xs font-semibold text-slate-100">
+                          {run.run_id}
+                        </span>
+                        <RunStatusBadge status={run.status} />
                       </div>
-                    )}
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                      <Badge tone="slate">{run.tier}</Badge>
-                      <Badge tone="blue">{run.hardware_sku}</Badge>
-                      {run.is_pareto_frontier && <Badge tone="emerald">pareto</Badge>}
-                    </div>
-                  </button>
+                      {run.experiment_short_code && (
+                        <div className="mt-1 truncate text-[11px] text-cyan-300">
+                          {run.experiment_short_code}
+                          {run.experiment_title ? ` · ${run.experiment_title}` : ''}
+                        </div>
+                      )}
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <Badge tone="slate">{run.tier}</Badge>
+                        <Badge tone="blue">{run.hardware_sku}</Badge>
+                        {run.is_pareto_frontier && <Badge tone="emerald">pareto</Badge>}
+                      </div>
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -409,6 +616,94 @@ export function RunsView({ refreshToken }: RunsViewProps) {
 
           {/* Telemetry Detail Panel */}
           <div className="space-y-5 xl:col-span-9">
+            {/* Multi-Run Comparison Panel */}
+            {compareRunIds.length > 0 && (
+              <div
+                data-testid="multi-run-compare-panel"
+                className="telemetry-panel space-y-3 p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <GitCompare className="h-4 w-4 text-cyan-400" />
+                    <h2 className="text-xs font-semibold text-slate-100">
+                      Multi-Run Comparison ({compareRunIds.length} selected)
+                    </h2>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div
+                      role="group"
+                      aria-label="Comparison X-axis"
+                      className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1"
+                    >
+                      {(
+                        [
+                          'step',
+                          'tokens',
+                          'direct_flops',
+                          'all_in_flops',
+                          'wallclock',
+                        ] as CompareXAxis[]
+                      ).map((axis) => (
+                        <button
+                          key={axis}
+                          type="button"
+                          onClick={() => setCompareAxis(axis)}
+                          className={`rounded px-2 py-1 font-mono text-[11px] transition ${
+                            compareAxis === axis
+                              ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-500/40'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {COMPARE_AXIS_LABELS[axis]}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
+                      {(['bpb', 'loss'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setCompareMetric(m)}
+                          className={`rounded px-2 py-1 font-mono text-[11px] ${
+                            compareMetric === m
+                              ? 'bg-emerald-500/20 text-emerald-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {m === 'bpb' ? 'BPB' : 'Loss'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {compareError && (
+                  <ErrorBanner
+                    title="Comparison Load Failed"
+                    message={compareError}
+                    onRetry={() => void fetchComparison(compareRunIds, compareAxis)}
+                  />
+                )}
+
+                {compareLoading ? (
+                  <div className="flex h-56 items-center justify-center font-mono text-xs text-slate-400">
+                    Loading comparison trajectories…
+                  </div>
+                ) : compareData && compareData.series.some((s) => s.points.length > 0) ? (
+                  <EChart
+                    option={compareChartOption}
+                    height={300}
+                    ariaLabel={`Multi-run comparison chart (${COMPARE_AXIS_LABELS[compareAxis]})`}
+                    testId="compare-chart"
+                  />
+                ) : (
+                  <div className="flex h-40 items-center justify-center text-xs text-slate-500">
+                    No step_metrics points available yet for the selected run(s).
+                  </div>
+                )}
+              </div>
+            )}
+
             {selectedRun && (
               <div className="telemetry-panel flex flex-wrap items-center justify-between gap-3 p-4">
                 <div>
@@ -565,20 +860,251 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                     ]}
                     emptyMessage="No weight_spectrum_metrics recorded for this run."
                   />
-                  <CompactTelemetryTable
-                    title="Loss Anomalies"
-                    rows={telemetry.loss_anomalies}
-                    preferredColumns={[
-                      'step',
-                      'anomaly_type',
-                      'delta_loss',
-                      'recovery_steps',
-                      'suspected_cause',
-                      'first_bad_tensor',
-                    ]}
-                    emptyMessage="No loss anomalies recorded for this run."
-                  />
+                  <div className="telemetry-panel overflow-hidden">
+                    <div className="flex items-center justify-between border-b border-slate-800 px-4 py-2.5">
+                      <h3 className="text-xs font-semibold text-slate-200">Loss Anomalies</h3>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {telemetry.loss_anomalies.length} rows
+                      </span>
+                    </div>
+                    {telemetry.loss_anomalies.length === 0 ? (
+                      <div className="px-4 py-6 text-center text-xs text-slate-500">
+                        No loss anomalies recorded for this run.
+                      </div>
+                    ) : (
+                      <div className="max-h-60 overflow-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="sticky top-0 border-b border-slate-800 bg-obsidian-950 font-mono text-[10px] uppercase text-slate-400">
+                            <tr>
+                              <th className="px-3 py-2 whitespace-nowrap">step</th>
+                              <th className="px-3 py-2 whitespace-nowrap">anomaly_type</th>
+                              <th className="px-3 py-2 whitespace-nowrap">delta_loss</th>
+                              <th className="px-3 py-2 whitespace-nowrap">suspected_cause</th>
+                              <th className="px-3 py-2 whitespace-nowrap">action</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/60 font-mono text-[11px] tabular-nums">
+                            {telemetry.loss_anomalies.slice(0, 30).map((row, idx) => {
+                              const stepVal = toNumeric(row.step);
+                              const active = stepVal !== null && inspectedStep === stepVal;
+                              return (
+                                <tr
+                                  key={idx}
+                                  onClick={() => {
+                                    if (stepVal !== null && selectedRunId) {
+                                      void inspectAnomalyStep(selectedRunId, stepVal);
+                                    }
+                                  }}
+                                  className={`cursor-pointer transition ${
+                                    active
+                                      ? 'bg-rose-500/15'
+                                      : 'hover:bg-obsidian-850/60'
+                                  }`}
+                                >
+                                  <td className="px-3 py-1.5 text-rose-300 whitespace-nowrap">
+                                    {renderCellValue(row.step)}
+                                  </td>
+                                  <td className="px-3 py-1.5 text-slate-200 whitespace-nowrap">
+                                    {renderCellValue(row.anomaly_type)}
+                                  </td>
+                                  <td className="px-3 py-1.5 text-slate-300 whitespace-nowrap">
+                                    {renderCellValue(row.delta_loss)}
+                                  </td>
+                                  <td className="px-3 py-1.5 text-slate-300 whitespace-nowrap">
+                                    {renderCellValue(row.suspected_cause)}
+                                  </td>
+                                  <td className="px-3 py-1.5 whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      disabled={stepVal === null || !selectedRunId}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (stepVal !== null && selectedRunId) {
+                                          void inspectAnomalyStep(selectedRunId, stepVal);
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+                                    >
+                                      <Search className="h-3 w-3" />
+                                      Inspect Step
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
                 </div>
+
+                {/* Spike Forensic Inspector */}
+                {inspectedStep !== null && selectedRunId && (
+                  <div
+                    data-testid="spike-forensics-inspector"
+                    className="telemetry-panel space-y-4 border-rose-500/40 p-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <AlertOctagon className="h-4 w-4 text-rose-400" />
+                          <h3 className="text-sm font-semibold text-slate-100">
+                            Spike Forensic Inspector — {selectedRunId} @ step {inspectedStep}
+                          </h3>
+                        </div>
+                        {forensics?.anomalies[0] && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-300">
+                            <Badge tone="rose">
+                              {renderCellValue(forensics.anomalies[0].anomaly_type)}
+                            </Badge>
+                            {forensics.anomalies[0].delta_loss !== undefined && (
+                              <span>
+                                Δloss: {renderCellValue(forensics.anomalies[0].delta_loss)}
+                              </span>
+                            )}
+                            {forensics.anomalies[0].z_score !== undefined && (
+                              <span>
+                                z-score: {renderCellValue(forensics.anomalies[0].z_score)}
+                              </span>
+                            )}
+                            {forensics.anomalies[0].suspected_cause !== undefined &&
+                              forensics.anomalies[0].suspected_cause !== null && (
+                                <span className="text-slate-400">
+                                  cause: {renderCellValue(forensics.anomalies[0].suspected_cause)}
+                                </span>
+                              )}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={closeForensics}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-obsidian-950 px-2.5 py-1 text-xs text-slate-300 hover:text-slate-100"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        Close
+                      </button>
+                    </div>
+
+                    {forensicsError && (
+                      <ErrorBanner
+                        title="Forensics Load Failed"
+                        message={forensicsError}
+                        onRetry={() => void inspectAnomalyStep(selectedRunId, inspectedStep)}
+                      />
+                    )}
+
+                    {forensicsLoading ? (
+                      <div className="py-6 text-center font-mono text-xs text-slate-400">
+                        Loading anomaly forensics…
+                      </div>
+                    ) : forensics ? (
+                      <div className="space-y-4">
+                        <div className="grid gap-4 lg:grid-cols-2">
+                          <CompactTelemetryTable
+                            title="Surrounding Step Window (±5 steps)"
+                            rows={forensics.step_window}
+                            preferredColumns={[
+                              'step',
+                              'train_loss',
+                              'train_bpb',
+                              'val_bpb_overall',
+                              'lr',
+                              'grad_norm_global',
+                            ]}
+                            emptyMessage="No surrounding step_metrics found in this window."
+                          />
+                          <CompactTelemetryTable
+                            title="Top Layer Gradient Norms at Step"
+                            rows={forensics.layer_metrics}
+                            preferredColumns={[
+                              'layer_idx',
+                              'component',
+                              'grad_norm',
+                              'act_max',
+                              'param_norm',
+                              'outlier_kurtosis',
+                            ]}
+                            emptyMessage="No layer_metrics recorded at this step."
+                          />
+                        </div>
+
+                        <CompactTelemetryTable
+                          title="Simultaneous GPU Hardware Telemetry"
+                          rows={forensics.resource_profiles}
+                          preferredColumns={[
+                            'rank',
+                            'gpu_sm_util_pct',
+                            'hbm_alloc_gb',
+                            'step_time_ms',
+                            'mfu',
+                            'ecc_xid_count',
+                          ]}
+                          emptyMessage="No resource_profiles recorded at this step."
+                        />
+
+                        <div className="rounded-xl border border-slate-800 bg-obsidian-950/80 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-xs font-semibold text-slate-200">
+                              Offending Batch &amp; Ranked Suspect Documents
+                            </h4>
+                            <span className="font-mono text-[10px] text-slate-400">
+                              batch_hash:{' '}
+                              <span className="text-cyan-300">
+                                {forensics.bad_batch_hash ?? 'none recorded'}
+                              </span>
+                            </span>
+                          </div>
+                          {forensics.suspect_documents.length === 0 ? (
+                            <p className="mt-2 text-xs text-slate-500">
+                              No forensics batch manifest recorded for this run and step yet.
+                            </p>
+                          ) : (
+                            <div className="mt-2 max-h-56 overflow-auto">
+                              <table className="w-full text-left text-xs">
+                                <thead className="sticky top-0 border-b border-slate-800 bg-obsidian-950 font-mono text-[10px] uppercase text-slate-400">
+                                  <tr>
+                                    <th className="px-3 py-1.5 whitespace-nowrap">doc_id</th>
+                                    <th className="px-3 py-1.5 whitespace-nowrap">domain</th>
+                                    <th className="px-3 py-1.5 whitespace-nowrap">mean_nll</th>
+                                    <th className="px-3 py-1.5 whitespace-nowrap">quality_score</th>
+                                    <th className="px-3 py-1.5 whitespace-nowrap">token_count</th>
+                                    <th className="px-3 py-1.5 whitespace-nowrap">nonfinite_nll</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800/60 font-mono text-[11px] tabular-nums">
+                                  {forensics.suspect_documents.map((doc) => (
+                                    <tr key={doc.doc_id} className="hover:bg-obsidian-850/60">
+                                      <td className="px-3 py-1.5 text-rose-300 whitespace-nowrap">
+                                        {doc.doc_id}
+                                      </td>
+                                      <td className="px-3 py-1.5 text-slate-300 whitespace-nowrap">
+                                        {doc.domain}
+                                      </td>
+                                      <td className="px-3 py-1.5 text-slate-200 whitespace-nowrap">
+                                        {renderCellValue(doc.mean_nll)}
+                                      </td>
+                                      <td className="px-3 py-1.5 text-slate-300 whitespace-nowrap">
+                                        {renderCellValue(doc.quality_score)}
+                                      </td>
+                                      <td className="px-3 py-1.5 text-slate-300 whitespace-nowrap">
+                                        {doc.token_count}
+                                      </td>
+                                      <td className="px-3 py-1.5 text-amber-300 whitespace-nowrap">
+                                        {doc.has_nonfinite_nll ? 'true' : 'false'}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
               </>
             ) : null}
           </div>

@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { EChartsCoreOption } from 'echarts';
-import { Crosshair, Filter, Layers, TrendingDown } from 'lucide-react';
+import { Crosshair, Filter, Layers, Search, TrendingDown, X } from 'lucide-react';
 import { reishiApi } from '../api/client';
-import type { FrontierViewResponse, FrontierXAxis } from '../api/types';
+import {
+  EXPERIMENT_AXES,
+  type ExperimentItem,
+  type FrontierInternalSeries,
+  type FrontierViewResponse,
+  type FrontierXAxis,
+} from '../api/types';
 import { EChart } from '../components/EChart';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { Badge } from '../components/StatusBadges';
+import { Badge, NoveltyBadge, VerdictBadge } from '../components/StatusBadges';
 import {
   computeIsoLossCrosshair,
   extractAnchorCurvePoints,
@@ -39,6 +45,38 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
   const [error, setError] = useState<string | null>(null);
   const [isoLossBpb, setIsoLossBpb] = useState<number | null>(null);
   const [waterfallMode, setWaterfallMode] = useState<'both' | 'flop' | 'wallclock'>('both');
+  const [frontierOnly, setFrontierOnly] = useState(false);
+  const [axisFilter, setAxisFilter] = useState('');
+  const [clickMode, setClickMode] = useState<'crosshair' | 'inspect'>('crosshair');
+  const [inspectedRun, setInspectedRun] = useState<FrontierInternalSeries | null>(null);
+  const [inspectedExp, setInspectedExp] = useState<ExperimentItem | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+
+  const openExperimentInspector = useCallback(async (run: FrontierInternalSeries) => {
+    setInspectedRun(run);
+    setInspectedExp(null);
+    setInspectError(null);
+    if (!run.experiment_short_code) {
+      setInspectLoading(false);
+      return;
+    }
+    setInspectLoading(true);
+    try {
+      const exp = await reishiApi.getExperiment(run.experiment_short_code);
+      setInspectedExp(exp);
+    } catch (err) {
+      setInspectError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInspectLoading(false);
+    }
+  }, []);
+
+  const closeExperimentInspector = useCallback(() => {
+    setInspectedRun(null);
+    setInspectedExp(null);
+    setInspectError(null);
+  }, []);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -60,10 +98,29 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
     void fetchData();
   }, [fetchData, refreshToken]);
 
+  const filteredSeries = useMemo(() => {
+    if (!data) return [];
+    return data.internal_series.filter((run) => {
+      if (frontierOnly && !run.is_pareto_frontier) return false;
+      if (axisFilter && run.axis !== axisFilter) return false;
+      return true;
+    });
+  }, [data, frontierOnly, axisFilter]);
+
+  const availableAxes = useMemo(() => {
+    const axes = new Set<string>(EXPERIMENT_AXES);
+    if (data) {
+      for (const s of data.internal_series) {
+        if (s.axis) axes.add(s.axis);
+      }
+    }
+    return Array.from(axes);
+  }, [data]);
+
   const bpbRange = useMemo(() => {
     if (!data) return null;
     const values: number[] = [];
-    for (const s of data.internal_series) {
+    for (const s of filteredSeries) {
       for (const p of s.points) {
         if (Number.isFinite(p.bpb)) values.push(p.bpb);
       }
@@ -78,7 +135,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       min: Math.min(...values),
       max: Math.max(...values),
     };
-  }, [data, xAxis]);
+  }, [data, filteredSeries, xAxis]);
 
   useEffect(() => {
     if (!bpbRange) {
@@ -97,12 +154,12 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
     if (!data || isoLossBpb === null) return null;
     return computeIsoLossCrosshair(
       isoLossBpb,
-      data.internal_series,
+      filteredSeries,
       data.active_anchor,
       data.external_models,
       xAxis,
     );
-  }, [data, isoLossBpb, xAxis]);
+  }, [data, filteredSeries, isoLossBpb, xAxis]);
 
   const frontierOption = useMemo<EChartsCoreOption>(() => {
     if (!data) return {};
@@ -112,7 +169,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
     let paretoIdx = 0;
     let candidateIdx = 0;
 
-    for (const run of data.internal_series) {
+    for (const run of filteredSeries) {
       const pts = run.points
         .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb))
         .sort((a, b) => a.x - b.x)
@@ -120,6 +177,8 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
           allX.push(p.x);
           return {
             value: [p.x, p.bpb],
+            runId: run.run_id,
+            experimentShortCode: run.experiment_short_code,
             step: p.step,
             tokensSeen: p.tokens_seen,
             wallclock: p.wallclock_gpu_hours,
@@ -347,7 +406,7 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
       },
       series,
     };
-  }, [data, xAxis, isoLossBpb]);
+  }, [data, filteredSeries, xAxis, isoLossBpb]);
 
   const waterfallOption = useMemo<EChartsCoreOption>(() => {
     if (!data || data.waterfall.length === 0) return {};
@@ -486,6 +545,64 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
               </button>
             )}
           </form>
+
+          <button
+            type="button"
+            aria-pressed={frontierOnly}
+            onClick={() => setFrontierOnly((prev) => !prev)}
+            className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition ${
+              frontierOnly
+                ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
+                : 'border-slate-800 bg-obsidian-950 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {frontierOnly ? 'Frontier Only' : 'All Runs'}
+          </button>
+
+          <select
+            value={axisFilter}
+            onChange={(e) => setAxisFilter(e.target.value)}
+            aria-label="Filter frontier by axis"
+            className="telemetry-input font-mono text-xs"
+          >
+            <option value="">All axes</option>
+            {availableAxes.map((axis) => (
+              <option key={axis} value={axis}>
+                {axis}
+              </option>
+            ))}
+          </select>
+
+          <div
+            role="group"
+            aria-label="Chart click mode"
+            className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1"
+          >
+            <button
+              type="button"
+              onClick={() => setClickMode('crosshair')}
+              className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition ${
+                clickMode === 'crosshair'
+                  ? 'bg-cyan-500/20 text-cyan-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Crosshair className="h-3 w-3" />
+              Crosshair
+            </button>
+            <button
+              type="button"
+              onClick={() => setClickMode('inspect')}
+              className={`flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium transition ${
+                clickMode === 'inspect'
+                  ? 'bg-violet-500/20 text-violet-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Search className="h-3 w-3" />
+              Inspect Run
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -533,10 +650,16 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                   </p>
                 </div>
                 <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
-                  <span>{data.internal_series.length} internal runs</span>
+                  <span>
+                    {filteredSeries.length}
+                    {filteredSeries.length !== data.internal_series.length
+                      ? ` / ${data.internal_series.length}`
+                      : ''}{' '}
+                    internal runs
+                  </span>
                   <span className="text-slate-700">•</span>
                   <span>
-                    {data.internal_series.filter((r) => r.is_pareto_frontier).length} Pareto
+                    {filteredSeries.filter((r) => r.is_pareto_frontier).length} Pareto
                   </span>
                   <span className="text-slate-700">•</span>
                   <span>{data.external_models.length} external</span>
@@ -547,12 +670,170 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
                 height={420}
                 ariaLabel={`Frontier chart BPB vs ${AXIS_LABELS[xAxis]}`}
                 testId="frontier-chart"
+                onPointClick={(params) => {
+                  if (clickMode !== 'inspect') return;
+                  const payload = params.data as { runId?: string } | undefined;
+                  if (payload?.runId) {
+                    const matched = data.internal_series.find((r) => r.run_id === payload.runId);
+                    if (matched) {
+                      void openExperimentInspector(matched);
+                    }
+                  }
+                }}
                 onZrClickY={(yVal) => {
+                  if (clickMode !== 'crosshair') return;
                   if (bpbRange && yVal >= bpbRange.min && yVal <= bpbRange.max) {
                     setIsoLossBpb(Number(yVal.toFixed(4)));
                   }
                 }}
               />
+
+              {/* Clickable Run Chips */}
+              <div className="mt-3 border-t border-slate-800/80 pt-3">
+                <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Inspect run trajectory &amp; experiment prior-art</span>
+                  <span className="font-mono text-[10px] text-slate-500">
+                    {filteredSeries.length} shown
+                  </span>
+                </div>
+                {filteredSeries.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    No internal runs match the active frontier / axis filter.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {filteredSeries.map((run) => {
+                      const active = inspectedRun?.run_id === run.run_id;
+                      return (
+                        <button
+                          key={run.run_id}
+                          type="button"
+                          onClick={() => void openExperimentInspector(run)}
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] transition ${
+                            active
+                              ? 'border-violet-400 bg-violet-500/20 text-violet-100'
+                              : run.is_pareto_frontier
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20'
+                                : 'border-slate-700 bg-obsidian-950 text-slate-300 hover:border-slate-500 hover:text-slate-100'
+                          }`}
+                        >
+                          <span>{run.experiment_short_code ?? run.run_id}</span>
+                          {run.experiment_short_code && (
+                            <span className="text-slate-400">· {run.run_id}</span>
+                          )}
+                          {run.is_pareto_frontier && (
+                            <span className="text-[10px] text-emerald-300">★</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Experiment & Prior-Art Inspector Panel */}
+              {inspectedRun && (
+                <div
+                  data-testid="experiment-inspector"
+                  className="mt-4 rounded-xl border border-violet-500/40 bg-obsidian-950/95 p-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs font-bold text-violet-300">
+                          {inspectedExp?.short_code ??
+                            inspectedRun.experiment_short_code ??
+                            inspectedRun.run_id}
+                        </span>
+                        {(inspectedExp?.axis ?? inspectedRun.axis) && (
+                          <Badge tone="blue">{inspectedExp?.axis ?? inspectedRun.axis}</Badge>
+                        )}
+                        {inspectedExp && <VerdictBadge verdict={inspectedExp.verdict} />}
+                        {inspectedExp && <NoveltyBadge novelty={inspectedExp.novelty_status} />}
+                      </div>
+                      <h3 className="mt-1 text-sm font-semibold text-slate-100">
+                        {inspectedExp?.title ?? inspectedRun.experiment_title ?? inspectedRun.run_id}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={closeExperimentInspector}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-obsidian-900 px-2.5 py-1 text-xs text-slate-300 hover:border-slate-500 hover:text-slate-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      Close
+                    </button>
+                  </div>
+
+                  {inspectLoading ? (
+                    <p className="mt-3 font-mono text-xs text-slate-400">
+                      Loading experiment details…
+                    </p>
+                  ) : inspectError ? (
+                    <div className="mt-3">
+                      <ErrorBanner
+                        title="Experiment Lookup Failed"
+                        message={inspectError}
+                        onRetry={() => void openExperimentInspector(inspectedRun)}
+                      />
+                    </div>
+                  ) : inspectedExp ? (
+                    <div className="mt-3 space-y-3 text-xs">
+                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <div className="rounded-lg border border-slate-800 bg-obsidian-900/70 p-2.5 font-mono">
+                          <div className="text-[10px] text-slate-500">M_FLOP</div>
+                          <div className="mt-0.5 text-sm font-semibold text-emerald-300 tabular-nums">
+                            {formatMultiplier(inspectedExp.best_m_flop ?? inspectedRun.m_flop)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-obsidian-900/70 p-2.5 font-mono">
+                          <div className="text-[10px] text-slate-500">M_wallclock</div>
+                          <div className="mt-0.5 text-sm font-semibold text-sky-300 tabular-nums">
+                            {formatMultiplier(
+                              inspectedExp.best_m_wallclock ?? inspectedRun.m_wallclock,
+                            )}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-obsidian-900/70 p-2.5 font-mono">
+                          <div className="text-[10px] text-slate-500">Run / Tier</div>
+                          <div className="mt-0.5 truncate text-slate-200">
+                            {inspectedRun.run_id} ({inspectedRun.tier})
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-800 bg-obsidian-900/70 p-2.5 font-mono">
+                          <div className="text-[10px] text-slate-500">Hardware</div>
+                          <div className="mt-0.5 text-slate-200">{inspectedRun.hardware_sku}</div>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-800 bg-obsidian-900/60 p-3">
+                        <div className="font-mono text-[10px] uppercase text-slate-500">
+                          Hypothesis
+                        </div>
+                        <p className="mt-1 text-slate-200">{inspectedExp.hypothesis}</p>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-800 bg-obsidian-900/60 p-3">
+                        <div className="font-mono text-[10px] uppercase text-slate-500">
+                          Diagnosis
+                        </div>
+                        <p className="mt-1 text-slate-300">
+                          {inspectedExp.diagnosis ?? 'No diagnosis recorded yet.'}
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-3 space-y-2 text-xs text-slate-400">
+                      <p>No experiment short code linked to run {inspectedRun.run_id}.</p>
+                      <div className="flex flex-wrap gap-4 font-mono">
+                        <span>M_FLOP: {formatMultiplier(inspectedRun.m_flop)}</span>
+                        <span>M_wallclock: {formatMultiplier(inspectedRun.m_wallclock)}</span>
+                        <span>Hardware: {inspectedRun.hardware_sku}</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="space-y-4">

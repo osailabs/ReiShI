@@ -17,6 +17,7 @@ from typing import Annotated, Any
 import psutil
 import sqlalchemy as sa
 from fastapi import FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import Path as FastAPIPath
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
@@ -34,7 +35,12 @@ from reishi.api.relay import (
 )
 from reishi.api.schemas import (
     ActiveAnchorItem,
+    AnomalyForensicsResponse,
     CapabilityThresholdItem,
+    ComparePointItem,
+    CompareRunsResponse,
+    CompareSeriesItem,
+    CompareXAxisType,
     ConnectorItem,
     ConnectorsResponse,
     DivergenceAlertItem,
@@ -47,6 +53,7 @@ from reishi.api.schemas import (
     FrontierSeriesItem,
     FrontierViewResponse,
     GatewayStatusResponse,
+    HeadroomOverviewResponse,
     HealthResponse,
     IdeaCreateRequest,
     IdeaItem,
@@ -60,6 +67,7 @@ from reishi.api.schemas import (
     IncidentMatchResponse,
     IncidentResolveRequest,
     LocalHostStats,
+    MetaEfficiencyItem,
     MonorepoPointItem,
     MonorepoViewResponse,
     NotebookCreateRequest,
@@ -86,6 +94,7 @@ from reishi.api.schemas import (
     RunTelemetryResponse,
     SealedEvalItem,
     SealedEvalListResponse,
+    TransferDriftCheckItem,
     WaterfallItem,
     XAxisType,
 )
@@ -98,6 +107,7 @@ from reishi.common.enums import (
     StorageMode,
 )
 from reishi.common.flops import PowerLawFrontier
+from reishi.corpus.forensics import BadBatchForensicsIndex
 from reishi.storage.archive_repo import (
     ArchiveRepository,
     ExperimentCreate,
@@ -120,16 +130,60 @@ from reishi.storage.models import (
     FrontierAnchor,
     IdeaInbox,
     Incident,
+    MetaEfficiencySnapshot,
     ModelProvider,
     MultiplierWaterfall,
     Notebook,
     Run,
     SealedDivergenceAlert,
     SealedEvalResult,
+    TransferDriftCheck,
 )
 from reishi.storage.telemetry_query import DuckDBTelemetryReader, QueryResult
 
 _BYTES_PER_GB = float(1024**3)
+_COMPARE_X_COLUMN: dict[CompareXAxisType, str] = {
+    "step": "step",
+    "tokens": "tokens_seen",
+    "direct_flops": "direct_flops",
+    "all_in_flops": "all_in_flops",
+    "wallclock": "wallclock_gpu_hours",
+}
+
+
+def _meta_efficiency_to_item(snap: MetaEfficiencySnapshot) -> MetaEfficiencyItem:
+    return MetaEfficiencyItem(
+        snapshot_id=snap.snapshot_id,
+        window_start=snap.window_start.isoformat(),
+        window_end=snap.window_end.isoformat(),
+        rsi_log_m_flop_per_week=snap.rsi_log_m_flop_per_week,
+        rsi_log_m_wallclock_per_week=snap.rsi_log_m_wallclock_per_week,
+        rsi_log_m_per_1k_usd=snap.rsi_log_m_per_1k_usd,
+        research_overhead_ratio=snap.research_overhead_ratio,
+        total_gpu_cost_usd=snap.total_gpu_cost_usd,
+        operator_api_cost_usd=snap.operator_api_cost_usd,
+        generated_at=snap.generated_at.isoformat(),
+    )
+
+
+def _transfer_drift_to_item(check: TransferDriftCheck) -> TransferDriftCheckItem:
+    return TransferDriftCheckItem(
+        check_id=check.check_id,
+        frontier_run_id=check.frontier_run_id,
+        proxy_suite_id=check.proxy_suite_id,
+        downstream_suite_id=check.downstream_suite_id,
+        spearman_corr_window=check.spearman_corr_window,
+        regression_matrix_json=dict(check.regression_matrix_json or {}),
+        drift_detected=check.drift_detected,
+        checked_at=check.checked_at.isoformat(),
+    )
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
 
 
 def _utc_now_iso() -> str:
@@ -768,6 +822,160 @@ def create_app(
         return MonorepoViewResponse(points=points, capability_thresholds=threshold_items)
 
     # -----------------------------------------------------------------------
+    # 3b. Multi-Run Comparison & Headroom Overview
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/views/compare", response_model=CompareRunsResponse)
+    def get_compare_view(
+        run_ids: Annotated[str, Query()] = "",
+        x_axis: Annotated[CompareXAxisType, Query()] = "step",
+    ) -> CompareRunsResponse:
+        seen: set[str] = set()
+        parsed_ids: list[str] = []
+        for raw_id in run_ids.split(","):
+            rid = raw_id.strip()
+            if not rid or rid in seen:
+                continue
+            seen.add(rid)
+            parsed_ids.append(rid)
+            if len(parsed_ids) >= 10:
+                break
+
+        if not parsed_ids:
+            return CompareRunsResponse(x_axis=x_axis, series=[])
+
+        with db.session() as sess:
+            runs = list(sess.execute(sa.select(Run).where(Run.run_id.in_(parsed_ids))).scalars())
+            exp_ids = list({r.experiment_id for r in runs})
+            short_codes: dict[str, str] = {}
+            if exp_ids:
+                for exp_id, sc in sess.execute(
+                    sa.select(Experiment.experiment_id, Experiment.short_code).where(
+                        Experiment.experiment_id.in_(exp_ids)
+                    )
+                ):
+                    short_codes[str(exp_id)] = str(sc)
+
+        runs_by_id = {r.run_id: r for r in runs}
+        x_col = _COMPARE_X_COLUMN[x_axis]
+        in_clause = ", ".join(f"'{_escape_sql_literal(rid)}'" for rid in parsed_ids)
+        sql = (
+            f"SELECT run_id, step, {x_col} AS x_val, train_loss, train_bpb, "
+            "val_bpb_overall, lr, schedule_phase "
+            "FROM step_metrics "
+            f"WHERE run_id IN ({in_clause}) "
+            "ORDER BY run_id ASC, step ASC"
+        )
+        with reader_lock:
+            reader.refresh()
+            q_res = reader.query_metrics_sql(
+                sql,
+                limit=5000,
+                max_bytes=4 * 1024 * 1024,
+            )
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row_dict in _query_result_to_dicts(q_res):
+            grouped.setdefault(str(row_dict["run_id"]), []).append(row_dict)
+
+        series_out: list[CompareSeriesItem] = []
+        for rid in parsed_ids:
+            run_obj = runs_by_id.get(rid)
+            rows = grouped.get(rid, [])
+            if run_obj is None and not rows:
+                continue
+            points_out: list[ComparePointItem] = []
+            for row in rows:
+                x_val = _opt_float(row.get("x_val"))
+                if x_val is None:
+                    continue
+                points_out.append(
+                    ComparePointItem(
+                        step=int(row["step"]),
+                        x=x_val,
+                        train_loss=_opt_float(row.get("train_loss")),
+                        train_bpb=_opt_float(row.get("train_bpb")),
+                        val_bpb_overall=_opt_float(row.get("val_bpb_overall")),
+                        lr=_opt_float(row.get("lr")),
+                    )
+                )
+            last_phase = str(rows[-1]["schedule_phase"]) if rows else "unknown"
+            series_out.append(
+                CompareSeriesItem(
+                    run_id=rid,
+                    experiment_short_code=(
+                        short_codes.get(run_obj.experiment_id) if run_obj is not None else None
+                    ),
+                    hardware_sku=run_obj.hardware_sku if run_obj is not None else "unknown",
+                    schedule_phase=run_obj.schedule_phase if run_obj is not None else last_phase,
+                    points=points_out,
+                )
+            )
+        return CompareRunsResponse(x_axis=x_axis, series=series_out)
+
+    @app.get("/api/views/headroom", response_model=HeadroomOverviewResponse)
+    def get_headroom_overview() -> HeadroomOverviewResponse:
+        with db.session() as sess:
+            meta_rows = list(
+                sess.execute(
+                    sa.select(MetaEfficiencySnapshot)
+                    .order_by(MetaEfficiencySnapshot.generated_at.desc())
+                    .limit(20)
+                ).scalars()
+            )
+            drift_rows = list(
+                sess.execute(
+                    sa.select(TransferDriftCheck)
+                    .order_by(TransferDriftCheck.checked_at.desc())
+                    .limit(20)
+                ).scalars()
+            )
+
+        with reader_lock:
+            reader.refresh()
+            resource_summary = _query_result_to_dicts(
+                reader.query_metrics_sql(
+                    "SELECT * FROM v_run_resource_summary",
+                    limit=100,
+                    max_bytes=2 * 1024 * 1024,
+                )
+            )
+            precision_summary = _query_result_to_dicts(
+                reader.query_metrics_sql(
+                    "SELECT * FROM v_precision_health_summary",
+                    limit=100,
+                    max_bytes=2 * 1024 * 1024,
+                )
+            )
+            optimizer_summary = _query_result_to_dicts(
+                reader.query_metrics_sql(
+                    "SELECT * FROM v_optimizer_efficiency_summary",
+                    limit=100,
+                    max_bytes=2 * 1024 * 1024,
+                )
+            )
+            corpus_windows = _query_result_to_dicts(
+                reader.query_metrics_sql(
+                    "SELECT * FROM corpus_windows ORDER BY step_end DESC",
+                    limit=100,
+                    max_bytes=2 * 1024 * 1024,
+                )
+            )
+
+        meta_items = [_meta_efficiency_to_item(m) for m in meta_rows]
+        drift_items = [_transfer_drift_to_item(d) for d in drift_rows]
+        return HeadroomOverviewResponse(
+            latest_meta_efficiency=meta_items[0] if meta_items else None,
+            meta_efficiency_history=meta_items,
+            latest_transfer_drift=drift_items[0] if drift_items else None,
+            transfer_drift_checks=drift_items,
+            resource_summary=resource_summary,
+            precision_health_summary=precision_summary,
+            optimizer_efficiency_summary=optimizer_summary,
+            corpus_windows=corpus_windows,
+        )
+
+    # -----------------------------------------------------------------------
     # 4. Experiments & Prior-Art
     # -----------------------------------------------------------------------
 
@@ -970,6 +1178,77 @@ def create_app(
                 precision_metrics=_fetch_table("precision_metrics", "step ASC, layer_idx ASC"),
                 loss_anomalies=_fetch_table("loss_anomalies"),
             )
+
+    @app.get(
+        "/api/runs/{run_id}/anomalies/{step}",
+        response_model=AnomalyForensicsResponse,
+    )
+    def get_anomaly_forensics(
+        run_id: str,
+        step: Annotated[int, FastAPIPath(ge=0)],
+    ) -> AnomalyForensicsResponse:
+        escaped = _escape_sql_literal(run_id)
+        win_start = max(0, step - 5)
+        win_end = step + 5
+
+        with reader_lock:
+            reader.refresh()
+            anomalies = _query_result_to_dicts(
+                reader.query_metrics_sql(
+                    f"SELECT * FROM loss_anomalies WHERE run_id = '{escaped}' "
+                    f"AND step = {step} ORDER BY ts ASC",
+                    limit=50,
+                    max_bytes=2 * 1024 * 1024,
+                )
+            )
+            step_window = _query_result_to_dicts(
+                reader.query_metrics_sql(
+                    f"SELECT * FROM step_metrics WHERE run_id = '{escaped}' "
+                    f"AND step BETWEEN {win_start} AND {win_end} ORDER BY step ASC",
+                    limit=50,
+                    max_bytes=2 * 1024 * 1024,
+                )
+            )
+            layer_metrics = _query_result_to_dicts(
+                reader.query_metrics_sql(
+                    f"SELECT * FROM layer_metrics WHERE run_id = '{escaped}' "
+                    f"AND step = {step} ORDER BY grad_norm DESC NULLS LAST",
+                    limit=50,
+                    max_bytes=2 * 1024 * 1024,
+                )
+            )
+            resource_profiles = _query_result_to_dicts(
+                reader.query_metrics_sql(
+                    f"SELECT * FROM resource_profiles WHERE run_id = '{escaped}' "
+                    f"AND step = {step} ORDER BY rank ASC",
+                    limit=50,
+                    max_bytes=2 * 1024 * 1024,
+                )
+            )
+
+        bad_batch_hash: str | None = None
+        suspect_documents: list[dict[str, Any]] = []
+        forensics_dir = (base_dir or Path.cwd()) / "data" / "forensics"
+        if (forensics_dir / "batch_forensics.db").is_file():
+            with BadBatchForensicsIndex(forensics_dir) as forensics_idx:
+                manifest = forensics_idx.lookup_by_step(run_id, step)
+                if manifest is not None:
+                    bad_batch_hash = manifest.batch_hash
+                    suspect_documents = [
+                        doc.model_dump(mode="json")
+                        for doc in forensics_idx.rank_suspect_documents(manifest, top_k=10)
+                    ]
+
+        return AnomalyForensicsResponse(
+            run_id=run_id,
+            step=step,
+            anomalies=anomalies,
+            step_window=step_window,
+            layer_metrics=layer_metrics,
+            resource_profiles=resource_profiles,
+            bad_batch_hash=bad_batch_hash,
+            suspect_documents=suspect_documents,
+        )
 
     # -----------------------------------------------------------------------
     # 6. Idea Inbox

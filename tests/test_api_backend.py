@@ -22,6 +22,7 @@ from reishi.common.enums import (
     RunTier,
     SchedulePhase,
 )
+from reishi.corpus.forensics import BadBatchForensicsIndex, BatchDocumentRef
 from reishi.eval.sealed_worker import SealedAuditWorker
 from reishi.storage.archive_repo import (
     ArchiveRepository,
@@ -37,7 +38,11 @@ from reishi.storage.archive_repo import (
 )
 from reishi.storage.artifacts import create_artifact_store
 from reishi.storage.database import DatabaseManager, DatabaseRole
-from reishi.storage.models import CapabilityThreshold
+from reishi.storage.models import (
+    CapabilityThreshold,
+    MetaEfficiencySnapshot,
+    TransferDriftCheck,
+)
 from reishi.storage.parquet_sink import ParquetTelemetryWriter, TelemetrySpoolFlusher
 
 
@@ -1058,3 +1063,449 @@ def test_frontier_short_curve_fit_keys_compute_relative_flops(tmp_path: Path) ->
         assert len(ext) == 1
         assert ext[0]["relative_flops"] is not None
         assert ext[0]["relative_flops"] > 0.0
+
+
+def test_anomaly_forensics_endpoint_with_bad_batch_index(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    app = create_app(cfg, base_dir=tmp_path)
+    repo = ArchiveRepository(app.state.db)
+    _seed_prereqs(repo)
+
+    exp, _ = repo.create_experiment(
+        ExperimentCreate(
+            title="Forensics spike run",
+            axis=ExperimentAxis.PRECISION_STABILITY,
+            hypothesis="Catch bad batch documents on loss spike",
+            minimal_diff_summary="Spike test",
+            base_git_sha="4444444",
+            config_json={"precision": "bf16"},
+        )
+    )
+    run = repo.create_run(
+        RunCreate(
+            run_id="run-spike-001",
+            experiment_id=exp.experiment_id,
+            fingerprint_hash="fp_h100_v1",
+            dataset_snapshot_id="snap_v1",
+            runner_adapter="bare_metal_torchrun",
+            hardware_sku="1xRTX-5090",
+            tier=RunTier.T1_PROXY,
+            n_active_params=100_000_000,
+            n_total_params=100_000_000,
+            target_tokens=500_000,
+        )
+    )
+
+    now_iso = datetime.now(UTC).isoformat()
+    _write_telemetry(
+        cfg,
+        tmp_path,
+        "loss_anomalies",
+        [
+            {
+                "run_id": run.run_id,
+                "step": 42,
+                "ts": now_iso,
+                "anomaly_type": "loss_spike",
+                "delta_loss": 4.2,
+                "recovery_steps": 3,
+                "suspected_cause": "bad_batch",
+                "first_bad_tensor": "layers.7.mlp.down_proj",
+            }
+        ],
+    )
+    _write_telemetry(
+        cfg,
+        tmp_path,
+        "step_metrics",
+        [
+            {
+                "run_id": run.run_id,
+                "step": s,
+                "ts": now_iso,
+                "tokens_seen": s * 1024,
+                "direct_flops": float(s) * 1e14,
+                "all_in_flops": float(s) * 1.1e14,
+                "wallclock_gpu_hours": float(s) * 0.001,
+                "train_loss": 6.5 if s == 42 else 2.3,
+                "train_bpb": 2.9 if s == 42 else 1.1,
+                "val_bpb_overall": 1.2 if s in (40, 42) else None,
+                "lr": 1e-3,
+            }
+            for s in (36, 37, 42, 47, 48)
+        ],
+    )
+    _write_telemetry(
+        cfg,
+        tmp_path,
+        "layer_metrics",
+        [
+            {
+                "run_id": run.run_id,
+                "step": 42,
+                "layer_idx": 3,
+                "component": "attn.qkv",
+                "grad_norm": 1.5,
+                "param_norm": 10.0,
+            },
+            {
+                "run_id": run.run_id,
+                "step": 42,
+                "layer_idx": 7,
+                "component": "mlp.down_proj",
+                "grad_norm": 48.0,
+                "param_norm": 12.0,
+            },
+        ],
+    )
+    _write_telemetry(
+        cfg,
+        tmp_path,
+        "resource_profiles",
+        [
+            {
+                "run_id": run.run_id,
+                "step": 42,
+                "ts": now_iso,
+                "node_id": "node-0",
+                "hardware_sku": "1xRTX-5090",
+                "rank": 0,
+                "gpu_sm_util_pct": 94.0,
+                "hbm_alloc_gb": 22.5,
+                "step_time_ms": 180.0,
+                "mfu": 0.48,
+            }
+        ],
+    )
+
+    with TestClient(app) as client:
+        # Honest empty forensics when batch_forensics.db does not exist yet
+        empty_fx = client.get(f"/api/runs/{run.run_id}/anomalies/42")
+        assert empty_fx.status_code == 200
+        ef = empty_fx.json()
+        assert ef["bad_batch_hash"] is None
+        assert ef["suspect_documents"] == []
+        assert len(ef["anomalies"]) == 1
+        assert [row["step"] for row in ef["step_window"]] == [37, 42, 47]
+        assert [row["layer_idx"] for row in ef["layer_metrics"]] == [7, 3]
+        assert len(ef["resource_profiles"]) == 1
+        assert ef["resource_profiles"][0]["hbm_alloc_gb"] == 22.5
+
+        # Negative step rejected
+        assert client.get(f"/api/runs/{run.run_id}/anomalies/-1").status_code == 422
+
+        # Populate real BadBatchForensicsIndex under tmp_path/data/forensics
+        forensics_dir = tmp_path / "data" / "forensics"
+        with BadBatchForensicsIndex(forensics_dir) as idx:
+            manifest = idx.record_batch(
+                run.run_id,
+                42,
+                [
+                    BatchDocumentRef(
+                        doc_id="doc-clean-01",
+                        shard_uri="s3://corpus/shard-0.jsonl",
+                        domain="web",
+                        token_count=512,
+                        quality_score=0.92,
+                        mean_nll=2.1,
+                    ),
+                    BatchDocumentRef(
+                        doc_id="doc-corrupt-99",
+                        shard_uri="s3://corpus/shard-9.jsonl",
+                        domain="code",
+                        token_count=2048,
+                        quality_score=0.15,
+                        mean_nll=14.8,
+                    ),
+                    BatchDocumentRef(
+                        doc_id="doc-nan-77",
+                        shard_uri="s3://corpus/shard-7.jsonl",
+                        domain="math",
+                        token_count=1024,
+                        quality_score=0.30,
+                        has_nonfinite_nll=True,
+                    ),
+                ],
+            )
+
+        fx = client.get(f"/api/runs/{run.run_id}/anomalies/42")
+        assert fx.status_code == 200
+        data = fx.json()
+        assert data["bad_batch_hash"] == manifest.batch_hash
+        doc_ids = [d["doc_id"] for d in data["suspect_documents"]]
+        assert doc_ids == ["doc-nan-77", "doc-corrupt-99", "doc-clean-01"]
+
+
+def test_compare_runs_endpoint_axes(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    app = create_app(cfg, base_dir=tmp_path)
+    repo = ArchiveRepository(app.state.db)
+    _seed_prereqs(repo)
+
+    exp1, _ = repo.create_experiment(
+        ExperimentCreate(
+            title="Baseline AdamW",
+            axis=ExperimentAxis.OPTIMIZER_SCHEDULE,
+            hypothesis="Baseline schedule",
+            minimal_diff_summary="Base",
+            base_git_sha="5555555",
+            config_json={"opt": "adamw"},
+        )
+    )
+    exp2, _ = repo.create_experiment(
+        ExperimentCreate(
+            title="Muon Candidate",
+            axis=ExperimentAxis.OPTIMIZER_SCHEDULE,
+            hypothesis="Faster token efficiency",
+            minimal_diff_summary="Muon",
+            base_git_sha="6666666",
+            config_json={"opt": "muon"},
+        )
+    )
+    r1 = repo.create_run(
+        RunCreate(
+            run_id="run-cmp-1",
+            experiment_id=exp1.experiment_id,
+            fingerprint_hash="fp_h100_v1",
+            dataset_snapshot_id="snap_v1",
+            runner_adapter="bare_metal_torchrun",
+            hardware_sku="8xB200",
+            tier=RunTier.T1_PROXY,
+            n_active_params=100_000_000,
+            n_total_params=100_000_000,
+            target_tokens=1_000_000,
+        )
+    )
+    r2 = repo.create_run(
+        RunCreate(
+            run_id="run-cmp-2",
+            experiment_id=exp2.experiment_id,
+            fingerprint_hash="fp_h100_v1",
+            dataset_snapshot_id="snap_v1",
+            runner_adapter="bare_metal_torchrun",
+            hardware_sku="8xB200",
+            tier=RunTier.T1_PROXY,
+            n_active_params=100_000_000,
+            n_total_params=100_000_000,
+            target_tokens=1_000_000,
+        )
+    )
+
+    now_iso = datetime.now(UTC).isoformat()
+    _write_telemetry(
+        cfg,
+        tmp_path,
+        "step_metrics",
+        [
+            {
+                "run_id": r1.run_id,
+                "step": 10,
+                "ts": now_iso,
+                "tokens_seen": 10_000,
+                "direct_flops": 1e15,
+                "all_in_flops": 1.2e15,
+                "wallclock_gpu_hours": 0.1,
+                "train_loss": 3.0,
+                "train_bpb": 1.4,
+                "val_bpb_overall": 1.45,
+                "lr": 1e-3,
+            },
+            {
+                "run_id": r2.run_id,
+                "step": 10,
+                "ts": now_iso,
+                "tokens_seen": 20_000,
+                "direct_flops": 2e15,
+                "all_in_flops": 2.3e15,
+                "wallclock_gpu_hours": 0.15,
+                "train_loss": 2.6,
+                "train_bpb": 1.2,
+                "val_bpb_overall": 1.25,
+                "lr": 2e-3,
+            },
+        ],
+    )
+
+    with TestClient(app) as client:
+        empty = client.get("/api/views/compare?run_ids=&x_axis=step")
+        assert empty.status_code == 200
+        assert empty.json() == {"x_axis": "step", "series": []}
+
+        by_step = client.get(f"/api/views/compare?run_ids={r1.run_id},{r2.run_id}&x_axis=step")
+        assert by_step.status_code == 200
+        s_data = by_step.json()
+        assert s_data["x_axis"] == "step"
+        assert len(s_data["series"]) == 2
+        assert s_data["series"][0]["experiment_short_code"] == exp1.short_code
+        assert s_data["series"][0]["points"][0]["x"] == 10.0
+        assert s_data["series"][1]["points"][0]["x"] == 10.0
+        assert s_data["series"][1]["points"][0]["train_bpb"] == 1.2
+
+        by_tokens = client.get(f"/api/views/compare?run_ids={r1.run_id},{r2.run_id}&x_axis=tokens")
+        assert by_tokens.status_code == 200
+        t_data = by_tokens.json()
+        assert t_data["x_axis"] == "tokens"
+        assert t_data["series"][0]["points"][0]["x"] == 10_000.0
+        assert t_data["series"][1]["points"][0]["x"] == 20_000.0
+        assert t_data["series"][1]["points"][0]["val_bpb_overall"] == 1.25
+
+        assert client.get(f"/api/views/compare?run_ids={r1.run_id}&x_axis=invalid").status_code == 422
+
+
+def test_headroom_overview_empty_and_populated(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    app = create_app(cfg, base_dir=tmp_path)
+    db: DatabaseManager = app.state.db
+    repo = ArchiveRepository(db)
+    _seed_prereqs(repo)
+
+    with TestClient(app) as client:
+        empty = client.get("/api/views/headroom")
+        assert empty.status_code == 200
+        edata = empty.json()
+        assert edata["latest_meta_efficiency"] is None
+        assert edata["meta_efficiency_history"] == []
+        assert edata["latest_transfer_drift"] is None
+        assert edata["transfer_drift_checks"] == []
+        assert edata["resource_summary"] == []
+        assert edata["precision_health_summary"] == []
+        assert edata["optimizer_efficiency_summary"] == []
+        assert edata["corpus_windows"] == []
+
+        exp, _ = repo.create_experiment(
+            ExperimentCreate(
+                title="Headroom probe",
+                axis=ExperimentAxis.SYSTEMS_DISTRIBUTED,
+                hypothesis="Measure MFU and transfer drift",
+                minimal_diff_summary="Headroom test",
+                base_git_sha="7777777",
+                config_json={},
+            )
+        )
+        run = repo.create_run(
+            RunCreate(
+                run_id="run-headroom-001",
+                experiment_id=exp.experiment_id,
+                fingerprint_hash="fp_h100_v1",
+                dataset_snapshot_id="snap_v1",
+                runner_adapter="bare_metal_torchrun",
+                hardware_sku="8xB200",
+                tier=RunTier.T2_SWEEP,
+                n_active_params=1_000_000_000,
+                n_total_params=1_000_000_000,
+                target_tokens=5_000_000,
+            )
+        )
+        now = datetime.now(UTC)
+        with db.session() as sess:
+            sess.add(
+                MetaEfficiencySnapshot(
+                    window_start=now,
+                    window_end=now,
+                    rsi_log_m_flop_per_week=0.22,
+                    rsi_log_m_wallclock_per_week=0.18,
+                    rsi_log_m_per_1k_usd=0.09,
+                    research_overhead_ratio=0.15,
+                    total_gpu_cost_usd=2400.0,
+                    operator_api_cost_usd=120.0,
+                )
+            )
+            sess.add(
+                TransferDriftCheck(
+                    frontier_run_id=run.run_id,
+                    proxy_suite_id="uncheatable_v1",
+                    downstream_suite_id="monorepo_eval_v1",
+                    spearman_corr_window=0.91,
+                    regression_matrix_json={"code": 0.02},
+                    drift_detected=False,
+                )
+            )
+
+        now_iso = now.isoformat()
+        _write_telemetry(
+            cfg,
+            tmp_path,
+            "resource_profiles",
+            [
+                {
+                    "run_id": run.run_id,
+                    "step": 100,
+                    "ts": now_iso,
+                    "node_id": "node-0",
+                    "hardware_sku": "8xB200",
+                    "rank": 0,
+                    "gpu_sm_util_pct": 92.0,
+                    "tensor_core_util_pct": 81.0,
+                    "mfu": 0.56,
+                    "hbm_alloc_gb": 120.0,
+                }
+            ],
+        )
+        _write_telemetry(
+            cfg,
+            tmp_path,
+            "precision_metrics",
+            [
+                {
+                    "run_id": run.run_id,
+                    "step": 100,
+                    "layer_idx": 0,
+                    "tensor_role": "weights",
+                    "numeric_format": "fp8_e4m3",
+                    "sqnr_db": 28.5,
+                    "clip_saturation_frac": 0.001,
+                    "underflow_zero_frac": 0.02,
+                }
+            ],
+        )
+        _write_telemetry(
+            cfg,
+            tmp_path,
+            "optimizer_metrics",
+            [
+                {
+                    "run_id": run.run_id,
+                    "step": 100,
+                    "param_group": "2d_hidden",
+                    "optimizer_name": "muon",
+                    "effective_lr": 0.02,
+                    "rms_update_norm": 0.04,
+                    "update_effective_rank": 64.0,
+                    "grad_update_cos_sim": 0.72,
+                    "momentum_sign_agreement": 0.65,
+                }
+            ],
+        )
+        _write_telemetry(
+            cfg,
+            tmp_path,
+            "corpus_windows",
+            [
+                {
+                    "run_id": run.run_id,
+                    "dataset_snapshot_id": "snap_v1",
+                    "step_start": 0,
+                    "step_end": 100,
+                    "domain": "code",
+                    "realized_token_share": 0.4,
+                    "nominal_token_share": 0.4,
+                    "epoch_num": 1.0,
+                    "quality_score_p50": 0.88,
+                }
+            ],
+        )
+
+        pop = client.get("/api/views/headroom")
+        assert pop.status_code == 200
+        pdata = pop.json()
+        assert pdata["latest_meta_efficiency"] is not None
+        assert pdata["latest_meta_efficiency"]["rsi_log_m_flop_per_week"] == 0.22
+        assert len(pdata["meta_efficiency_history"]) == 1
+        assert pdata["latest_transfer_drift"] is not None
+        assert pdata["latest_transfer_drift"]["spearman_corr_window"] == 0.91
+        assert pdata["latest_transfer_drift"]["drift_detected"] is False
+        assert len(pdata["resource_summary"]) == 1
+        assert pdata["resource_summary"][0]["run_id"] == run.run_id
+        assert len(pdata["precision_health_summary"]) == 1
+        assert len(pdata["optimizer_efficiency_summary"]) == 1
+        assert len(pdata["corpus_windows"]) == 1

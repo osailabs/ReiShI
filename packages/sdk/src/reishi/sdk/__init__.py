@@ -1,5 +1,12 @@
 """ReiShI Layer 2 telemetry SDK: probes, steering IPC, and training session runtime."""
 
+from reishi.sdk.framework_hooks import (
+    BackendAvailability,
+    JaxStepHookAdapter,
+    TorchStepHookAdapter,
+    detect_available_backends,
+    to_numpy_array,
+)
 from reishi.sdk.grokking_radar import (
     GrokkingRadarTracker,
     WeightSpectrumSnapshot,
@@ -50,10 +57,12 @@ __all__ = [
     "DEFAULT_MAX_SQNR_DB",
     "DEFAULT_POS_BUCKETS",
     "AsyncTelemetryFlusher",
+    "BackendAvailability",
     "DecomposedNLLMetrics",
     "EnergyMetrics",
     "FileSteeringChannel",
     "GrokkingRadarTracker",
+    "JaxStepHookAdapter",
     "LayerMetricSnapshot",
     "LossAnomalyEvent",
     "LossSpikeDetector",
@@ -65,6 +74,7 @@ __all__ = [
     "SteerAck",
     "SteerActionKind",
     "SteerCommand",
+    "TorchStepHookAdapter",
     "TrainingTelemetrySession",
     "WeightNudgeGuard",
     "WeightSpectrumSnapshot",
@@ -78,7 +88,9 @@ __all__ = [
     "compute_decomposed_nll",
     "compute_energy_metrics",
     "compute_specialization_entropy",
+    "detect_available_backends",
     "outlier_kurtosis",
     "quantize_dequantize",
     "register_wakeup_handler",
+    "to_numpy_array",
 ]

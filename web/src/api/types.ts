@@ -1,4 +1,5 @@
 export type FrontierXAxis = 'direct_flops' | 'all_in_flops' | 'wallclock';
+export type CompareXAxis = 'step' | 'tokens' | 'direct_flops' | 'all_in_flops' | 'wallclock';
 
 export interface HealthResponse {
   status: string;
@@ -191,6 +192,86 @@ export interface RunTelemetryResponse {
   weight_spectrum_metrics: Record<string, unknown>[];
   precision_metrics: Record<string, unknown>[];
   loss_anomalies: Record<string, unknown>[];
+}
+
+export interface SuspectDocument {
+  doc_id: string;
+  shard_uri: string;
+  domain: string;
+  byte_offset: number;
+  byte_length: number;
+  token_count: number;
+  quality_score: number | null;
+  mean_nll: number | null;
+  has_nonfinite_nll: boolean;
+}
+
+export interface AnomalyForensicsResponse {
+  run_id: string;
+  step: number;
+  anomalies: Record<string, unknown>[];
+  step_window: Record<string, unknown>[];
+  layer_metrics: Record<string, unknown>[];
+  resource_profiles: Record<string, unknown>[];
+  bad_batch_hash: string | null;
+  suspect_documents: SuspectDocument[];
+}
+
+export interface ComparePointItem {
+  step: number;
+  x: number;
+  train_loss: number | null;
+  train_bpb: number | null;
+  val_bpb_overall: number | null;
+  lr: number | null;
+}
+
+export interface CompareSeriesItem {
+  run_id: string;
+  experiment_short_code: string | null;
+  hardware_sku: string;
+  schedule_phase: string;
+  points: ComparePointItem[];
+}
+
+export interface CompareRunsResponse {
+  x_axis: CompareXAxis;
+  series: CompareSeriesItem[];
+}
+
+export interface MetaEfficiencyItem {
+  snapshot_id: string;
+  window_start: string;
+  window_end: string;
+  rsi_log_m_flop_per_week: number | null;
+  rsi_log_m_wallclock_per_week: number | null;
+  rsi_log_m_per_1k_usd: number | null;
+  research_overhead_ratio: number | null;
+  total_gpu_cost_usd: number | null;
+  operator_api_cost_usd: number | null;
+  generated_at: string;
+}
+
+export interface TransferDriftCheckItem {
+  check_id: string;
+  frontier_run_id: string;
+  proxy_suite_id: string;
+  downstream_suite_id: string;
+  spearman_corr_window: number;
+  regression_matrix_json: Record<string, unknown>;
+  drift_detected: boolean;
+  checked_at: string;
+}
+
+export interface HeadroomOverviewResponse {
+  latest_meta_efficiency: MetaEfficiencyItem | null;
+  meta_efficiency_history: MetaEfficiencyItem[];
+  latest_transfer_drift: TransferDriftCheckItem | null;
+  transfer_drift_checks: TransferDriftCheckItem[];
+  resource_summary: Record<string, unknown>[];
+  precision_health_summary: Record<string, unknown>[];
+  optimizer_efficiency_summary: Record<string, unknown>[];
+  corpus_windows: Record<string, unknown>[];
 }
 
 export interface IdeaItem {

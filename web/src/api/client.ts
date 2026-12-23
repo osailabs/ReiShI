@@ -1,11 +1,16 @@
 import type {
+  AnomalyForensicsResponse,
+  CompareRunsResponse,
+  CompareXAxis,
   ConnectorsResponse,
   CreateIdeaPayload,
   CreateIncidentPayload,
   CreateNotebookPayload,
+  ExperimentItem,
   ExperimentsResponse,
   FrontierViewResponse,
   FrontierXAxis,
+  HeadroomOverviewResponse,
   HealthResponse,
   IdeaInboxResponse,
   IdeaItem,
@@ -109,6 +114,9 @@ export const reishiApi = {
       })}`,
     ),
 
+  getExperiment: (idOrCode: string) =>
+    requestJson<ExperimentItem>(`/api/experiments/${encodeURIComponent(idOrCode)}`),
+
   checkPriorArt: (body: PriorArtCheckRequest) =>
     requestJson<PriorArtCheckResponse>('/api/experiments/prior-art', {
       method: 'POST',
@@ -127,6 +135,22 @@ export const reishiApi = {
     requestJson<RunTelemetryResponse>(
       `/api/runs/${encodeURIComponent(runId)}/telemetry${buildQuery({ limit })}`,
     ),
+
+  getAnomalyForensics: (runId: string, step: number) =>
+    requestJson<AnomalyForensicsResponse>(
+      `/api/runs/${encodeURIComponent(runId)}/anomalies/${encodeURIComponent(String(step))}`,
+    ),
+
+  compareRuns: (runIds: string[], xAxis: CompareXAxis = 'step') =>
+    requestJson<CompareRunsResponse>(
+      `/api/views/compare${buildQuery({
+        run_ids: runIds.join(','),
+        x_axis: xAxis,
+      })}`,
+    ),
+
+  getHeadroomOverview: () =>
+    requestJson<HeadroomOverviewResponse>('/api/views/headroom'),
 
   getIdeaInbox: (status?: string) =>
     requestJson<IdeaInboxResponse>(`/api/idea-inbox${buildQuery({ status })}`),
