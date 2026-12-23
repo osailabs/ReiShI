@@ -1,0 +1,43 @@
+# Secrets & private environment config (NEVER commit Tailscale IPs, keys, or credentials)
+.env
+.env.*
+!.env.example
+config/reishi.toml
+config/*.local.toml
+
+# Local-first data, telemetry spool, checkpoints & artifacts
+data/
+artifacts/
+checkpoints/
+spool/
+*.db
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+*.parquet
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Node / Web front end
+node_modules/
+web/.next/
+web/dist/
+web/.turbo/
+*.log
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
