@@ -374,9 +374,10 @@ def test_tailnet_docker_compose_schema_and_secret_hygiene() -> None:
         "REISHI_PG_PASSWORD",
         "REISHI_S3_ACCESS_KEY",
         "REISHI_S3_SECRET_KEY",
-        "TS_AUTHKEY",
     ):
         assert f"${{{var}:?" in raw, f"Missing required secret interpolation for {var}"
+    # Optional tailnet sidecar uses non-fatal interpolation so Compose v5 works without --profile tailnet
+    assert "${TS_AUTHKEY:-}" in raw
 
     env_raw = env_example_path.read_text(encoding="utf-8")
     for var in (
