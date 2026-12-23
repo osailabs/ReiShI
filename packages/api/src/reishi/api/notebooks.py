@@ -453,7 +453,7 @@ class NotebookWorkbenchService:
             )
 
         headers: dict[str, str] = {}
-        token = self._cfg.resolve_env_secret(nb_cfg.jupyter_token_env)
+        token = self._cfg.resolve_secret(nb_cfg.jupyter_token_env, base_dir=self._base_dir)
         if token:
             headers["Authorization"] = f"token {token}"
 

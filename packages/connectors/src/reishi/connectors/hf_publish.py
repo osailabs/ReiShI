@@ -202,9 +202,9 @@ class HFArtifactPublisher:
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> HFArtifactPublisher:
-        """Construct a publisher from `ReishiConfig` (resolving token from env)."""
+        """Construct a publisher from `ReishiConfig` (env, local store, or HF CLI token)."""
         return cls(
-            token=cfg.resolve_env_secret(cfg.huggingface.token_env),
+            token=cfg.resolve_secret(cfg.huggingface.token_env),
             client=client,
             transport=transport,
         )

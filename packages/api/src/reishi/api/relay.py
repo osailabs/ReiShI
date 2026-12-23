@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import os
 import secrets
 import threading
 from collections.abc import Sequence
@@ -22,6 +21,7 @@ from reishi.api.schemas import (
     RelayRegisterResponse,
     RelayTelemetryResponse,
 )
+from reishi.common.auth import RELAY_SECRET_KEY
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import ConnectorKind, ExitClassification, RunStatus
 from reishi.connectors.ephemeral_worker import (
@@ -111,11 +111,11 @@ class EphemeralWorkerRelay:
             else create_artifact_store(cfg, base_dir=base_dir)
         )
 
-        env_secret = os.environ.get("REISHI_RELAY_SECRET", "").strip()
+        resolved_secret = cfg.resolve_secret(RELAY_SECRET_KEY, base_dir=base_dir) or ""
         effective_secret = (
             relay_secret.strip()
             if relay_secret and relay_secret.strip()
-            else (env_secret or secrets.token_hex(32))
+            else (resolved_secret or secrets.token_hex(32))
         )
         relay_cfg = cfg.connectors.ephemeral_relay
         self._lease_manager = WorkerLeaseManager(

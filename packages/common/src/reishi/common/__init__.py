@@ -1,6 +1,20 @@
 """ReiShI Layer 0 common contracts, config, provenance, canonical FLOPs, and path helpers."""
 
-from reishi.common.config import ReishiConfig, default_config_path, load_config
+from reishi.common.auth import (
+    ADMIN_TOKEN_KEY,
+    RELAY_SECRET_KEY,
+    CredentialSource,
+    CredentialStatus,
+    LocalSecretStore,
+    ResolvedCredential,
+    TailscaleIdentity,
+    detect_tailscale_identity,
+    ensure_local_reishi_secrets,
+    resolve_credential,
+    resolve_github_cli_token,
+    resolve_hf_token_file,
+)
+from reishi.common.config import AuthConfig, ReishiConfig, default_config_path, load_config
 from reishi.common.enums import (
     AcceleratorFamily,
     CodeZone,
@@ -55,9 +69,14 @@ from reishi.common.provenance import (
 )
 
 __all__ = [
+    "ADMIN_TOKEN_KEY",
+    "RELAY_SECRET_KEY",
     "AcceleratorFamily",
+    "AuthConfig",
     "CodeZone",
     "ConnectorKind",
+    "CredentialSource",
+    "CredentialStatus",
     "DispatchMode",
     "EnvFingerprintInput",
     "ExecutionLane",
@@ -68,6 +87,7 @@ __all__ = [
     "IncidentCategory",
     "IncidentStatus",
     "InterventionKind",
+    "LocalSecretStore",
     "ModelFlopSpec",
     "MultiplierEstimate",
     "MultiplierTrend",
@@ -76,10 +96,12 @@ __all__ = [
     "PowerLawFrontier",
     "ProviderKind",
     "ReishiConfig",
+    "ResolvedCredential",
     "RunStatus",
     "RunTier",
     "SchedulePhase",
     "StorageMode",
+    "TailscaleIdentity",
     "Verdict",
     "atomic_write_bytes",
     "atomic_write_text",
@@ -93,11 +115,16 @@ __all__ = [
     "compute_error_fingerprint",
     "compute_multiplier_with_ci",
     "default_config_path",
+    "detect_tailscale_identity",
     "direct_flops_per_token",
+    "ensure_local_reishi_secrets",
     "load_config",
     "nll_to_bpb",
     "nll_to_log_ppl",
     "normalize_error_text",
+    "resolve_credential",
+    "resolve_github_cli_token",
+    "resolve_hf_token_file",
     "resolve_path",
     "should_prune_in_flight",
     "stacking_efficiency",

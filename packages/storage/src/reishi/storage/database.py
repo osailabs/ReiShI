@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -483,7 +482,7 @@ class DatabaseManager:
             return cls.from_url(cfg.metadata_db.local_url, role=role, base_dir=base_dir)
 
         env_var = _role_env_var(cfg, role)
-        raw_url = os.environ.get(env_var, "").strip()
+        raw_url = (cfg.resolve_secret(env_var, base_dir=base_dir) or "").strip()
         if not raw_url:
             raise ValueError(
                 f"Missing remote database URL for role '{role.value}': "

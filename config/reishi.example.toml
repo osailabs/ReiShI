@@ -11,6 +11,16 @@ mode = "local" # "local" | "remote"
 lab_name = "osailabs"
 autonomous_mode = true # fully hands-off by default; zero blocking human approval gates
 
+# Zero-export authentication: auto-discovers `gh auth token` (GitHub OAuth) and
+# `~/.cache/huggingface/token` (HF CLI), and auto-generates local 0600 admin/relay secrets.
+[auth]
+auto_generate_local_secrets = true
+allow_cli_oauth_discovery = true
+# Enable only behind a loopback reverse proxy (e.g. `tailscale serve`) to unlock Sealed Audit
+# via Tailscale identity headers without pasting X-Reishi-Admin-Token.
+trust_tailscale_proxy_headers = false
+tailscale_admin_logins = [] # e.g. ["you@example.com"]
+
 # ---------------------------------------------------------------------------
 # Target Training Monorepo & Hugging Face Warm-Start Backfill
 # ---------------------------------------------------------------------------

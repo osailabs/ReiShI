@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import threading
 import time
 from datetime import date, datetime
@@ -610,13 +609,13 @@ class DuckDBTelemetryReader:
                 "Remote telemetry mode requires analytics_db.remote_parquet_uri "
                 f"to start with 's3://', got {analytics.remote_parquet_uri!r}."
             )
-        access_key = os.environ.get(analytics.s3_access_key_env, "").strip()
+        access_key = (cfg.resolve_secret(analytics.s3_access_key_env, base_dir=base_dir) or "").strip()
         if not access_key:
             raise ValueError(
                 f"Missing S3 access key for remote telemetry mode: "
                 f"environment variable '{analytics.s3_access_key_env}' is unset or empty."
             )
-        secret_key = os.environ.get(analytics.s3_secret_key_env, "").strip()
+        secret_key = (cfg.resolve_secret(analytics.s3_secret_key_env, base_dir=base_dir) or "").strip()
         if not secret_key:
             raise ValueError(
                 f"Missing S3 secret key for remote telemetry mode: "

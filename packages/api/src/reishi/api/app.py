@@ -36,6 +36,7 @@ from reishi.api.relay import (
 from reishi.api.schemas import (
     ActiveAnchorItem,
     AnomalyForensicsResponse,
+    AuthStatusResponse,
     CapabilityThresholdItem,
     ComparePointItem,
     CompareRunsResponse,
@@ -43,6 +44,7 @@ from reishi.api.schemas import (
     CompareXAxisType,
     ConnectorItem,
     ConnectorsResponse,
+    CredentialStatusItem,
     DivergenceAlertItem,
     DivergenceAlertListResponse,
     ExperimentCreateRequest,
@@ -97,6 +99,11 @@ from reishi.api.schemas import (
     TransferDriftCheckItem,
     WaterfallItem,
     XAxisType,
+)
+from reishi.common.auth import (
+    ADMIN_TOKEN_KEY,
+    RELAY_SECRET_KEY,
+    detect_tailscale_identity,
 )
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import (
@@ -423,6 +430,7 @@ def create_app(
     admin_token: str | None = None,
     relay_secret: str | None = None,
     static_dist_dir: Path | None = None,
+    trusted_proxy_hosts: frozenset[str] = frozenset({"127.0.0.1", "::1"}),
 ) -> FastAPI:
     """Build and configure the Layer 3 FastAPI backend for ReiShI."""
     db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=base_dir)
@@ -486,19 +494,46 @@ def create_app(
         allow_headers=["*"],
     )
 
-    def _require_sealed_admin(x_reishi_admin_token: str | None) -> DatabaseManager:
+    def _require_sealed_admin(
+        request: Request,
+        x_reishi_admin_token: str | None,
+    ) -> DatabaseManager:
         if not enable_human_admin or admin_db is None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Sealed audit endpoints are disabled (enable_human_admin=False).",
             )
-        if admin_token is not None and (
-            not x_reishi_admin_token or not hmac.compare_digest(x_reishi_admin_token, admin_token)
-        ):
+
+        # 1. Optional Tailscale reverse-proxy identity (strictly loopback proxy + allowlist).
+        tailscale_gated = bool(
+            cfg.auth.trust_tailscale_proxy_headers and cfg.auth.tailscale_admin_logins
+        )
+        if tailscale_gated:
+            client_host = request.client.host if request.client is not None else ""
+            ts_login = (request.headers.get("Tailscale-User-Login") or "").strip().lower()
+            allowed_logins = {
+                login.strip().lower()
+                for login in cfg.auth.tailscale_admin_logins
+                if login.strip()
+            }
+            if client_host in trusted_proxy_hosts and ts_login and ts_login in allowed_logins:
+                return admin_db
+
+        # 2. Constant-time admin token header check.
+        if admin_token is not None:
+            if x_reishi_admin_token and hmac.compare_digest(x_reishi_admin_token, admin_token):
+                return admin_db
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid or missing X-Reishi-Admin-Token header.",
             )
+
+        if tailscale_gated:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing or unauthorized Tailscale-User-Login header from trusted proxy.",
+            )
+
         return admin_db
 
     # -----------------------------------------------------------------------
@@ -1584,11 +1619,45 @@ def create_app(
     # 10. Sealed Audit (Hard HUMAN_ADMIN + optional token guard)
     # -----------------------------------------------------------------------
 
+    @app.get("/api/auth/status", response_model=AuthStatusResponse)
+    def get_auth_status() -> AuthStatusResponse:
+        credential_names = [
+            cfg.github.token_env,
+            cfg.huggingface.token_env,
+            ADMIN_TOKEN_KEY,
+            RELAY_SECRET_KEY,
+        ]
+        statuses = [
+            cfg.inspect_secret(name, base_dir=base_dir)
+            for name in credential_names
+            if name
+        ]
+        ts_identity = detect_tailscale_identity()
+        return AuthStatusResponse(
+            credentials=[
+                CredentialStatusItem(
+                    name=item.name,
+                    configured=item.configured,
+                    source=item.source,
+                    detail=item.detail,
+                )
+                for item in statuses
+            ],
+            human_admin_enabled=enable_human_admin,
+            tailscale_admin_enabled=bool(
+                cfg.auth.trust_tailscale_proxy_headers and cfg.auth.tailscale_admin_logins
+            ),
+            tailscale_admin_logins=list(cfg.auth.tailscale_admin_logins),
+            tailscale_login=ts_identity.login_name if ts_identity is not None else None,
+            tailscale_dns_name=ts_identity.dns_name if ts_identity is not None else None,
+        )
+
     @app.get("/api/sealed-audit/results", response_model=SealedEvalListResponse)
     def list_sealed_eval_results(
+        request: Request,
         x_reishi_admin_token: str | None = Header(default=None, alias="X-Reishi-Admin-Token"),
     ) -> SealedEvalListResponse:
-        mgr = _require_sealed_admin(x_reishi_admin_token)
+        mgr = _require_sealed_admin(request, x_reishi_admin_token)
         with mgr.sealed_session() as sess:
             rows = list(
                 sess.execute(
@@ -1615,9 +1684,10 @@ def create_app(
 
     @app.get("/api/sealed-audit/alerts", response_model=DivergenceAlertListResponse)
     def list_sealed_divergence_alerts(
+        request: Request,
         x_reishi_admin_token: str | None = Header(default=None, alias="X-Reishi-Admin-Token"),
     ) -> DivergenceAlertListResponse:
-        mgr = _require_sealed_admin(x_reishi_admin_token)
+        mgr = _require_sealed_admin(request, x_reishi_admin_token)
         with mgr.sealed_session() as sess:
             rows = list(
                 sess.execute(
@@ -1682,6 +1752,37 @@ def create_app(
     # -----------------------------------------------------------------------
     # 12. Ephemeral Worker Relay (/api/relay/*)
     # -----------------------------------------------------------------------
+
+    @app.post("/api/relay/bootstrap-token", response_model=RelayRegisterResponse)
+    def relay_bootstrap_token(
+        request: Request,
+        payload: RelayRegisterRequest,
+        x_reishi_admin_token: str | None = Header(default=None, alias="X-Reishi-Admin-Token"),
+    ) -> RelayRegisterResponse:
+        _require_sealed_admin(request, x_reishi_admin_token)
+        try:
+            return relay_service.register_worker(
+                worker_id=payload.worker_id,
+                connector_kind=payload.connector_kind,
+                hardware_sku=payload.hardware_sku,
+                total_gpus=payload.total_gpus,
+                free_gpus=payload.free_gpus,
+                allowed_tiers=payload.allowed_tiers,
+                requested_hours=payload.requested_hours,
+                weekly_quota_hours=payload.weekly_quota_hours,
+                weekly_quota_used_hours=payload.weekly_quota_used_hours,
+                session_ttl_sec=payload.session_ttl_sec,
+            )
+        except RelayQuotaError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=str(exc),
+            ) from exc
+        except RelayValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
 
     @app.post("/api/relay/register", response_model=RelayRegisterResponse)
     def relay_register(payload: RelayRegisterRequest) -> RelayRegisterResponse:

@@ -12,6 +12,7 @@ from typing import Any, Literal
 import psutil
 from pydantic import BaseModel, ConfigDict
 
+from reishi.common.auth import ADMIN_TOKEN_KEY, RELAY_SECRET_KEY, detect_tailscale_identity
 from reishi.common.config import ReishiConfig, load_config
 from reishi.common.enums import StorageMode
 from reishi.common.paths import resolve_path
@@ -85,6 +86,8 @@ def _check_tool(name: str, required: bool = True) -> CheckResult:
 
 def _check_config_and_secrets(
     cfg_path: Path,
+    *,
+    base_dir: Path | None = None,
 ) -> tuple[ReishiConfig | None, list[CheckResult]]:
     results: list[CheckResult] = []
     if not cfg_path.exists():
@@ -116,6 +119,35 @@ def _check_config_and_secrets(
         )
     )
 
+    auth_keys = [
+        cfg.github.token_env,
+        cfg.huggingface.token_env,
+        ADMIN_TOKEN_KEY,
+        RELAY_SECRET_KEY,
+    ]
+    auth_statuses = [cfg.inspect_secret(k, base_dir=base_dir) for k in auth_keys if k]
+    configured_summary = ", ".join(
+        f"{s.name}={s.source}" for s in auth_statuses if s.configured
+    )
+    missing_summary = [s.name for s in auth_statuses if not s.configured]
+    ts_identity = detect_tailscale_identity()
+    auth_detail = configured_summary or "no credentials resolved yet"
+    if missing_summary:
+        auth_detail = f"{auth_detail}; missing: {', '.join(missing_summary)}"
+    if ts_identity is not None and ts_identity.login_name:
+        auth_detail = f"{auth_detail}; tailscale={ts_identity.login_name}"
+    results.append(
+        CheckResult(
+            name="auth",
+            status="ok" if not missing_summary else "warn",
+            detail=auth_detail,
+            data={
+                "credentials": [s.model_dump(mode="json") for s in auth_statuses],
+                "tailscale_login": ts_identity.login_name if ts_identity is not None else None,
+            },
+        )
+    )
+
     if cfg.profile.mode == StorageMode.REMOTE:
         required_envs = [
             cfg.metadata_db.orchestrator_url_env,
@@ -123,7 +155,7 @@ def _check_config_and_secrets(
             cfg.analytics_db.s3_access_key_env,
             cfg.analytics_db.s3_secret_key_env,
         ]
-        missing = [e for e in required_envs if cfg.resolve_env_secret(e) is None]
+        missing = [e for e in required_envs if cfg.resolve_secret(e, base_dir=base_dir) is None]
         if missing:
             results.append(
                 CheckResult(
@@ -153,7 +185,7 @@ def run_doctor(config_path: Path, repo_root: Path | None = None) -> DoctorReport
         _check_tool("git", required=True),
     ]
 
-    cfg, cfg_checks = _check_config_and_secrets(config_path)
+    cfg, cfg_checks = _check_config_and_secrets(config_path, base_dir=base)
     checks.extend(cfg_checks)
 
     # Host CPU & RAM (real via psutil)

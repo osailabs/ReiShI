@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Cpu, Eye, EyeOff, HardDrive, Lock, Server, ShieldCheck } from 'lucide-react';
+import { Cpu, Eye, EyeOff, HardDrive, KeyRound, Lock, Server, ShieldCheck } from 'lucide-react';
 import { ApiError, reishiApi } from '../api/client';
 import type {
+  AuthStatusResponse,
   ConnectorsResponse,
   DivergenceAlertItem,
   ProvidersResponse,
+  RelayBootstrapResponse,
   SealedEvalItem,
 } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
@@ -29,11 +31,19 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   const [auditLoading, setAuditLoading] = useState(true);
   const [auditError, setAuditError] = useState<string | null>(null);
 
-  // Infra state
+  // Infra & Auth state
   const [connectors, setConnectors] = useState<ConnectorsResponse | null>(null);
   const [providers, setProviders] = useState<ProvidersResponse | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [infraLoading, setInfraLoading] = useState(true);
   const [infraError, setInfraError] = useState<string | null>(null);
+
+  // Scoped worker lease bootstrapper (available once human admin is unlocked)
+  const [leaseWorkerId, setLeaseWorkerId] = useState('colab-worker-1');
+  const [leaseKind, setLeaseKind] = useState<'colab_pull' | 'kaggle_pull'>('colab_pull');
+  const [mintedLease, setMintedLease] = useState<RelayBootstrapResponse | null>(null);
+  const [leaseError, setLeaseError] = useState<string | null>(null);
+  const [mintingLease, setMintingLease] = useState(false);
 
   const fetchSealedAudit = useCallback(async (token: string) => {
     setAuditLoading(true);
@@ -65,18 +75,43 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
     setInfraLoading(true);
     setInfraError(null);
     try {
-      const [connRes, provRes] = await Promise.all([
+      const [connRes, provRes, authRes] = await Promise.all([
         reishiApi.getConnectors(),
         reishiApi.getProviders(),
+        reishiApi.getAuthStatus().catch(() => null),
       ]);
       setConnectors(connRes);
       setProviders(provRes);
+      setAuthStatus(authRes);
     } catch (err) {
       setInfraError(err instanceof Error ? err.message : String(err));
     } finally {
       setInfraLoading(false);
     }
   }, []);
+
+  const handleMintWorkerLease = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMintingLease(true);
+    setLeaseError(null);
+    try {
+      const res = await reishiApi.mintRelayBootstrapToken(
+        {
+          worker_id: leaseWorkerId.trim() || 'colab-worker-1',
+          connector_kind: leaseKind,
+          hardware_sku: leaseKind === 'colab_pull' ? 'colab-gpu' : 'kaggle-gpu',
+          total_gpus: 1,
+        },
+        adminToken || undefined,
+      );
+      setMintedLease(res);
+      void fetchInfra();
+    } catch (err) {
+      setLeaseError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMintingLease(false);
+    }
+  };
 
   useEffect(() => {
     void fetchSealedAudit(adminToken);
@@ -241,12 +276,112 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
                   </div>
                 )}
               </div>
+
+              {/* Admin-Only Scoped Worker Lease Generator */}
+              <div className="lg:col-span-2 rounded-lg border border-slate-800 bg-obsidian-950 p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-mono text-[11px] font-semibold text-slate-100">
+                      Mint Scoped Ephemeral Worker Lease (Colab / Kaggle)
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Issues a time-limited HMAC worker token without exposing REISHI_RELAY_SECRET.
+                    </div>
+                  </div>
+                </div>
+                <form className="flex flex-wrap items-center gap-2" onSubmit={handleMintWorkerLease}>
+                  <input
+                    type="text"
+                    value={leaseWorkerId}
+                    onChange={(e) => setLeaseWorkerId(e.target.value)}
+                    aria-label="Worker ID"
+                    placeholder="colab-worker-1"
+                    className="rounded-md border border-slate-700 bg-obsidian-900 px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                  />
+                  <select
+                    value={leaseKind}
+                    onChange={(e) => setLeaseKind(e.target.value as 'colab_pull' | 'kaggle_pull')}
+                    aria-label="Worker Connector Kind"
+                    className="rounded-md border border-slate-700 bg-obsidian-900 px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                  >
+                    <option value="colab_pull">colab_pull</option>
+                    <option value="kaggle_pull">kaggle_pull</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={mintingLease}
+                    className="rounded-md border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 font-mono text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+                  >
+                    {mintingLease ? 'Minting…' : 'Mint Worker Lease'}
+                  </button>
+                </form>
+                {leaseError && (
+                  <div className="mt-2 font-mono text-[11px] text-rose-300">{leaseError}</div>
+                )}
+                {mintedLease && (
+                  <div className="mt-2.5 rounded border border-emerald-500/30 bg-emerald-500/5 p-2.5 font-mono text-[11px]">
+                    <div className="text-emerald-300">
+                      Lease minted for {mintedLease.worker_id} ({mintedLease.connector_kind}) · expires{' '}
+                      {formatTimestamp(mintedLease.expires_at)}
+                    </div>
+                    <div className="mt-1 break-all text-slate-200" data-testid="minted-worker-token">
+                      {mintedLease.token}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
       </div>
 
       {infraError && <ErrorBanner message={infraError} onRetry={fetchInfra} />}
+
+      {/* Zero-Export OAuth & Credential Discovery */}
+      {authStatus && (
+        <div className="telemetry-panel p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-amber-400" />
+              <div>
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Authentication &amp; OAuth Credential Discovery
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  Auto-discovers GitHub CLI OAuth (`gh`), Hugging Face CLI tokens, and local 0600 secrets (values never leave the host).
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {authStatus.tailscale_login && (
+                <Badge tone="blue">Tailscale: {authStatus.tailscale_login}</Badge>
+              )}
+              <Badge tone={authStatus.tailscale_admin_enabled ? 'emerald' : 'slate'}>
+                {authStatus.tailscale_admin_enabled ? 'Tailscale Admin SSO On' : 'Token Admin Auth'}
+              </Badge>
+            </div>
+          </div>
+
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {authStatus.credentials.map((cred) => (
+              <div
+                key={cred.name}
+                className="rounded-lg border border-slate-800 bg-obsidian-950 p-3 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-slate-100">{cred.name}</span>
+                  <Badge tone={cred.configured ? 'emerald' : 'amber'}>
+                    {cred.configured ? cred.source : 'missing'}
+                  </Badge>
+                </div>
+                <div className="mt-1.5 truncate font-mono text-[10px] text-slate-400" title={cred.detail}>
+                  {cred.detail}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Compute Connectors */}
       <div className="telemetry-panel p-4">

@@ -384,8 +384,8 @@ class TelemetrySpoolFlusher:
             remote_parquet_uri=remote_uri,
             s3_endpoint=analytics.s3_endpoint,
             s3_region=analytics.s3_region,
-            s3_access_key=cfg.resolve_env_secret(analytics.s3_access_key_env),
-            s3_secret_key=cfg.resolve_env_secret(analytics.s3_secret_key_env),
+            s3_access_key=cfg.resolve_secret(analytics.s3_access_key_env, base_dir=base_dir),
+            s3_secret_key=cfg.resolve_secret(analytics.s3_secret_key_env, base_dir=base_dir),
             retry_backoff_max_sec=sync.retry_backoff_max_sec,
         )
 

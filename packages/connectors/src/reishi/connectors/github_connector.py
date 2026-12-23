@@ -125,9 +125,9 @@ class GitHubConnector:
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> GitHubConnector:
-        """Construct a connector from `ReishiConfig` (resolving token from env)."""
+        """Construct a connector from `ReishiConfig` (env, local store, or `gh auth token`)."""
         return cls(
-            token=cfg.resolve_env_secret(cfg.github.token_env),
+            token=cfg.resolve_secret(cfg.github.token_env),
             default_repo=cfg.github.target_recipe_repo,
             client=client,
             transport=transport,

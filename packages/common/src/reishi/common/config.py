@@ -9,11 +9,24 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from reishi.common.auth import (
+    CredentialStatus,
+    LocalSecretStore,
+    ResolvedCredential,
+    resolve_credential,
+)
 from reishi.common.enums import ProviderKind, RunTier, StorageMode
 
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class AuthConfig(_StrictModel):
+    auto_generate_local_secrets: bool = True
+    allow_cli_oauth_discovery: bool = True
+    trust_tailscale_proxy_headers: bool = False
+    tailscale_admin_logins: list[str] = Field(default_factory=list)
 
 
 class ProfileConfig(_StrictModel):
@@ -231,6 +244,7 @@ class MCPConfig(_StrictModel):
 
 class ReishiConfig(_StrictModel):
     profile: ProfileConfig = Field(default_factory=ProfileConfig)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
     target_repo: TargetRepoConfig = Field(default_factory=TargetRepoConfig)
     huggingface: HuggingFaceConfig = Field(default_factory=HuggingFaceConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
@@ -249,11 +263,54 @@ class ReishiConfig(_StrictModel):
     mcp: MCPConfig = Field(default_factory=MCPConfig)
 
     def resolve_env_secret(self, env_var_name: str | None) -> str | None:
-        """Read a secret referenced by env-var name; returns None if unset or empty."""
+        """Read a secret strictly from `os.environ`; returns None if unset or empty."""
         if not env_var_name:
             return None
         val = os.environ.get(env_var_name, "").strip()
         return val or None
+
+    def resolve_credential(
+        self,
+        env_var_name: str | None,
+        *,
+        base_dir: Path | None = None,
+        secret_store: LocalSecretStore | None = None,
+    ) -> ResolvedCredential:
+        """Resolve a credential across env, local 0600 store, and OAuth/CLI providers."""
+        return resolve_credential(
+            env_var_name,
+            base_dir=base_dir,
+            secret_store=secret_store,
+            allow_external_cli=self.auth.allow_cli_oauth_discovery,
+        )
+
+    def resolve_secret(
+        self,
+        env_var_name: str | None,
+        *,
+        base_dir: Path | None = None,
+        secret_store: LocalSecretStore | None = None,
+    ) -> str | None:
+        """Resolve a secret value via env -> local 0600 store -> OAuth/CLI discovery."""
+        return self.resolve_credential(
+            env_var_name,
+            base_dir=base_dir,
+            secret_store=secret_store,
+        ).value
+
+    def inspect_secret(
+        self,
+        env_var_name: str | None,
+        *,
+        base_dir: Path | None = None,
+        secret_store: LocalSecretStore | None = None,
+    ) -> CredentialStatus:
+        """Return non-sensitive credential status (never exposes the secret value)."""
+        return self.resolve_credential(
+            env_var_name,
+            base_dir=base_dir,
+            secret_store=secret_store,
+        ).to_status()
 
 
 def load_config(path: Path) -> ReishiConfig:

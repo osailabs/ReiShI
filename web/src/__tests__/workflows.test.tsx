@@ -202,6 +202,54 @@ describe('Incidents, Notebooks, Sealed Audit, and Runs workflows', () => {
         return jsonResponse({ detail: 'Forbidden: invalid admin token' }, 403);
       }
 
+      if (url.startsWith('/api/auth/status')) {
+        return jsonResponse({
+          credentials: [
+            {
+              name: 'GITHUB_TOKEN',
+              configured: true,
+              source: 'gh_cli_oauth',
+              detail: 'GitHub CLI OAuth (`gh auth token`)',
+            },
+            {
+              name: 'HF_TOKEN',
+              configured: true,
+              source: 'hf_token_file',
+              detail: 'Hugging Face CLI token (~/.cache/huggingface/token)',
+            },
+            {
+              name: 'REISHI_ADMIN_TOKEN',
+              configured: true,
+              source: 'local_secret_store',
+              detail: 'local 0600 store',
+            },
+            {
+              name: 'REISHI_RELAY_SECRET',
+              configured: true,
+              source: 'local_secret_store',
+              detail: 'local 0600 store',
+            },
+          ],
+          human_admin_enabled: true,
+          tailscale_admin_enabled: false,
+          tailscale_admin_logins: [],
+          tailscale_login: 'alice@example.com',
+          tailscale_dns_name: 'devbox.tailnet.ts.net',
+        });
+      }
+      if (url.startsWith('/api/relay/bootstrap-token') && method === 'POST') {
+        if (headers.get('X-Reishi-Admin-Token') === 'secret-admin-key') {
+          return jsonResponse({
+            worker_id: 'colab-worker-1',
+            connector_kind: 'colab_pull',
+            token: 'scoped.hmac.lease.token',
+            expires_at: '2026-12-24T00:00:00Z',
+            scopes: ['poll_job', 'upload_telemetry', 'upload_checkpoint'],
+          });
+        }
+        return jsonResponse({ detail: 'Forbidden: invalid admin token' }, 403);
+      }
+
       // Infra
       if (url.startsWith('/api/connectors')) {
         return jsonResponse({
@@ -287,12 +335,14 @@ describe('Incidents, Notebooks, Sealed Audit, and Runs workflows', () => {
       expect(screen.getByText('14.2 ms')).toBeInTheDocument();
     });
 
-    // 4. Sealed Audit 403 locked -> authorized admin token display
+    // 4. Sealed Audit 403 locked -> authorized admin token display + auth status + worker lease
     await user.click(screen.getByRole('tab', { name: /Sealed Audit & Infra/i }));
     await waitFor(() => {
       expect(screen.getByTestId('sealed-audit-locked')).toBeInTheDocument();
       expect(screen.getByText('colab-worker-1')).toBeInTheDocument();
       expect(screen.getByText('architect')).toBeInTheDocument();
+      expect(screen.getByText('gh_cli_oauth')).toBeInTheDocument();
+      expect(screen.getByText('hf_token_file')).toBeInTheDocument();
     });
 
     await user.type(screen.getByLabelText('X-Reishi-Admin-Token'), 'secret-admin-key');
@@ -301,6 +351,13 @@ describe('Incidents, Notebooks, Sealed Audit, and Runs workflows', () => {
       expect(screen.getAllByText('sealed_holdout_v1').length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText('0.9412')).toBeInTheDocument();
       expect(screen.queryByTestId('sealed-audit-locked')).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /Mint Worker Lease/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('minted-worker-token')).toHaveTextContent(
+        'scoped.hmac.lease.token',
+      );
     });
   });
 });

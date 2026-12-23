@@ -12,8 +12,15 @@ from typing import Annotated, Any, cast
 
 import typer
 
+from reishi.cli.auth_cmd import auth_app
 from reishi.cli.doctor import run_doctor
 from reishi.cli.ingest import run_warm_start_ingest
+from reishi.common.auth import (
+    ADMIN_TOKEN_KEY,
+    RELAY_SECRET_KEY,
+    LocalSecretStore,
+    ensure_local_reishi_secrets,
+)
 from reishi.common.config import default_config_path, load_config
 from reishi.common.enums import StorageMode
 from reishi.common.paths import atomic_write_text, resolve_path
@@ -23,6 +30,7 @@ app = typer.Typer(
     help="ReiShI — Autonomous RSI & Pretraining Research Harness CLI",
     no_args_is_help=True,
 )
+app.add_typer(auth_app, name="auth")
 
 
 def _load_create_app() -> Callable[..., Any]:
@@ -80,11 +88,30 @@ def init(
         d.mkdir(parents=True, exist_ok=True)
     typer.echo(f"Ensured {len(dirs_to_create)} local data directories exist.")
 
+    if cfg.auth.auto_generate_local_secrets:
+        store = LocalSecretStore(base_dir=root)
+        generated = ensure_local_reishi_secrets(secret_store=store)
+        created_keys = [k for k, (_v, was_created) in generated.items() if was_created]
+        if created_keys:
+            typer.echo(
+                f"Auto-generated {', '.join(created_keys)} in local 0600 store ({store.path})."
+            )
+        else:
+            typer.echo(f"Verified local 0600 secrets in {store.path}.")
+
     gitignore = root / ".gitignore"
-    if gitignore.exists() and "config/reishi.toml" in gitignore.read_text(encoding="utf-8"):
-        typer.echo("Verified `config/reishi.toml` is gitignored.")
+    if gitignore.exists():
+        gi_text = gitignore.read_text(encoding="utf-8")
+        if "config/reishi.toml" in gi_text:
+            typer.echo("Verified `config/reishi.toml` is gitignored.")
+        else:
+            typer.echo("WARNING: `config/reishi.toml` is not listed in .gitignore!", err=True)
+        if "config/.reishi.secrets.json" not in gi_text and "config/*.secrets.json" not in gi_text:
+            typer.echo(
+                "WARNING: `config/.reishi.secrets.json` is not listed in .gitignore!", err=True
+            )
     else:
-        typer.echo("WARNING: `config/reishi.toml` is not listed in .gitignore!", err=True)
+        typer.echo("WARNING: `.gitignore` not found!", err=True)
 
 
 @app.command()
@@ -187,7 +214,28 @@ def serve(
     root = repo_root.resolve()
     cfg_path = config.resolve() if config is not None else default_config_path(root)
     cfg = load_config(cfg_path)
-    admin_token = cfg.resolve_env_secret(admin_token_env) if admin else None
+    admin_token: str | None = None
+    if admin:
+        admin_cred = cfg.resolve_credential(admin_token_env, base_dir=root)
+        if admin_cred.value is not None:
+            admin_token = admin_cred.value
+            typer.echo(f"Sealed Audit admin auth: enabled via {admin_cred.source}.")
+        elif cfg.auth.auto_generate_local_secrets:
+            admin_token, _ = LocalSecretStore(base_dir=root).ensure_generated(
+                admin_token_env or ADMIN_TOKEN_KEY
+            )
+            typer.echo(
+                "Sealed Audit admin auth: auto-generated local 0600 token "
+                "(run `reishi auth admin-token` to view)."
+            )
+        elif cfg.auth.trust_tailscale_proxy_headers and cfg.auth.tailscale_admin_logins:
+            typer.echo("Sealed Audit admin auth: enabled via Tailscale identity proxy headers.")
+
+    relay_cred = cfg.resolve_credential(RELAY_SECRET_KEY, base_dir=root)
+    relay_secret = relay_cred.value
+    if relay_secret is None and cfg.auth.auto_generate_local_secrets:
+        relay_secret, _ = LocalSecretStore(base_dir=root).ensure_generated(RELAY_SECRET_KEY)
+
     dist_dir = root / "web" / "dist"
     static_dir = dist_dir if dist_dir.is_dir() else None
 
@@ -197,6 +245,7 @@ def serve(
         base_dir=root,
         enable_human_admin=admin,
         admin_token=admin_token,
+        relay_secret=relay_secret,
         static_dist_dir=static_dir,
     )
     uvicorn.run(api_app, host=host, port=port)

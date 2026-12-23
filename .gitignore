@@ -4,6 +4,8 @@
 !.env.example
 config/reishi.toml
 config/*.local.toml
+config/.reishi.secrets.json
+config/*.secrets.json
 
 # Local-first data, telemetry spool, checkpoints & artifacts
 data/

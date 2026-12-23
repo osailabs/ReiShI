@@ -457,7 +457,7 @@ class ModelProviderRouter:
                     base_url=entry.base_url,
                     default_model=entry.default_model or "default",
                     provider_kind=entry.kind,
-                    api_key=cfg.resolve_env_secret(entry.api_key_env),
+                    api_key=cfg.resolve_secret(entry.api_key_env),
                     client=client_map.get(provider_id),
                     transport=transport_map.get(provider_id),
                 )

@@ -459,6 +459,38 @@ export interface DivergenceAlertItem {
   [key: string]: unknown;
 }
 
+export interface CredentialStatusItem {
+  name: string;
+  configured: boolean;
+  source: string;
+  detail: string;
+}
+
+export interface AuthStatusResponse {
+  credentials: CredentialStatusItem[];
+  human_admin_enabled: boolean;
+  tailscale_admin_enabled: boolean;
+  tailscale_admin_logins: string[];
+  tailscale_login: string | null;
+  tailscale_dns_name: string | null;
+}
+
+export interface RelayBootstrapRequest {
+  worker_id: string;
+  connector_kind: string;
+  hardware_sku?: string;
+  total_gpus?: number;
+  session_ttl_sec?: number;
+}
+
+export interface RelayBootstrapResponse {
+  worker_id: string;
+  connector_kind: string;
+  token: string;
+  expires_at: string;
+  scopes: string[];
+}
+
 export interface SealedAuditResultsResponse {
   items: SealedEvalItem[];
 }

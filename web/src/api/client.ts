@@ -1,5 +1,6 @@
 import type {
   AnomalyForensicsResponse,
+  AuthStatusResponse,
   CompareRunsResponse,
   CompareXAxis,
   ConnectorsResponse,
@@ -25,6 +26,8 @@ import type {
   PriorArtCheckRequest,
   PriorArtCheckResponse,
   ProvidersResponse,
+  RelayBootstrapRequest,
+  RelayBootstrapResponse,
   ResolveIncidentPayload,
   RunsResponse,
   RunTelemetryResponse,
@@ -217,6 +220,18 @@ export const reishiApi = {
 
   getNotebookGatewayStatus: () =>
     requestJson<NotebookGatewayStatus>('/api/notebooks/gateway-status'),
+
+  getAuthStatus: () => requestJson<AuthStatusResponse>('/api/auth/status'),
+
+  mintRelayBootstrapToken: (body: RelayBootstrapRequest, adminToken?: string) =>
+    requestJson<RelayBootstrapResponse>(
+      '/api/relay/bootstrap-token',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      adminToken,
+    ),
 
   getSealedAuditResults: (adminToken?: string) =>
     requestJson<SealedAuditResultsResponse>('/api/sealed-audit/results', {}, adminToken),

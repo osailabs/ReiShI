@@ -683,3 +683,24 @@ class RelayHandoffResponse(_ApiModel):
     run_id: str
     status: Literal["preempted"] = "preempted"
     resume_step: int
+
+
+# ---------------------------------------------------------------------------
+# Auth & Credential Discovery Status (/api/auth/status — never exposes secrets)
+# ---------------------------------------------------------------------------
+
+
+class CredentialStatusItem(_ApiModel):
+    name: str
+    configured: bool
+    source: str
+    detail: str
+
+
+class AuthStatusResponse(_ApiModel):
+    credentials: list[CredentialStatusItem] = Field(default_factory=list)
+    human_admin_enabled: bool = False
+    tailscale_admin_enabled: bool = False
+    tailscale_admin_logins: list[str] = Field(default_factory=list)
+    tailscale_login: str | None = None
+    tailscale_dns_name: str | None = None

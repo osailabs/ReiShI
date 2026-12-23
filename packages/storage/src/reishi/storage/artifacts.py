@@ -1103,6 +1103,6 @@ def create_artifact_store(
         prefix=prefix,
         endpoint_url=cfg.analytics_db.s3_endpoint or None,
         region_name=cfg.analytics_db.s3_region or None,
-        access_key_id=cfg.resolve_env_secret(cfg.analytics_db.s3_access_key_env),
-        secret_access_key=cfg.resolve_env_secret(cfg.analytics_db.s3_secret_key_env),
+        access_key_id=cfg.resolve_secret(cfg.analytics_db.s3_access_key_env, base_dir=base_dir),
+        secret_access_key=cfg.resolve_secret(cfg.analytics_db.s3_secret_key_env, base_dir=base_dir),
     )
