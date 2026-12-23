@@ -1,0 +1,55 @@
+[project]
+name = "reishi"
+version = "0.1.0"
+description = "Autonomous Recursive Self-Improvement (RSI) & Pretraining Research Harness"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "reishi-cli",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+    "mypy>=1.14.0",
+    "types-psutil>=6.1.0",
+]
+
+[tool.uv.workspace]
+members = [
+    "packages/common",
+    "packages/cli",
+]
+
+[tool.uv.sources]
+reishi-common = { workspace = true }
+reishi-cli = { workspace = true }
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["reishi"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = [
+    "packages/common/src",
+    "packages/cli/src",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

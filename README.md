@@ -36,6 +36,8 @@ ReiShI is architected around two centerpiece views shared by **both the human da
 
 ```text
 ReiShI/
+├── AGENTS.md                            # Agent engineering manual & non-negotiable rules
+├── pyproject.toml                       # Cross-OS uv workspace (Python 3.12+, ruff, mypy --strict, pytest)
 ├── config/
 │   └── reishi.example.toml              # Local-first & remote Tailscale config template
 ├── docs/
@@ -43,7 +45,7 @@ ReiShI/
 │   ├── RSI_HARNESS_SPEC.md              # Two-level RSI, 3-zone governance, multi-agent roles & flywheel
 │   ├── MODEL1_INTEGRATION_SPEC.md       # Native osailabs/model1-recipe, evals/* & HF OSAILABS backfill
 │   ├── CONNECTORS_AND_NOTEBOOKS_SPEC.md # Colab/Kaggle workers, ACP/AGY + local LLMs, GitHub/HF & notebooks
-│   ├── CHECKLIST.md                     # Living master build checklist
+│   ├── CHECKLIST.md                     # Living master build checklist (strict 100%-complete rule)
 │   ├── MCP_SPEC.md                      # Layer 0-3 MCP tool contracts, prior-art gate & chart rendering
 │   ├── RUNNER_SPEC.md                   # Pluggable RunnerAdapter, torchrun v0, T0_kernel_bench & pre-flight
 │   └── FLOP_AND_MULTIPLIER_SPEC.md      # Direct/All-In FLOPs, WSD, M_FLOP/M_wallclock/M_dollar math
@@ -52,14 +54,30 @@ ReiShI/
 │   │   └── 001_research_archive.sql     # Research Archive, DAG, pgvector, frontier & sealed_audit DDL
 │   └── analytics/
 │       └── 001_telemetry_tables.sql     # DuckDB/Parquet step, layer, resource & eval schemas + views
-├── notebooks/                           # (Planned) 1-click Colab/Kaggle worker & research workbench notebooks
 ├── packages/
-│   ├── sdk/                             # (Planned) PyTorch telemetry hooks, NVML profiler & local spool
+│   ├── common/                          # Layer 0 (Implemented): config, enums, provenance, FLOPs, paths
+│   ├── cli/                             # Layer 4 (Implemented): `reishi init`, `doctor`, `check`
+│   ├── sdk/                             # (Planned) Telemetry hooks, Grokking Radar, NVML profiler & spool
 │   ├── mcp/                             # (Planned) Progressive-disclosure MCP server & chart renderer
-│   ├── orchestrator/                    # (Planned) Pluggable runner, bare-metal torchrun & pre-flight gate
+│   ├── orchestrator/                    # (Planned) Pluggable runner, bare-metal adapter & pre-flight gate
 │   ├── eval/                            # (Planned) Uncheatable BPB, external registry & monorepo evaluator
 │   └── corpus/                          # (Planned) Corpus analytics, mixture attribution & bad-batch forensics
-└── web/                                 # (Planned) Human audit UI & Dual Centerpiece dashboards
+├── notebooks/                           # (Planned) 1-click Colab/Kaggle worker & research workbench notebooks
+├── tools/
+│   └── check_layering.py                # Enforces bottom-up package DAG, dep isolation & cross-OS hygiene
+├── tests/                               # Cross-OS CPU unit & integration tests
+└── web/                                 # (Planned) Vite + React + TS + ECharts Dual Centerpiece UI
+```
+
+---
+
+## Quickstart (Linux, macOS & Windows)
+
+```bash
+uv sync --extra dev
+uv run reishi init --mode local
+uv run reishi doctor
+uv run reishi check
 ```
 
 ---

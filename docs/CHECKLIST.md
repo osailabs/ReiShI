@@ -6,10 +6,20 @@
 > **Core Doctrine — Velocity, Inertia & Accuracy (Archive-as-Baseline):**
 > 99% of experiments run **candidate-only** (no redundant A/B control runs), scored in real time against provenance-locked archived frontier curves and archive-pooled variance. Shared calibration canaries run only when environment/stack/dataset fingerprints drift. Every run feeds an archive-wide prior so momentum compounds forward instead of resetting.
 >
+> **Completion Integrity Rule (Non-Negotiable):**
+> An item may ONLY be marked `[x]` when it is **100% implemented end-to-end and verified by real tests**. No simulated graphs, no fake/hardcoded metrics, and no half-baked stub modules.
+>
 > **Deployment Model — Local-First + Remote Tailscale Storage:**
 > Open-source application runs zero-ops locally (SQLite + DuckDB/Parquet) and connects seamlessly to self-hosted Postgres (`pgvector`) + S3/MinIO over private Tailscale MagicDNS so internal research data stays private and accessible anywhere.
 
 ---
+
+## 0. Cross-OS Workspace, Layering & Developer Experience (Slice 1A)
+- [x] Agent operating manual ([AGENTS.md](../AGENTS.md)) enforcing strict completion honesty, bottom-up DAG, cross-OS discipline, and Zone A/B/C governance
+- [x] Cross-OS `uv` Python 3.12+ workspace ([pyproject.toml](../pyproject.toml) + `uv.lock`) with `ruff`, `mypy --strict`, and `pytest` passing on CPU
+- [x] Automated bottom-up DAG, heavy-dependency isolation, and cross-OS signal linter ([tools/check_layering.py](../tools/check_layering.py))
+- [x] Layer 0 `packages/common` (`reishi-common`): strict Pydantic config loader, canonical enums, SHA-256 env/config/error fingerprinting, canonical FLOP & compute-multiplier math library (`flops.py`), atomic file writes, and Three-Zone path classifier
+- [x] Layer 4 `packages/cli` (`reishi-cli`): real `reishi init`, `reishi doctor` (real OS/toolchain/disk/CPU/RAM/accelerator checks), and cross-OS `reishi check`
 
 ## 1. Unified Data Backbone, Local-First/Tailscale Sync & MCP Access Layer
 - [x] Config separation & example template ([config/reishi.example.toml](../config/reishi.example.toml)) supporting `local` and remote `Tailscale` modes with zero committed secrets

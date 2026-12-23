@@ -81,7 +81,7 @@ Before any custom Triton, CUDA, CuTe, or CUTLASS kernel enters a full training r
 4. **End-to-End Integration Check:** Passing kernels graduate automatically to a short end-to-end training check verifying `torch.compile` compatibility, realized MFU gain, and zero numerical drift (`M_wallclock > 1.0` with `BPB` non-regression).
 
 ### In-Flight Steering, Checkpoint Forking & Safe Weight-Space Nudging
-* Control IPC channel + `SIGUSR1` handler supports:
+* Cross-OS file/HTTP control IPC channel (with optional POSIX `SIGUSR1` fast-path wakeup via `getattr(signal, "SIGUSR1", None)` so Windows stays 100% supported) supports:
   * **`prune`:** cleanly stops the run, flushes Parquet spool buffers, and frees GPUs within seconds.
   * **`extend_tokens`:** in-place horizon expansion without restarting the process.
   * **`fork_wsd_cooldown`:** atomic checkpoint at next step boundary → spawns child cooldown branch while WSD trunk keeps running.

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "reishi-cli"
+version = "0.1.0"
+description = "Cross-OS command-line interface for ReiShI"
+requires-python = ">=3.12"
+dependencies = [
+    "reishi-common",
+    "typer>=0.15.0",
+    "psutil>=6.1.0",
+]
+
+[project.scripts]
+reishi = "reishi.cli.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reishi"]

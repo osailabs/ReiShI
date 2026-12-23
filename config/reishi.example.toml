@@ -178,8 +178,8 @@ zone_c_immutable_paths = [
   "evals/general-eval/",
   "evals/sft-eval/",
   "tools/check_layering.py",
+  "packages/common/src/reishi/common/flops.py",
   "packages/eval/",
-  "packages/sdk/flops.py",
   "packages/orchestrator/preflight.py",
   "schemas/",
 ]
@@ -203,8 +203,9 @@ weight_spectrum_probe_every_n_steps = 250
 weight_delta_svd_rank = 64 # compressed low-rank weight trajectory snapshots for weight-space meta-models
 weight_nudge_rollback_bpb_spike = 0.05 # auto-rollback mid-run nudge if immediate val BPB spikes
 heartbeat_interval_sec = 15
-deadlock_hang_timeout_sec = 300 # SIGKILL process group if no step progress + dump stacks
-graceful_checkpoint_signal = "SIGUSR1"
+deadlock_hang_timeout_sec = 300 # kill process group/tree if no step progress + dump stacks
+steering_ipc_mode = "file" # cross-OS primary steering channel ("file" | "http")
+posix_wakeup_signal = "SIGUSR1" # optional POSIX fast-path wakeup (ignored cleanly on Windows)
 verify_vram_reclaimed_after_kill = true
 
 # ---------------------------------------------------------------------------
