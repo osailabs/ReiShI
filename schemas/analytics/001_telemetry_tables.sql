@@ -26,12 +26,23 @@ CREATE TABLE IF NOT EXISTS step_metrics (
     schedule_phase          VARCHAR NOT NULL DEFAULT 'stable_trunk', -- 'stable_trunk'|'decayed'|'cosine_mid'|'anneal'|'rlvr'
     is_wsd_cooldown         BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Decomposed loss & BPB
+    -- Decomposed loss, NLL & information-theoretic signals
     train_loss              DOUBLE NOT NULL,
     train_bpb               DOUBLE NOT NULL,
     loss_p50                DOUBLE,
     loss_p90                DOUBLE,
     loss_p99                DOUBLE,
+    pred_entropy            DOUBLE,      -- predictive entropy H(p)
+    calibration_gap         DOUBLE,      -- H(p) - NLL (separates confident-wrong vs uncertain-underfit)
+    decision_tok_nll        DOUBLE,      -- NLL on high-entropy "forking" reasoning/identifier tokens
+    boilerplate_tok_nll     DOUBLE,      -- NLL on low-entropy deterministic continuation tokens
+    icl_context_slope       DOUBLE,      -- d(NLL) / d(log(pos)) within context (in-context learning rate)
+    top1_acc                DOUBLE,
+    top5_acc                DOUBLE,
+    true_tok_mrr            DOUBLE,      -- mean reciprocal rank of ground-truth token
+    logit_z_loss            DOUBLE,      -- LogSumExp^2 logit drift indicator
+    excess_rho_loss         DOUBLE,      -- current NLL - small reference model irreducible NLL (learnability)
+    memorization_canary_nll DOUBLE,      -- NLL on controlled repeated canary strings vs fresh text
     val_bpb_overall         DOUBLE,
     val_bpb_by_domain       JSON,        -- {"code": 0.351, "math": 0.412, "web": 0.618}
     loss_by_pos_bucket      JSON,        -- {"0-128": 2.1, "128-1k": 1.8, "1k-8k": 1.65, "8k-32k": 1.61}
@@ -45,10 +56,12 @@ CREATE TABLE IF NOT EXISTS step_metrics (
     fp8_overflow_count      INTEGER DEFAULT 0,
     nan_inf_count           INTEGER DEFAULT 0,
 
-    -- Efficiency summary at step
+    -- Efficiency, compilation tax & energy at step
     tokens_per_sec_per_gpu  DOUBLE,
     mfu                     DOUBLE,
     hfu                     DOUBLE,
+    jit_compile_sec         DOUBLE DEFAULT 0.0, -- XLA / Triton compilation time incurred on this step
+    joules_per_token        DOUBLE,      -- gpu_power_w / tokens_per_sec_per_gpu
 
     -- Live Archive-as-Baseline comparison (phase-matched in-flight!)
     frontier_ref_bpb        DOUBLE,
@@ -75,6 +88,15 @@ CREATE TABLE IF NOT EXISTS layer_metrics (
     max_attn_logit          DOUBLE,           -- attention entropy-collapse indicator
     dead_unit_frac          DOUBLE,           -- dead neurons or unrouted experts
     repr_rank_proxy         DOUBLE,           -- effective representation rank / collapse check
+    residual_branch_ratio   DOUBLE,           -- ||branch(x)|| / ||x|| (exposes dead/bypassed blocks)
+    layer_delta_cos_sim     DOUBLE,           -- cos(h_l, h_{l-1}) across depth
+    attn_sink_mass          DOUBLE,           -- fraction of attention mass on BOS/sink tokens
+    attn_head_entropy       DOUBLE,           -- mean attention entropy across heads
+    mean_attended_dist      DOUBLE,           -- mean attended token distance (attention redesign audit)
+    router_flip_rate        DOUBLE,           -- % of tokens switching MoE expert since last checkpoint
+    loop_pass_idx           INTEGER,          -- loop iteration r=0..R-1 for looped-depth trunks (SeedV0Model)
+    loop_residual_delta     DOUBLE,           -- ||h^(r+1) - h^(r)|| / ||h^(r)||
+    loop_exit_nll           DOUBLE,           -- early-exit NLL at loop pass r
     adam_v_mean             DOUBLE,
     grad_cos_sim            DOUBLE
 );
@@ -215,17 +237,23 @@ CREATE TABLE IF NOT EXISTS resource_profiles (
     hardware_sku            VARCHAR NOT NULL,
     rank                    INTEGER NOT NULL,
 
-    -- Compute saturation
+    -- Compute & accelerator matrix saturation
     gpu_sm_util_pct         DOUBLE,
     tensor_core_util_pct    DOUBLE,
+    accel_matrix_util_pct   DOUBLE,           -- unified Tensor Core / TPU MXU / Tenstorrent Tensix %
     mfu                     DOUBLE,
     compile_graph_breaks    INTEGER DEFAULT 0,
 
-    -- Memory & roofline
+    -- Memory hierarchy & bus bandwidth (GB/s)
     hbm_alloc_gb            DOUBLE,
     hbm_reserved_gb         DOUBLE,
     hbm_frag_ratio          DOUBLE,
     hbm_bw_util_pct         DOUBLE,
+    hbm_read_gbps           DOUBLE,           -- achieved HBM read GB/s
+    hbm_write_gbps          DOUBLE,           -- achieved HBM write GB/s
+    l2_hit_rate_pct         DOUBLE,           -- L2 cache hit rate (kernel optimization signal)
+    pcie_h2d_gbps           DOUBLE,           -- Host->Device PCIe GB/s (critical for MoE/opt offload)
+    pcie_d2h_gbps           DOUBLE,           -- Device->Host PCIe GB/s
     roofline_regime         VARCHAR,          -- 'compute' | 'memory' | 'comm' | 'io'
 
     -- Step-time decomposition (ms)
@@ -237,16 +265,32 @@ CREATE TABLE IF NOT EXISTS resource_profiles (
     dataloader_stall_ms     DOUBLE,
     checkpoint_pause_ms     DOUBLE,
 
-    -- Interconnect & straggler skew
+    -- Interconnect, collective busbw & straggler skew
     nvlink_gbps             DOUBLE,
     ib_gbps                 DOUBLE,
+    accel_fabric_gbps       DOUBLE,           -- TPU ICI or Tenstorrent NoC/Ethernet achieved GB/s
+    comm_algbw_gbps         DOUBLE,           -- collective algorithmic bandwidth
+    comm_busbw_gbps         DOUBLE,           -- collective effective bus bandwidth
+    comm_op_breakdown_json  JSON,             -- {"AllReduce": {"busbw": ...}, "AllToAll": {"busbw": ...}}
+    comm_hidden_overlap_frac DOUBLE,          -- fraction of collective time hidden behind compute
     straggler_skew_ms       DOUBLE,
 
-    -- Host & hardware health
+    -- Storage, dataloader pipeline & WAN/Tailscale bandwidth
+    nvme_read_mbps          DOUBLE,
+    nvme_write_mbps         DOUBLE,
+    page_cache_hit_pct      DOUBLE,
+    dataloader_tok_per_s_per_core DOUBLE,     -- CPU tokenization/decompression throughput per core
+    pipeline_stage_ms_json  JSON,             -- {"fetch_ms": ..., "decompress_ms": ..., "clf_ms": ..., "tok_ms": ..., "pack_ms": ..., "h2d_ms": ...}
+    wan_tailscale_mbps      DOUBLE,           -- S3/HF/Tailscale streaming & checkpoint upload MB/s
+    wan_rtt_ms              DOUBLE,
+
+    -- Host, thermals & energy efficiency
     cpu_util_pct            DOUBLE,
     host_ram_gb             DOUBLE,
     gpu_temp_c              DOUBLE,
     gpu_power_w             DOUBLE,
+    tflops_per_watt         DOUBLE,
+    tok_per_sec_per_watt    DOUBLE,
     clock_throttled         BOOLEAN DEFAULT FALSE,
     ecc_xid_count           INTEGER DEFAULT 0,
     hardware_validity_flag  VARCHAR NOT NULL DEFAULT 'clean' -- 'clean'|'degraded_throttled'|'degraded_straggler'|'degraded_io_contention'
@@ -323,7 +367,50 @@ CREATE TABLE IF NOT EXISTS corpus_windows (
 );
 
 -- ---------------------------------------------------------------------------
--- 9. Analytical Views (Powering Centerpiece Charts & MCP Layer 1/2 Queries)
+-- 9. Inference, Serving & Post-Training Quantization (PTQ) Sensitivity Benchmarks
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS inference_benchmarks (
+    run_id                  VARCHAR NOT NULL,
+    step                    BIGINT NOT NULL,
+    ts                      TIMESTAMPTZ NOT NULL,
+    hardware_sku            VARCHAR NOT NULL,
+    serving_engine          VARCHAR NOT NULL, -- 'vllm'|'sglang'|'llama_cpp'|'jax_native'|'tt_metal'
+    batch_size              INTEGER NOT NULL,
+    context_len             INTEGER NOT NULL,
+    prefill_ttft_ms         DOUBLE,           -- time to first token
+    decode_tpot_ms          DOUBLE,           -- time per output token
+    decode_tok_per_s        DOUBLE,
+    prefill_arith_intensity DOUBLE,           -- FLOPs / Byte
+    decode_arith_intensity  DOUBLE,           -- FLOPs / Byte
+    kv_cache_gb             DOUBLE,
+    -- Post-Training Quantization (PTQ) sensitivity relative to native checkpoint
+    ptq_format              VARCHAR NOT NULL DEFAULT 'native', -- 'native'|'fp8'|'int8'|'nvfp4'|'int4_awq'
+    ptq_eval_suite_id       VARCHAR,
+    ptq_bpb_delta           DOUBLE,           -- +delta BPB degradation from quantizing weights/KV
+    ptq_nll_delta           DOUBLE
+);
+
+-- ---------------------------------------------------------------------------
+-- 10. Cluster Goodput & Stranded-Time Accounting
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS cluster_goodput_windows (
+    window_start            TIMESTAMPTZ NOT NULL,
+    window_end              TIMESTAMPTZ NOT NULL,
+    node_id                 VARCHAR NOT NULL,
+    hardware_sku            VARCHAR NOT NULL,
+    useful_train_frac       DOUBLE NOT NULL,  -- fraction of wall-clock in useful training steps
+    jit_compile_frac        DOUBLE NOT NULL DEFAULT 0.0,
+    checkpoint_frac         DOUBLE NOT NULL DEFAULT 0.0,
+    eval_frac               DOUBLE NOT NULL DEFAULT 0.0,
+    idle_queue_frac         DOUBLE NOT NULL DEFAULT 0.0,
+    pruned_failed_frac      DOUBLE NOT NULL DEFAULT 0.0,
+    effective_goodput_pct   DOUBLE NOT NULL
+);
+
+-- ---------------------------------------------------------------------------
+-- 11. Analytical Views (Powering Centerpiece Charts & MCP Layer 1/2 Queries)
 -- ---------------------------------------------------------------------------
 
 CREATE OR REPLACE VIEW v_frontier_bpb_vs_flops AS
@@ -387,6 +474,16 @@ SELECT
     AVG(mfu) AS avg_mfu,
     MAX(hbm_alloc_gb) AS peak_hbm_alloc_gb,
     AVG(hbm_frag_ratio) AS avg_hbm_frag_ratio,
+    AVG(hbm_read_gbps + hbm_write_gbps) AS avg_hbm_total_gbps,
+    AVG(l2_hit_rate_pct) AS avg_l2_hit_rate_pct,
+    AVG(pcie_h2d_gbps) AS avg_pcie_h2d_gbps,
+    AVG(comm_busbw_gbps) AS avg_comm_busbw_gbps,
+    AVG(comm_hidden_overlap_frac) AS avg_comm_overlap_frac,
+    AVG(nvme_read_mbps) AS avg_nvme_read_mbps,
+    AVG(wan_tailscale_mbps) AS avg_wan_mbps,
+    AVG(dataloader_tok_per_s_per_core) AS avg_dl_tok_s_per_core,
+    AVG(tflops_per_watt) AS avg_tflops_per_watt,
+    AVG(tok_per_sec_per_watt) AS avg_tok_s_per_watt,
     AVG(step_time_ms) AS avg_step_time_ms,
     AVG(comm_wait_ms / NULLIF(step_time_ms, 0)) AS comm_wait_frac,
     AVG(dataloader_stall_ms / NULLIF(step_time_ms, 0)) AS dataloader_stall_frac,
@@ -398,6 +495,42 @@ SELECT
     SUM(compile_graph_breaks) AS total_compile_breaks
 FROM resource_profiles
 GROUP BY run_id;
+
+CREATE OR REPLACE VIEW v_nll_information_profile AS
+SELECT
+    run_id,
+    step,
+    direct_flops,
+    train_bpb,
+    val_bpb_overall,
+    pred_entropy,
+    calibration_gap,
+    decision_tok_nll,
+    boilerplate_tok_nll,
+    icl_context_slope,
+    top1_acc,
+    true_tok_mrr,
+    logit_z_loss,
+    excess_rho_loss,
+    memorization_canary_nll,
+    joules_per_token
+FROM step_metrics;
+
+CREATE OR REPLACE VIEW v_inference_ptq_summary AS
+SELECT
+    run_id,
+    hardware_sku,
+    serving_engine,
+    context_len,
+    ptq_format,
+    AVG(prefill_ttft_ms) AS avg_ttft_ms,
+    AVG(decode_tpot_ms) AS avg_tpot_ms,
+    AVG(decode_tok_per_s) AS avg_decode_tok_s,
+    AVG(decode_arith_intensity) AS avg_decode_arith_intensity,
+    MAX(kv_cache_gb) AS max_kv_cache_gb,
+    AVG(ptq_bpb_delta) AS avg_ptq_bpb_delta
+FROM inference_benchmarks
+GROUP BY run_id, hardware_sku, serving_engine, context_len, ptq_format;
 
 CREATE OR REPLACE VIEW v_precision_health_summary AS
 SELECT

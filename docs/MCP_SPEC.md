@@ -212,7 +212,10 @@ Server-side visual renderer giving multimodal operator models **exact visual par
 Multi-run alignment against the archived frontier surface (or explicit run IDs) on switchable X-axes (`direct_flops`, `all_in_flops`, `wallclock`, `tokens`, `step`), enforcing `schedule_phase` fairness and returning aligned delta tables, curve fits, and cross-scale multiplier trends.
 
 #### `inspect_resource_profile`
-Time-series hardware & cluster profile breakdown (`run_id`, `window: "full" | "last_15m" | "step_range"`, `step_start?`, `step_end?`, `group_by?: "step" | "node" | "rank"`). Surfaces SM/Tensor Core util, HBM alloc/fragmentation, roofline regime, step-time decomposition, p95 straggler skew, `hardware_validity_flag`, throttling, and `torch.compile` breaks.
+Time-series hardware, full-stack bandwidth & cluster goodput breakdown (`run_id`, `window: "full" | "last_15m" | "step_range"`, `step_start?`, `step_end?`, `group_by?: "step" | "node" | "rank"`). Surfaces SM/Tensor Core/MXU/Tensix util, HBM read/write GB/s, L2 hit %, PCIe H2D/D2H GB/s (offload), collective `algbw`/`busbw` & compute-comm overlap %, NVMe/page-cache/dataloader stage breakdown, Tailscale/WAN MB/s, p95 straggler skew, `tflops_per_watt`/`joules_per_token`, `hardware_validity_flag`, and cluster goodput %.
+
+#### `inspect_inference_ptq`
+Returns serving throughput & Post-Training Quantization sensitivity (`run_id`, `serving_engine?`, `context_len?`): prefill TTFT, decode TPOT & tok/s, arithmetic intensity (FLOPs/Byte), KV-cache GB, and `ptq_bpb_delta` / `ptq_nll_delta` across `FP8`, `INT8`, `NVFP4`, and `INT4`.
 
 #### `inspect_kernel_benchmark`
 Returns `T0_kernel_bench` microbenchmark & numerical equivalence results for custom Triton/CUDA/CuTe kernels (`run_id`, `kernel_name?`): fwd/bwd latency $\mu\text{s}$, speedup vs. baseline, achieved TFLOP/s & HBM GB/s, `% roofline`, occupancy, register spills, VRAM saved, FP32-ref fwd/bwd errors, and `compute-sanitizer` status.
@@ -258,7 +261,7 @@ Archive-as-Baseline decision engine for a running or completed run.
 ### Layer 3 — Unlimited Analytical Escape Hatch
 
 #### `query_metrics_sql`
-Executes read-only in-memory DuckDB SQL over Parquet-backed `step_metrics`, `layer_metrics`, `weight_spectrum_metrics`, `optimizer_metrics`, `precision_metrics`, `kernel_benchmarks`, `resource_profiles`, `loss_anomalies`, `eval_results`, `corpus_windows`, and views (`v_frontier_bpb_vs_flops`, `v_monorepo_progression`, `v_run_resource_summary`, `v_precision_health_summary`, `v_weight_grokking_signals`, `v_optimizer_efficiency_summary`).
+Executes read-only in-memory DuckDB SQL over Parquet-backed `step_metrics`, `layer_metrics`, `weight_spectrum_metrics`, `optimizer_metrics`, `precision_metrics`, `kernel_benchmarks`, `resource_profiles`, `loss_anomalies`, `eval_results`, `corpus_windows`, `inference_benchmarks`, `cluster_goodput_windows`, and views (`v_frontier_bpb_vs_flops`, `v_monorepo_progression`, `v_run_resource_summary`, `v_precision_health_summary`, `v_weight_grokking_signals`, `v_optimizer_efficiency_summary`, `v_nll_information_profile`, `v_inference_ptq_summary`).
 * **Inputs:** `{ "sql": "SELECT ...", "limit"?: 200 }`
 * **Outputs:** `{ "columns": [...], "rows": [...], "truncated": false, "elapsed_ms": 42 }`
 

@@ -46,9 +46,9 @@
 - [ ] User-facing front end to audit, filter, annotate, and override archive entries & engineering incidents
 
 ## 3. Training & Optimization Telemetry (`packages/sdk`)
-- [ ] Decomposed loss: train vs. per-domain val loss, token-position buckets, tail percentiles (p50/p90/p99), and auxiliary/MoE losses (router entropy, load balance, dropped tokens, MTP)
+- [ ] **Decomposed NLL & information-theoretic signals:** train vs. per-domain val loss/BPB, token-position buckets, tail percentiles (p50/p90/p99), predictive entropy $H(p)$ & calibration gap ($H(p)-\text{NLL}$), decision-token vs. boilerplate NLL, in-context learning slope ($\partial \text{NLL}/\partial\log\text{pos}$), top-1/top-5 acc & MRR, logit `z-loss`, excess RHO/learnability loss, memorization canary NLL, and auxiliary/MoE/MTP losses
 - [ ] Loss spike detector: count, magnitude, recovery steps, step/batch ID, and cause attribution (data vs. optimizer/numerics)
-- [ ] Layer-wise health: per-component grad norms, clip rate, update-to-weight ratio ($\|\Delta W\| / \|W\|$), weight norms, and optimizer state stats
+- [ ] Layer-wise, attention, MoE & looped-depth internals: per-component grad norms, clip rate, update-to-weight ratio ($\|\Delta W\| / \|W\|$), weight norms, residual-to-branch norm ratio, layer-to-layer cosine/CKA, attention sink mass / head entropy / mean attended distance, MoE router flip rate, and looped-depth per-pass residual delta & early-exit NLL (`SeedV0Model` `R=4`)
 - [ ] Activation & attention stability: activation outliers, `max_attn_logit`, dead neurons/experts, representation collapse indicators
 - [ ] **Deep optimizer research telemetry (`optimizer_metrics`):** per-param-group (`2d_hidden|attn_qkv|mlp|embed|lm_head|norm_1d|router`) `rms_update_norm`, `update_effective_rank`, `grad_update_cos_sim`, `momentum_sign_agreement`, continuous Gradient Noise Scale ($B_{\text{crit}}$) & `batch_to_gns_ratio`, preconditioner condition spread, Newton-Schulz `ortho_residual_err`, `opt_step_ms`, `opt_vram_gb`, `optimizer_state_bytes_per_param`, and `opt_flops_per_step`
 - [ ] **Weight-space spectral, trajectory & Grokking Radar telemetry (`weight_spectrum_metrics`):** 1-to-1 superset of `model1-recipe`'s 20 width-/permutation-invariant features (`GROKKING_RADAR_SPEC.md`: norm/velocity/$\Delta^2\|W\|_F$, $\sigma_1$, $\text{srank}$/$\Delta\text{srank}$, spectral gaps/entropy, ESD $\alpha$, kurtosis/sparsity, $g_{\text{slow}}/g_{\text{fast}}$, $\cos(W, g)$, adjacent-layer subspace alignment, specialization entropy) + SAM sharpness & compressed rank-$r$ SVD/delta snapshots (`weight_delta_uri`)
@@ -56,11 +56,11 @@
 - [ ] **Custom compute kernel parity & microbench harness (`T0_kernel_bench` / `kernel_benchmarks`):** hooks directly into `model1.kernels.parity.assert_parity` (`cuda`, `triton`, `pallas`, `tt_metal`) vs. `packages/kernels/src/model1/kernels/reference/` + `compute-sanitizer` bounds check + latency/TFLOPs/HBM roofline %, occupancy, register spills, and VRAM delta
 
 ## 4. Continuous System Resource Profiling (`packages/sdk` + Runner Sidecar)
-- [ ] Live step-aligned compute profile: GPU SM util, Tensor Core occupancy, MFU/HFU, kernel gaps, `torch.compile` graph breaks/recompiles
-- [ ] Continuous memory profile: HBM allocated vs. reserved, fragmentation, activation peak, roofline classification (compute- vs. memory-bound)
-- [ ] Distributed & interconnect profile: NVLink/PCIe/IB throughput, collective wait times (`AllReduce`/`AllGather`/`AllToAll`), and straggler rank delta
-- [ ] Host & I/O profile: CPU/RAM pressure, dataloader queue depth/stall ms, storage read throughput, checkpoint pause latency
-- [ ] Hardware health, validity tagging & live capacity feed: temps, power/clock throttling, ECC/XID errors, `hardware_validity_flag` (`clean | degraded_*` so hardware glitches never falsely refute algorithmic `M_FLOP` wins), free GPUs, and free node disk GB
+- [ ] Live step-aligned compute & compilation profile: GPU SM / Tensor Core / TPU MXU / Tenstorrent Tensix util, MFU/HFU, kernel gaps, `jit_compile_sec`, `torch.compile` graph breaks/recompiles
+- [ ] **Full-stack memory & bus bandwidth profile:** HBM alloc/reserved/frag + achieved `hbm_read_gbps`/`hbm_write_gbps`, L2 cache hit %, PCIe `H2D`/`D2H` GB/s (critical for MoE/optimizer offload), roofline classification (`compute | memory | comm | io`)
+- [ ] **Distributed & fabric bandwidth profile:** NVLink / IB / TPU ICI / Tenstorrent NoC GB/s, per-op collective `algbw` & `busbw` (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`), compute-comm overlap % (`comm_hidden_overlap_frac`), and straggler rank delta
+- [ ] **Storage, dataloader pipeline & WAN/Tailscale bandwidth:** NVMe read/write MB/s, page-cache hit %, CPU tokenization/decompression `tok/s/core`, per-stage pipeline latency (`fetch → decompress → classifier → tokenize → pack → h2d`), checkpoint pause latency, and Tailscale/S3/HF Hub streaming MB/s & RTT
+- [ ] **Hardware health, energy & cluster goodput (`cluster_goodput_windows`):** temps, power/clock throttling, ECC/XID errors, `hardware_validity_flag`, energy efficiency (`joules_per_token`, `tflops_per_watt`, `tok_per_sec_per_watt`), true cluster goodput % (training vs. JIT/checkpoint/eval/idle/failed), free GPUs, and free disk GB
 
 ## 5. Scaling, Compute-Multiplier & Decision Engine (North Star Core)
 - [x] Canonical FLOP & Compute-Multiplier mathematical specification ([docs/FLOP_AND_MULTIPLIER_SPEC.md](./FLOP_AND_MULTIPLIER_SPEC.md))
@@ -99,6 +99,7 @@
 - [ ] Cheap synthetic capability micro-probes (induction, associative recall, state tracking, arithmetic, long-context NIAH/RULER)
 - [ ] **Archive-pooled empirical noise model** (heteroscedastic variance by scale, domain, and step learned across past runs + bootstrap CIs — avoids routine multi-seed overhead)
 - [ ] Train/eval contamination & n-gram overlap checker
+- [ ] **Inference, serving & PTQ sensitivity benchmarks (`inference_benchmarks`):** prefill TTFT, decode TPOT & tok/s, arithmetic intensity (FLOPs/Byte), KV-cache GB across batch sizes & context lengths (`4k–128k`), plus Post-Training Quantization BPB/NLL drop (`FP8`, `INT8`, `NVFP4`, `INT4`)
 - [ ] **Sealed holdout eval suite** (`sealed_audit` schema, DB-role-isolated from MCP) surfaced only on human dashboard & watchdog
 
 ## 8. Corpus Analytics & Data Feedback (`packages/corpus`)
