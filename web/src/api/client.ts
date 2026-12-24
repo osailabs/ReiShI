@@ -53,6 +53,12 @@ import type {
   FrontierXAxis,
   GraduationPrRequest,
   GraduationPrResponse,
+  HarnessGateObservationRequest,
+  HarnessGraftResponse,
+  HarnessProposeRequest,
+  HarnessProposeResponse,
+  HarnessReplayResponse,
+  HarnessStateResponse,
   HeadroomOverviewResponse,
   HealthResponse,
   IdeaInboxResponse,
@@ -71,6 +77,7 @@ import type {
   LightningStudioItem,
   LightningStudioListResponse,
   LiteraturePresetsResponse,
+  LookaheadBudgetResponse,
   MonorepoViewResponse,
   NotebookDetail,
   NotebookExecuteResult,
@@ -86,6 +93,8 @@ import type {
   PaperSynthesizeRequest,
   PriorArtCheckRequest,
   PriorArtCheckResponse,
+  ProtocolFreezeItem,
+  ProtocolVerificationResponse,
   ProvidersResponse,
   RelayBootstrapRequest,
   RelayBootstrapResponse,
@@ -863,4 +872,87 @@ export const reishiApi = {
       `/api/literature/recommendations/${encodeURIComponent(recommendationId)}/dismiss`,
       { method: 'POST' },
     ),
+
+  // Zone-B Self-Improving Harness, Guard, Replay & Protocols
+  getHarnessState: (params: { branchLimit?: number; fresh?: boolean } = {}) =>
+    requestJson<HarnessStateResponse>(
+      `/api/harness/state${qs({ branch_limit: params.branchLimit })}`,
+      {},
+      undefined,
+      { bypassCache: params.fresh },
+    ),
+
+  proposeHarnessEdit: (body: HarnessProposeRequest) =>
+    requestJson<HarnessProposeResponse>('/api/harness/propose', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  replayHarnessBranch: (
+    branchId: string,
+    body: {
+      observations?: HarnessGateObservationRequest[];
+      primary_gate?: string;
+      min_se_multiple?: number;
+    } = {},
+  ) =>
+    requestJson<HarnessReplayResponse>(
+      `/api/harness/branches/${encodeURIComponent(branchId)}/replay`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  promoteHarnessBranch: (branchId: string, actor = 'human', force = false) =>
+    requestJson<{ version: Record<string, unknown>; branch: Record<string, unknown> }>(
+      `/api/harness/branches/${encodeURIComponent(branchId)}/promote`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ actor, force }),
+      },
+    ),
+
+  rollbackHarness: (targetVersionId: string, reason: string, actor = 'human') =>
+    requestJson<{ version: Record<string, unknown>; branch: Record<string, unknown> }>(
+      '/api/harness/rollback',
+      {
+        method: 'POST',
+        body: JSON.stringify({ target_version_id: targetVersionId, reason, actor }),
+      },
+    ),
+
+  graftHarnessBranches: (branchAId: string, branchBId: string, actor = 'composer') =>
+    requestJson<HarnessGraftResponse>('/api/harness/graft', {
+      method: 'POST',
+      body: JSON.stringify({ branch_a_id: branchAId, branch_b_id: branchBId, actor }),
+    }),
+
+  freezeCampaignProtocol: (campaignId: string, notes = '', createdBy = 'human') =>
+    requestJson<ProtocolFreezeItem>('/api/harness/protocols/freeze', {
+      method: 'POST',
+      body: JSON.stringify({ campaign_id: campaignId, notes, created_by: createdBy }),
+    }),
+
+  verifyCampaignProtocol: (campaignId: string, allowProtocolChange = false) =>
+    requestJson<ProtocolVerificationResponse>('/api/harness/protocols/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        campaign_id: campaignId,
+        allow_protocol_change: allowProtocolChange,
+      }),
+    }),
+
+  checkLookaheadBudget: (body: {
+    candidate_gpu_hours: number;
+    confirmation_runs?: number;
+    eval_gpu_hours_per_run?: number;
+    estimated_api_cost_usd?: number;
+    daily_api_cost_used_usd?: number;
+    requested_arms?: number;
+  }) =>
+    requestJson<LookaheadBudgetResponse>('/api/harness/budget/lookahead', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };

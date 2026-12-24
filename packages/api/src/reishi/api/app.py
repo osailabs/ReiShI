@@ -92,6 +92,11 @@ from reishi.api.schemas import (
     GatewayStatusResponse,
     GraduationPrRequest,
     GraduationPrResponse,
+    HarnessGraftRequest,
+    HarnessPromoteRequest,
+    HarnessProposeRequest,
+    HarnessReplayRequest,
+    HarnessRollbackRequest,
     HeadroomOverviewResponse,
     HealthResponse,
     IdeaCreateRequest,
@@ -124,6 +129,7 @@ from reishi.api.schemas import (
     LiteraturePresetItem,
     LiteraturePresetsResponse,
     LocalHostStats,
+    LookaheadBudgetRequest,
     MetaEfficiencyItem,
     MonorepoPointItem,
     MonorepoViewResponse,
@@ -140,6 +146,8 @@ from reishi.api.schemas import (
     PaperRecommendRequest,
     PaperSynthesizeRequest,
     PriorArtCheckRequest,
+    ProtocolFreezeRequest,
+    ProtocolVerifyRequest,
     ProvidersResponse,
     ProviderStatusItem,
     QueueRecommendationRequest,
@@ -205,6 +213,11 @@ from reishi.corpus.dataset_export import (
 )
 from reishi.corpus.forensics import BadBatchForensicsIndex
 from reishi.orchestrator.approvals import ApprovalKind, ApprovalService, ApprovalStatus
+from reishi.orchestrator.budget_and_reaper import BudgetEnforcer
+from reishi.orchestrator.harness_evolution import (
+    GateMetricObservation,
+    HarnessEvolutionService,
+)
 from reishi.orchestrator.integrity import IntegrityAuditor
 from reishi.orchestrator.integrity_learner import CustomIntegrityRule
 from reishi.orchestrator.literature_recommender import LiteratureRecommender
@@ -216,6 +229,7 @@ from reishi.storage.archive_repo import (
 )
 from reishi.storage.artifacts import create_artifact_store
 from reishi.storage.database import DatabaseManager, DatabaseRole
+from reishi.storage.harness_store import ChangeManifest, GateExpectation, ZoneBHarnessStore
 from reishi.storage.incident_repo import (
     IncidentRepository,
     IncidentResolution,
@@ -742,6 +756,17 @@ def create_app(
             base_dir=base_dir,
         )
     )
+    harness_store = ZoneBHarnessStore(cfg, base_dir=base_dir, artifact_store=artifact_store)
+    harness_service = HarnessEvolutionService(
+        cfg,
+        db,
+        telemetry_reader=reader,
+        base_dir=base_dir,
+        harness_store=harness_store,
+        artifact_store=artifact_store,
+        integrity_auditor=integrity_auditor,
+    )
+    budget_enforcer = BudgetEnforcer(cfg, db)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -784,6 +809,7 @@ def create_app(
     app.state.webhook_notifier = notifier
     app.state.approval_service = approval_service
     app.state.literature_recommender = lit_recommender
+    app.state.harness_service = harness_service
     app.state.response_cache = api_cache
 
     if cache_active:
@@ -3643,6 +3669,210 @@ def create_app(
             ) from exc
         api_cache.invalidate_all()
         return rec
+
+    # -----------------------------------------------------------------------
+    # Zone-B Recursive Self-Improving Harness, Guard, Replay & Protocols
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/harness/state")
+    def get_harness_state_route(
+        branch_limit: Annotated[int, Query(ge=1, le=200)] = 40,
+    ) -> dict[str, Any]:
+        with reader_lock:
+            reader.refresh()
+            return harness_service.get_state(branch_limit=branch_limit)
+
+    @app.get("/api/harness/evidence")
+    def get_harness_evidence_route(
+        max_branches: Annotated[int, Query(ge=1, le=50)] = 12,
+        max_experiments: Annotated[int, Query(ge=1, le=100)] = 20,
+        max_traces: Annotated[int, Query(ge=1, le=200)] = 40,
+    ) -> dict[str, Any]:
+        with reader_lock:
+            reader.refresh()
+            return harness_service.package_allowlisted_evidence(
+                max_branches=max_branches,
+                max_experiments=max_experiments,
+                max_traces=max_traces,
+            ).model_dump(mode="json")
+
+    @app.post("/api/harness/propose")
+    def propose_harness_edit_route(payload: HarnessProposeRequest) -> dict[str, Any]:
+        comp_list = (
+            list(payload.components)
+            if payload.components
+            else sorted(set(payload.file_updates.keys()) | set(payload.deleted_files))
+        )
+        manifest = ChangeManifest(
+            mechanism=payload.mechanism,
+            change=payload.change,
+            components=comp_list or ["memory.md"],
+            expected={
+                gate: GateExpectation(
+                    direction=spec.direction,
+                    size=spec.size,
+                    why=spec.why,
+                )
+                for gate, spec in payload.expected.items()
+            },
+        )
+        try:
+            outcome = harness_service.propose_edit(
+                scope=payload.scope,
+                file_updates=payload.file_updates,
+                deleted_files=payload.deleted_files,
+                change_manifest=manifest,
+                created_by=payload.created_by,
+                parent_version_id=payload.parent_version_id,
+                forbidden_tokens=payload.forbidden_tokens,
+                run_shuffled_audit=payload.run_shuffled_audit,
+            )
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        out = outcome.model_dump(mode="json")
+        if "branch" in out and isinstance(out["branch"], dict):
+            out["branch"].pop("candidate_files", None)
+        return out
+
+    @app.post("/api/harness/branches/{branch_id}/replay")
+    def replay_harness_branch_route(
+        branch_id: str,
+        payload: HarnessReplayRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload if payload is not None else HarnessReplayRequest()
+        obs = [
+            GateMetricObservation(
+                gate=o.gate,
+                incumbent_scores=o.incumbent_scores,
+                candidate_scores=o.candidate_scores,
+                higher_is_better=o.higher_is_better,
+                reliable_pass_threshold=o.reliable_pass_threshold,
+                shadow_twin_scores=o.shadow_twin_scores,
+            )
+            for o in req.observations
+        ]
+        try:
+            verdict, branch = harness_service.replay_candidate(
+                branch_id,
+                observations=obs or None,
+                primary_gate=req.primary_gate,
+                min_se_multiple=req.min_se_multiple,
+            )
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        return {
+            "verdict": verdict.model_dump(mode="json"),
+            "branch": branch.model_dump(mode="json", exclude={"candidate_files"}),
+        }
+
+    @app.post("/api/harness/branches/{branch_id}/promote")
+    def promote_harness_branch_route(
+        branch_id: str,
+        payload: HarnessPromoteRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload if payload is not None else HarnessPromoteRequest()
+        try:
+            version, branch = harness_service.promote_candidate(
+                branch_id,
+                actor=req.actor,
+                force=req.force,
+            )
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        return {
+            "version": version.model_dump(mode="json", exclude={"files"}),
+            "branch": branch.model_dump(mode="json", exclude={"candidate_files"}),
+        }
+
+    @app.post("/api/harness/rollback")
+    def rollback_harness_route(payload: HarnessRollbackRequest) -> dict[str, Any]:
+        try:
+            version, branch = harness_service.rollback(
+                payload.target_version_id,
+                reason=payload.reason,
+                actor=payload.actor,
+            )
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        return {
+            "version": version.model_dump(mode="json", exclude={"files"}),
+            "branch": branch.model_dump(mode="json", exclude={"candidate_files"}),
+        }
+
+    @app.post("/api/harness/graft")
+    def graft_harness_route(payload: HarnessGraftRequest) -> dict[str, Any]:
+        res = harness_service.graft_branches(
+            payload.branch_a_id,
+            payload.branch_b_id,
+            actor=payload.actor,
+        )
+        api_cache.invalidate_all()
+        out = res.model_dump(mode="json")
+        if out.get("branch") and isinstance(out["branch"], dict):
+            out["branch"].pop("candidate_files", None)
+        return out
+
+    @app.post("/api/harness/protocols/freeze")
+    def freeze_protocol_route(payload: ProtocolFreezeRequest) -> dict[str, Any]:
+        try:
+            rec = harness_service.freeze_protocol(
+                payload.campaign_id,
+                extra_files=payload.extra_files,
+                notes=payload.notes,
+                created_by=payload.created_by,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        return rec.model_dump(mode="json")
+
+    @app.post("/api/harness/protocols/verify")
+    def verify_protocol_route(payload: ProtocolVerifyRequest) -> dict[str, Any]:
+        return harness_service.verify_protocol(
+            payload.campaign_id,
+            extra_files=payload.extra_files,
+            allow_protocol_change=payload.allow_protocol_change,
+        ).model_dump(mode="json")
+
+    @app.post("/api/harness/budget/lookahead")
+    def check_lookahead_budget_route(payload: LookaheadBudgetRequest) -> dict[str, Any]:
+        return budget_enforcer.check_lookahead_affordability(
+            candidate_gpu_hours=payload.candidate_gpu_hours,
+            confirmation_runs=payload.confirmation_runs,
+            eval_gpu_hours_per_run=payload.eval_gpu_hours_per_run,
+            estimated_api_cost_usd=payload.estimated_api_cost_usd,
+            daily_api_cost_used_usd=payload.daily_api_cost_used_usd,
+            requested_arms=payload.requested_arms,
+        ).model_dump(mode="json")
 
     # -----------------------------------------------------------------------
     # Optional SPA Static Fallback (registered AFTER all /api/* routes)

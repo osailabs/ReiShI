@@ -46,6 +46,7 @@ from reishi.orchestrator.budget_and_reaper import (
     detect_deadlocked_runs,
     kill_process_tree,
 )
+from reishi.orchestrator.harness_evolution import HarnessEvolutionService
 from reishi.orchestrator.integrity import ArchiveIntegrityReport, IntegrityAuditor
 from reishi.orchestrator.multi_agent import (
     MultiAgentOrchestrator,
@@ -139,6 +140,7 @@ class DaemonTickReport(BaseModel):
     operator_evals_recorded: int = Field(default=0, ge=0)
     ideas_reranked_count: int = Field(default=0, ge=0)
     outcome_calibrations_recorded: int = Field(default=0, ge=0)
+    protocol_drift_alerts: list[str] = Field(default_factory=list)
     webhooks_sent: int = Field(default=0, ge=0)
     errors: list[str] = Field(default_factory=list)
 
@@ -202,6 +204,8 @@ class ReishiDaemon:
         enable_meta_scoring: bool = True,
         enable_surrogate_ranking: bool = True,
         enable_outcome_calibration: bool = True,
+        protocol_campaign_id: str | None = None,
+        allow_protocol_change: bool = False,
     ) -> None:
         self._cfg = cfg
         self._base_dir = base_dir
@@ -249,6 +253,9 @@ class ReishiDaemon:
         self._enable_meta_scoring = enable_meta_scoring
         self._enable_surrogate_ranking = enable_surrogate_ranking
         self._enable_outcome_calibration = enable_outcome_calibration
+        self._protocol_campaign_id = protocol_campaign_id
+        self._allow_protocol_change = allow_protocol_change
+        self._harness_service: HarnessEvolutionService | None = None
         self._archive = ArchiveRepository(self._db)
         self._stop_event = threading.Event()
         self._pruned_run_ids: set[str] = set()
@@ -1693,6 +1700,7 @@ class ReishiDaemon:
         operator_evals_recorded = 0
         ideas_reranked_count = 0
         outcome_calibrations_recorded = 0
+        protocol_drift_alerts: list[str] = []
         webhooks_counter = [0]
         errors: list[str] = []
 
@@ -1768,10 +1776,32 @@ class ReishiDaemon:
                 errors.append(f"surrogate_idea_ranking: {exc}")
 
         if self._enable_autopilot:
-            try:
-                autopilot_cycle = self._run_autopilot_cycle()
-            except Exception as exc:
-                errors.append(f"autopilot_cycle: {exc}")
+            protocol_ok = True
+            if self._protocol_campaign_id:
+                try:
+                    if self._harness_service is None:
+                        self._harness_service = HarnessEvolutionService(
+                            self._cfg,
+                            self._db,
+                            telemetry_reader=self._telemetry_reader,
+                            base_dir=self._effective_integrity_base_dir(),
+                            artifact_store=self._artifact_store,
+                        )
+                    pver = self._harness_service.verify_protocol(
+                        self._protocol_campaign_id,
+                        allow_protocol_change=self._allow_protocol_change,
+                    )
+                    if pver.exists and not pver.matched:
+                        protocol_ok = False
+                        protocol_drift_alerts.append(pver.detail)
+                        alerts.append(pver.detail)
+                except Exception as exc:
+                    errors.append(f"protocol_verify: {exc}")
+            if protocol_ok:
+                try:
+                    autopilot_cycle = self._run_autopilot_cycle()
+                except Exception as exc:
+                    errors.append(f"autopilot_cycle: {exc}")
 
         if self._auto_advance_sweeps_enabled:
             try:
@@ -1852,6 +1882,7 @@ class ReishiDaemon:
             operator_evals_recorded=operator_evals_recorded,
             ideas_reranked_count=ideas_reranked_count,
             outcome_calibrations_recorded=outcome_calibrations_recorded,
+            protocol_drift_alerts=protocol_drift_alerts,
             webhooks_sent=webhooks_counter[0],
             errors=errors,
         )

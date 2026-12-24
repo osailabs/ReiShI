@@ -843,6 +843,8 @@ class DatasetExportSummaryResponse(_ApiModel):
     integrity_feedback_count: int = 0
     academic_papers_count: int = 0
     paper_recommendations_count: int = 0
+    harness_branches_count: int = 0
+    harness_credit_outcomes_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
@@ -1604,3 +1606,82 @@ class PaperRecommendationListResponse(_ApiModel):
 
 class QueueRecommendationRequest(_ApiModel):
     priority_override: int | None = Field(default=None, ge=1, le=100)
+
+
+# ---------------------------------------------------------------------------
+# Zone-B Recursive Self-Improving Harness, Guard, Replay & Protocols
+# ---------------------------------------------------------------------------
+
+
+class HarnessGateExpectationRequest(_ApiModel):
+    direction: Literal["raise", "keep", "lower"]
+    size: str = Field(min_length=1, max_length=120)
+    why: str = Field(min_length=3, max_length=600)
+
+
+class HarnessProposeRequest(_ApiModel):
+    scope: Literal["planning", "integrity", "modeling", "literature", "all"] = "planning"
+    file_updates: dict[str, str] = Field(default_factory=dict)
+    deleted_files: list[str] = Field(default_factory=list)
+    mechanism: str = Field(min_length=8, max_length=1200)
+    change: str = Field(min_length=5, max_length=1200)
+    components: list[str] | None = None
+    expected: dict[str, HarnessGateExpectationRequest] = Field(min_length=1)
+    created_by: str = "human"
+    parent_version_id: str | None = None
+    forbidden_tokens: list[str] = Field(default_factory=list)
+    run_shuffled_audit: bool = True
+
+
+class HarnessGateObservationRequest(_ApiModel):
+    gate: str = Field(min_length=1)
+    incumbent_scores: list[float] = Field(min_length=1)
+    candidate_scores: list[float] = Field(min_length=1)
+    higher_is_better: bool = True
+    reliable_pass_threshold: float | None = None
+    shadow_twin_scores: list[float] | None = None
+
+
+class HarnessReplayRequest(_ApiModel):
+    observations: list[HarnessGateObservationRequest] = Field(default_factory=list)
+    primary_gate: str | None = None
+    min_se_multiple: float = Field(default=1.0, gt=0.0)
+
+
+class HarnessPromoteRequest(_ApiModel):
+    actor: str = "human"
+    force: bool = False
+
+
+class HarnessRollbackRequest(_ApiModel):
+    target_version_id: str = Field(min_length=1)
+    reason: str = Field(min_length=3)
+    actor: str = "human"
+
+
+class HarnessGraftRequest(_ApiModel):
+    branch_a_id: str = Field(min_length=1)
+    branch_b_id: str = Field(min_length=1)
+    actor: str = "composer"
+
+
+class ProtocolFreezeRequest(_ApiModel):
+    campaign_id: str = Field(min_length=1)
+    extra_files: list[str] = Field(default_factory=list)
+    notes: str = ""
+    created_by: str = "human"
+
+
+class ProtocolVerifyRequest(_ApiModel):
+    campaign_id: str = Field(min_length=1)
+    extra_files: list[str] = Field(default_factory=list)
+    allow_protocol_change: bool = False
+
+
+class LookaheadBudgetRequest(_ApiModel):
+    candidate_gpu_hours: float = Field(ge=0.0)
+    confirmation_runs: int = Field(default=1, ge=0)
+    eval_gpu_hours_per_run: float = Field(default=0.0, ge=0.0)
+    estimated_api_cost_usd: float = Field(default=0.0, ge=0.0)
+    daily_api_cost_used_usd: float = Field(default=0.0, ge=0.0)
+    requested_arms: int = Field(default=1, ge=1)

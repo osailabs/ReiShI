@@ -21,6 +21,7 @@ from reishi.mcp.tools import ReishiMcpService
 from reishi.orchestrator.approvals import ApprovalDecision, ApprovalKind, ApprovalStatus
 from reishi.orchestrator.integrity import FeedbackVerdict
 from reishi.orchestrator.integrity_learner import CustomRuleOperator, CustomRuleTarget
+from reishi.storage.harness_store import HarnessScope
 from reishi.storage.incident_repo import ErrorPhase, IncidentSeverity
 from reishi.storage.mcp_traces import McpTraceLogger
 from reishi.storage.run_evidence import RunTable
@@ -2142,6 +2143,216 @@ def create_mcp_server(
                 severity=severity,
                 metadata=metadata,
                 force=force,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Zone-B Recursive Self-Improving Harness, Guard, Replay & Protocols
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        description=(
+            "Inspect the active Zone-B self-improving research harness (h0 -> k1 -> k2...), "
+            "scoped editable files, binding bottleneck diagnosis, candidate branches, "
+            "CHANGE.json credit calibration accuracy, and frozen campaign protocols."
+        )
+    )
+    def get_harness_state(branch_limit: int = 30) -> list[types.TextContent]:
+        return _text_block(svc.get_harness_state(branch_limit=branch_limit))
+
+    @server.tool(
+        description=(
+            "Export a curated allowlisted non-sealed evidence bundle (active harness files, "
+            "branch diffs/rejections, bottleneck diagnosis, integrity summary, archive outcomes, "
+            "and MCP trace stats; strictly excludes sealed_audit and secrets) for a self-improvement session."
+        )
+    )
+    def package_harness_evidence(
+        max_branches: int = 12,
+        max_experiments: int = 20,
+        max_traces: int = 40,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.package_harness_evidence(
+                max_branches=max_branches,
+                max_experiments=max_experiments,
+                max_traces=max_traces,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Stage a scoped Zone-B harness edit with a mandatory machine-checked CHANGE.json manifest. "
+            "Auto-reverts out-of-scope edits, blocks duplicate digests, runs the Static Harness Guard "
+            "(emitting GUARD.md on violation), and runs the ID-invariance + Shuffled-Target Leakage Audit "
+            "on any modified scripts/*.py."
+        )
+    )
+    def propose_harness_edit(
+        idempotency_key: str,
+        scope: HarnessScope,
+        file_updates: dict[str, str],
+        mechanism: str,
+        change: str,
+        expected: dict[str, dict[str, Any]],
+        components: list[str] | None = None,
+        deleted_files: list[str] | None = None,
+        created_by: str = "agent",
+        parent_version_id: str | None = None,
+        forbidden_tokens: list[str] | None = None,
+        run_shuffled_audit: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.propose_harness_edit(
+                idempotency_key=idempotency_key,
+                scope=scope,
+                file_updates=file_updates,
+                mechanism=mechanism,
+                change=change,
+                expected=expected,
+                components=components,
+                deleted_files=deleted_files,
+                created_by=created_by,
+                parent_version_id=parent_version_id,
+                forbidden_tokens=forbidden_tokens,
+                run_shuffled_audit=run_shuffled_audit,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Evaluate a staged Zone-B candidate branch via paired offline archive replay with "
+            "> 1 SE pooled-variance statistical gating, zero reliable-gate regression enforcement, "
+            "optional shadow-twin comparison, and CHANGE.json predicted-vs-observed credit scoring."
+        )
+    )
+    def replay_harness_candidate(
+        idempotency_key: str,
+        branch_id: str,
+        observations: list[dict[str, Any]] | None = None,
+        primary_gate: str | None = None,
+        min_se_multiple: float = 1.0,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.replay_harness_candidate(
+                idempotency_key=idempotency_key,
+                branch_id=branch_id,
+                observations=observations,
+                primary_gate=primary_gate,
+                min_se_multiple=min_se_multiple,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Atomically promote a verified Zone-B candidate branch (must pass Static Guard, "
+            "Shuffled-Target Audit, and > 1 SE Paired Replay) to active version k{N} and "
+            "register a linked OperatorVersion."
+        )
+    )
+    def promote_harness_branch(
+        idempotency_key: str,
+        branch_id: str,
+        actor: str = "agent",
+        force: bool = False,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.promote_harness_branch(
+                idempotency_key=idempotency_key,
+                branch_id=branch_id,
+                actor=actor,
+                force=force,
+            )
+        )
+
+    @server.tool(
+        description="Atomically roll back the active Zone-B harness to a previous snapshot (e.g., h0 or k1)."
+    )
+    def rollback_harness_version(
+        idempotency_key: str,
+        target_version_id: str,
+        reason: str,
+        actor: str = "agent",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.rollback_harness_version(
+                idempotency_key=idempotency_key,
+                target_version_id=target_version_id,
+                reason=reason,
+                actor=actor,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Deterministically graft two complementary, non-conflicting Zone-B candidate branches "
+            "built on the same parent version into a combined candidate ready for paired replay."
+        )
+    )
+    def graft_harness_branches(
+        idempotency_key: str,
+        branch_a_id: str,
+        branch_b_id: str,
+        actor: str = "composer",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.graft_harness_branches(
+                idempotency_key=idempotency_key,
+                branch_a_id=branch_a_id,
+                branch_b_id=branch_b_id,
+                actor=actor,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Freeze or verify a campaign protocol.json SHA-256 digest covering active Zone-B harness, "
+            "config, eval/scaling/RSI settings, and optional extra files to prevent silent mid-study drift."
+        )
+    )
+    def freeze_campaign_protocol(
+        idempotency_key: str,
+        campaign_id: str,
+        action: Literal["freeze", "verify"] = "freeze",
+        extra_files: list[str] | None = None,
+        notes: str = "",
+        allow_protocol_change: bool = False,
+        created_by: str = "agent",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.freeze_campaign_protocol(
+                idempotency_key=idempotency_key,
+                campaign_id=campaign_id,
+                action=action,
+                extra_files=extra_files,
+                notes=notes,
+                allow_protocol_change=allow_protocol_change,
+                created_by=created_by,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Worst-case lookahead affordability check before starting a new recursive step: "
+            "verifies remaining GPU-hours and daily API USD budget cover candidate + confirmation + eval runs."
+        )
+    )
+    def check_lookahead_budget(
+        candidate_gpu_hours: float,
+        confirmation_runs: int = 1,
+        eval_gpu_hours_per_run: float = 0.0,
+        estimated_api_cost_usd: float = 0.0,
+        daily_api_cost_used_usd: float = 0.0,
+        requested_arms: int = 1,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.check_lookahead_budget(
+                candidate_gpu_hours=candidate_gpu_hours,
+                confirmation_runs=confirmation_runs,
+                eval_gpu_hours_per_run=eval_gpu_hours_per_run,
+                estimated_api_cost_usd=estimated_api_cost_usd,
+                daily_api_cost_used_usd=daily_api_cost_used_usd,
+                requested_arms=requested_arms,
             )
         )
 

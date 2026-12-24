@@ -88,7 +88,7 @@ uv run reishi check
 
 ---
 
-## Connect AI Agents via MCP (96 Progressive-Disclosure Tools)
+## Connect AI Agents via MCP (105 Progressive-Disclosure Tools)
 
 Configure Claude Code, Cursor, Claude Desktop, Codex, or T3 Code in one command (preview first; add `--write` to merge non-destructively):
 
@@ -98,13 +98,14 @@ uv run reishi setup-mcp --client claude-code --write   # or cursor | claude-desk
 
 ReiShI's MCP server enforces **3-tier DB role isolation** (`MCP_READONLY` + `MCP_OPERATOR` only—`sealed_audit`, `frontier_anchors` writes, `multiplier_waterfall` writes, and `DELETE` on runs/experiments are physically blocked), requires an `idempotency_key` on every mutating call, and logs every invocation into append-only `mcp_tool_traces.jsonl`:
 
-| Control Area | Representative MCP Tools (96 Total) |
+| Control Area | Representative MCP Tools (105 Total) |
 | :--- | :--- |
 | **Layer 0–3 Observation, Evidence & Charts** | `get_research_context`, `get_frontier_state`, `get_run_digest`, `get_run_evidence`, `render_frontier_chart`, `compare_runs`, `inspect_resource_profile`, `inspect_precision_health`, `inspect_weight_space`, `inspect_optimizer_dynamics`, `inspect_inference_ptq`, `inspect_kernel_benchmark`, `inspect_anomaly`, `query_corpus`, `query_metrics_sql` |
 | **Archive, Prior-Art, Ideas & Threads** | `check_idea_prior_art`, `search_archive`, `archive_create_experiment`, `archive_update_experiment`, `archive_record_verdict`, `enqueue_idea`, `list_ideas`, `update_idea_status`, `create_research_thread`, `list_research_threads`, `check_thread_saturation`, `record_journal_entry` |
 | **arXiv Search & Cross-Paper Synthesis** | `search_arxiv_papers`, `fetch_arxiv_paper_details`, `recommend_from_literature`, `synthesize_paper_combo`, `sync_literature_feed`, `query_literature_feed` |
 | **Preflight, Sweeps, Surrogate & Execution** | `run_zero_cost_probe`, `check_code_zone_and_preflight`, `check_calibration_canary`, `predict_with_surrogate`, `plan_sweep`, `list_sweeps`, `advance_sweep`, `submit_experiment`, `list_runs`, `update_run_summary`, `steer_run`, `plan_wsd_cooldown_fork`, `get_headroom_attribution`, `get_budget_and_pool_status`, `register_cluster_node` |
 | **Integrity Linter & Adaptive Learning** | `audit_archive_integrity`, `audit_run_integrity`, `audit_experiment_integrity`, `record_integrity_feedback`, `teach_integrity_rule` |
+| **Zone-B Self-Improving Harness & Protocols** | `get_harness_state`, `package_harness_evidence`, `propose_harness_edit`, `replay_harness_candidate`, `promote_harness_branch`, `rollback_harness_version`, `graft_harness_branches`, `freeze_campaign_protocol`, `check_lookahead_budget` |
 | **Autopilot, Skeptic, Approvals & Webhooks** | `run_daemon_tick`, `run_autopilot_cycle`, `run_skeptic_audit`, `submit_skeptic_review`, `request_promotion`, `list_approval_requests`, `decide_approval_request`, `open_graduation_pr`, `send_notification_webhook`, `check_transfer_drift`, `evaluate_operator_metrics`, `auto_ingest_artifacts`, `export_rsi_dataset`, `refresh_telemetry_cache` |
 | **Colab, Lightning.ai & Remote SSH Hosts** | `colab_{auth_status,start_session,list_sessions,run_cell,ssh_exec,sync_files,stop_session}`, `lightning_{auth_status,list_studios,start_studio,switch_machine,run_cell,exec,sync_files,stop_studio}`, `remote_host_{probe,list_sessions,start_session,run_cell,ssh_exec,sync_files,stop_session}` |
 | **Incidents & Infrastructure** | `log_error_event`, `upsert_incident`, `resolve_incident`, `search_incidents`, `list_compute_connectors`, `list_model_providers` |
@@ -117,7 +118,7 @@ To keep scores independently auditable, pass `nll_sum` (in nats) and the matchin
 
 ---
 
-## Web Dashboard (9 Views)
+## Web Dashboard (10 Views)
 
 | View | Purpose |
 | :--- | :--- |
@@ -128,6 +129,7 @@ To keep scores independently auditable, pass `nll_sum` (in nats) and the matchin
 | **Runs & Telemetry** | Multi-run comparator (step / tokens / direct FLOPs / all-in FLOPs / wallclock), step/layer/resource charts, and clickable Anomaly Forensics Inspector |
 | **Incidents** | Semantic `INC-xxxx` error & resolution knowledge base with live symptom matching |
 | **Integrity** | Deterministic linter findings (`Claimed vs. Observed`), TP/FP feedback calibration, learned project baselines, and custom rule teacher |
+| **Self-Improve** | Versioned Zone-B harness tree (`h0 → k1 → k2…`), scoped file editor + `CHANGE.json`, Static Guard (`GUARD.md`), Shuffled-Target Leakage Audit, `> 1 SE` Paired Replay, Graft Composer, Rollback, `protocol.json` freeze, and Lookahead Budget Gate |
 | **Notebooks** | Built-in notebook workbench with 1-click **Colab**, **Lightning.ai Studio**, and **Tailscale SSH / Tenstorrent** runtime launchers, hot machine switching, and **Live Follow** |
 | **Sealed Audit & Infra** | Admin-locked `sealed_audit` holdouts, OAuth/keychain cards (GitHub, HF, Colab, Lightning.ai), compute connectors, model routing matrix, and Push Webhook / Graduation PR controls |
 
@@ -138,8 +140,9 @@ To keep scores independently auditable, pass `nll_sum` (in nats) and the matchin
 Every ZIP export (`reishi export-dataset --format zip` or **Export Dataset** in the UI) hard-excludes `sealed_audit.*`, strips worker secrets from `preflight_report`, and packages a verified `manifest.json` (SHA-256 per file) alongside:
 
 * `all_signals.jsonl` & `sft_messages.jsonl` — unified positive, negative, and neutral trajectories formatted for SFT
-* `dpo_preferences.jsonl` — outcome-grounded chosen-vs-rejected preference pairs (experiment refinements, run rankings, integrity calibration, and **`paper_recommendation_outcome`** pairs linking arXiv combos to real experiment verdicts)
+* `dpo_preferences.jsonl` — outcome-grounded chosen-vs-rejected preference pairs (experiment refinements, run rankings, integrity calibration, `paper_recommendation_outcome`, and **`harness_branch_outcome`** pairs)
 * `papers.jsonl` & `paper_recommendations.jsonl` — full arXiv / HF papers (abstracts, claims, mechanism tags, ar5iv sections) and cross-paper syntheses
+* `harness_evolution.jsonl` — versioned Zone-B harness candidate diffs, `CHANGE.json` credit calibration outcomes, and safety/replay verdicts
 * `run_evidence.jsonl` & `raw_telemetry.jsonl` — full-run telemetry coverage snapshots and bounded raw Parquet rows (including `layer_metrics`)
 * `integrity_audit.jsonl`, `mcp_tool_traces.jsonl`, & `incidents_and_negatives.jsonl` — audit findings/feedback/custom rules, full MCP agent tool trajectories, and incident/failure forensics
 
@@ -169,20 +172,20 @@ ReiShI/
 │   └── analytics/001_telemetry_tables.sql # 12 Parquet/DuckDB telemetry tables + 9 analytical views (incl. v_eval_evidence)
 ├── packages/
 │   ├── common/                          # L0: config, zero-export OAuth/secret discovery, enums, provenance, FLOPs, paths
-│   ├── storage/                         # L1: 31-table DB + 3-tier role isolation, Archive/Incident repos, Parquet/DuckDB, CPT lineage, run_evidence, verification, literature_store, integrity_logs, mcp_traces, artifacts, embeddings
+│   ├── storage/                         # L1: 31-table DB + 3-tier role isolation, Archive/Incident repos, Parquet/DuckDB, CPT lineage, run_evidence, verification, literature_store, harness_store, integrity_logs, mcp_traces, artifacts, embeddings
 │   ├── sdk/                             # L2: Grokking Radar, precision/NLL/optimizer/layer probes, steering IPC, async session, lazy PyTorch/JAX hooks
 │   ├── eval/                            # L2: BPB/monorepo metrics, proxies, micro-probes, inference/PTQ & 4k–64k parity, suite rotation, sealed_audit
 │   ├── corpus/                          # L2: dedup/tokenizer/packing analytics, flywheel collapse guard, bad-batch forensics, RSI dataset exporter
 │   ├── connectors/                      # L2: universal auto-ingester, Colab/Lightning/SSH-Tenstorrent managers, arXiv/HF/ar5iv literature ingester, GitHub/HF connectors, webhooks, LLM router, worker leases
-│   ├── orchestrator/                    # L3: RunnerAdapter, bare-metal, preflight, budgets, reaper, scoring, headroom, T0_kernel_bench, surrogate/BO-ASHA sweeps, pool router, promotion, multi-agent RSI, integrity linter + learner, approvals, literature recommender, ReishiDaemon
-│   ├── mcp/                             # L4: MCP v2 server (96 progressive-disclosure tools) & headless Matplotlib PNG chart renderer
-│   ├── api/                             # L4: FastAPI REST/SSE backend, HTTP TTL cache, Colab/Lightning/SSH/Relay/Literature/Integrity/Approvals routes
+│   ├── orchestrator/                    # L3: RunnerAdapter, bare-metal, preflight, budgets + lookahead, reaper, scoring, headroom, T0_kernel_bench, surrogate/BO-ASHA sweeps, pool router, promotion, multi-agent RSI, Zone-B harness guard/shuffled-audit/evolution, integrity linter + learner, approvals, literature recommender, ReishiDaemon
+│   ├── mcp/                             # L4: MCP v2 server (105 progressive-disclosure tools) & headless Matplotlib PNG chart renderer
+│   ├── api/                             # L4: FastAPI REST/SSE backend, HTTP TTL cache, Colab/Lightning/SSH/Relay/Literature/Harness/Integrity/Approvals routes
 │   └── cli/                             # L5: `reishi up`, `wrap`, `setup-mcp`, `audit`, `auth`, `autopilot`, `sweep`, `auto-ingest`, `export-dataset`, `init`, `doctor`, `check`, `ingest`, `serve`, `mcp`, `daemon`
 ├── notebooks/                           # 1-click Colab/Kaggle pull-worker & standalone research workbench `.ipynb` templates
 ├── infra/                               # Self-hosted Postgres (`pgvector`) + RustFS S3 + Tailscale Compose stack
 ├── tools/check_layering.py              # Enforces bottom-up L0–L5 DAG, heavy-dep isolation & cross-OS hygiene
 ├── tests/                               # Cross-OS CPU unit & full-stack integration test suites
-├── web/                                 # Vite + React + TypeScript + Tailwind + ECharts 9-view Web SPA
+├── web/                                 # Vite + React + TypeScript + Tailwind + ECharts 10-view Web SPA
 └── .github/workflows/ci.yml             # Cross-OS GitHub Actions CI (layering, ruff, mypy --strict, pytest, Web)
 ```
 

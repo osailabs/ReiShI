@@ -74,6 +74,10 @@ from reishi.orchestrator.approvals import (
 )
 from reishi.orchestrator.budget_and_reaper import BudgetEnforcer
 from reishi.orchestrator.daemon import ReishiDaemon
+from reishi.orchestrator.harness_evolution import (
+    GateMetricObservation,
+    HarnessEvolutionService,
+)
 from reishi.orchestrator.headroom import compute_headroom_attribution
 from reishi.orchestrator.integrity import (
     CustomIntegrityRule,
@@ -118,6 +122,12 @@ from reishi.storage.archive_repo import (
 )
 from reishi.storage.artifacts import create_artifact_store
 from reishi.storage.database import DatabaseManager, DatabaseRole, RolePermissionError
+from reishi.storage.harness_store import (
+    ChangeManifest,
+    GateExpectation,
+    HarnessScope,
+    ZoneBHarnessStore,
+)
 from reishi.storage.incident_repo import (
     ErrorEventCreate,
     ErrorPhase,
@@ -4526,6 +4536,260 @@ class ReishiMcpService:
             )
         out = result.model_dump(mode="json")
         return self._store_idem("send_notification_webhook", idem_key, out)
+
+    # ------------------------------------------------------------------
+    # Zone-B Recursive Self-Improving Harness, Guard, Replay & Protocols
+    # ------------------------------------------------------------------
+
+    def _get_harness_service(self, *, write: bool = False) -> HarnessEvolutionService:
+        db = self.write_db if write else self.read_db
+        artifact_store = None
+        with contextlib.suppress(Exception):
+            artifact_store = create_artifact_store(self.cfg, base_dir=self.base_dir)
+        store = ZoneBHarnessStore(
+            self.cfg,
+            base_dir=self.base_dir,
+            artifact_store=artifact_store,
+        )
+        return HarnessEvolutionService(
+            self.cfg,
+            db,
+            telemetry_reader=self.telemetry,
+            base_dir=self.base_dir,
+            harness_store=store,
+            artifact_store=artifact_store,
+        )
+
+    def get_harness_state(self, *, branch_limit: int = 30) -> dict[str, Any]:
+        self._refresh_telemetry()
+        return self._get_harness_service(write=False).get_state(branch_limit=branch_limit)
+
+    def package_harness_evidence(
+        self,
+        *,
+        max_branches: int = 12,
+        max_experiments: int = 20,
+        max_traces: int = 40,
+    ) -> dict[str, Any]:
+        self._refresh_telemetry()
+        bundle = self._get_harness_service(write=False).package_allowlisted_evidence(
+            max_branches=max_branches,
+            max_experiments=max_experiments,
+            max_traces=max_traces,
+        )
+        return bundle.model_dump(mode="json")
+
+    def propose_harness_edit(
+        self,
+        *,
+        idempotency_key: str,
+        scope: HarnessScope,
+        file_updates: dict[str, str],
+        mechanism: str,
+        change: str,
+        expected: dict[str, dict[str, Any]],
+        components: list[str] | None = None,
+        deleted_files: list[str] | None = None,
+        created_by: str = "agent",
+        parent_version_id: str | None = None,
+        forbidden_tokens: list[str] | None = None,
+        run_shuffled_audit: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("propose_harness_edit", idem_key)
+        if cached is not None:
+            return cached
+
+        del_list = list(deleted_files or [])
+        comp_list = (
+            list(components)
+            if components
+            else sorted(set(file_updates.keys()) | set(del_list))
+        )
+        parsed_expected = {
+            gate: GateExpectation.model_validate(spec)
+            for gate, spec in expected.items()
+        }
+        manifest = ChangeManifest(
+            mechanism=mechanism,
+            change=change,
+            components=comp_list,
+            expected=parsed_expected,
+        )
+        outcome = self._get_harness_service(write=True).propose_edit(
+            scope=scope,
+            file_updates=file_updates,
+            deleted_files=del_list,
+            change_manifest=manifest,
+            created_by=created_by,
+            parent_version_id=parent_version_id,
+            forbidden_tokens=forbidden_tokens or (),
+            run_shuffled_audit=run_shuffled_audit,
+        )
+        out = outcome.model_dump(mode="json")
+        if "branch" in out and isinstance(out["branch"], dict):
+            out["branch"].pop("candidate_files", None)
+        return self._store_idem("propose_harness_edit", idem_key, out)
+
+    def replay_harness_candidate(
+        self,
+        *,
+        idempotency_key: str,
+        branch_id: str,
+        observations: list[dict[str, Any]] | None = None,
+        primary_gate: str | None = None,
+        min_se_multiple: float = 1.0,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("replay_harness_candidate", idem_key)
+        if cached is not None:
+            return cached
+
+        parsed_obs = [
+            GateMetricObservation.model_validate(item) for item in (observations or [])
+        ]
+        verdict, branch = self._get_harness_service(write=True).replay_candidate(
+            branch_id,
+            observations=parsed_obs or None,
+            primary_gate=primary_gate,
+            min_se_multiple=min_se_multiple,
+        )
+        out = {
+            "verdict": verdict.model_dump(mode="json"),
+            "branch": branch.model_dump(mode="json", exclude={"candidate_files"}),
+        }
+        return self._store_idem("replay_harness_candidate", idem_key, out)
+
+    def promote_harness_branch(
+        self,
+        *,
+        idempotency_key: str,
+        branch_id: str,
+        actor: str = "agent",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("promote_harness_branch", idem_key)
+        if cached is not None:
+            return cached
+
+        version, branch = self._get_harness_service(write=True).promote_candidate(
+            branch_id,
+            actor=actor,
+            force=force,
+        )
+        self.archive_write.record_journal_entry(
+            JournalEntryCreate(
+                session_id="mcp-harness",
+                action_type="handoff_note",
+                summary=f"Promoted Zone-B harness branch {branch.branch_id} to active {version.version_id}.",
+                rationale=branch.decision_reason,
+            )
+        )
+        out = {
+            "version": version.model_dump(mode="json", exclude={"files"}),
+            "branch": branch.model_dump(mode="json", exclude={"candidate_files"}),
+        }
+        return self._store_idem("promote_harness_branch", idem_key, out)
+
+    def rollback_harness_version(
+        self,
+        *,
+        idempotency_key: str,
+        target_version_id: str,
+        reason: str,
+        actor: str = "agent",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("rollback_harness_version", idem_key)
+        if cached is not None:
+            return cached
+
+        version, branch = self._get_harness_service(write=True).rollback(
+            target_version_id,
+            reason=reason,
+            actor=actor,
+        )
+        out = {
+            "version": version.model_dump(mode="json", exclude={"files"}),
+            "branch": branch.model_dump(mode="json", exclude={"candidate_files"}),
+        }
+        return self._store_idem("rollback_harness_version", idem_key, out)
+
+    def graft_harness_branches(
+        self,
+        *,
+        idempotency_key: str,
+        branch_a_id: str,
+        branch_b_id: str,
+        actor: str = "composer",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("graft_harness_branches", idem_key)
+        if cached is not None:
+            return cached
+
+        res = self._get_harness_service(write=True).graft_branches(
+            branch_a_id,
+            branch_b_id,
+            actor=actor,
+        )
+        out = res.model_dump(mode="json")
+        if out.get("branch") and isinstance(out["branch"], dict):
+            out["branch"].pop("candidate_files", None)
+        return self._store_idem("graft_harness_branches", idem_key, out)
+
+    def freeze_campaign_protocol(
+        self,
+        *,
+        idempotency_key: str,
+        campaign_id: str,
+        action: Literal["freeze", "verify"] = "freeze",
+        extra_files: list[str] | None = None,
+        notes: str = "",
+        allow_protocol_change: bool = False,
+        created_by: str = "agent",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("freeze_campaign_protocol", idem_key)
+        if cached is not None:
+            return cached
+
+        svc = self._get_harness_service(write=(action == "freeze"))
+        if action == "verify":
+            out = svc.verify_protocol(
+                campaign_id,
+                extra_files=extra_files or (),
+                allow_protocol_change=allow_protocol_change,
+            ).model_dump(mode="json")
+        else:
+            out = svc.freeze_protocol(
+                campaign_id,
+                extra_files=extra_files or (),
+                notes=notes,
+                created_by=created_by,
+            ).model_dump(mode="json")
+        return self._store_idem("freeze_campaign_protocol", idem_key, out)
+
+    def check_lookahead_budget(
+        self,
+        *,
+        candidate_gpu_hours: float,
+        confirmation_runs: int = 1,
+        eval_gpu_hours_per_run: float = 0.0,
+        estimated_api_cost_usd: float = 0.0,
+        daily_api_cost_used_usd: float = 0.0,
+        requested_arms: int = 1,
+    ) -> dict[str, Any]:
+        enforcer = BudgetEnforcer(self.cfg, self.read_db)
+        return enforcer.check_lookahead_affordability(
+            candidate_gpu_hours=candidate_gpu_hours,
+            confirmation_runs=confirmation_runs,
+            eval_gpu_hours_per_run=eval_gpu_hours_per_run,
+            estimated_api_cost_usd=estimated_api_cost_usd,
+            daily_api_cost_used_usd=daily_api_cost_used_usd,
+            requested_arms=requested_arms,
+        ).model_dump(mode="json")
 
 
 __all__ = ["ReishiMcpService"]

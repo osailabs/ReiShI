@@ -36,6 +36,21 @@ class BudgetCheckResult(BaseModel):
     active_parallel_arms: int = Field(default=0, ge=0)
 
 
+class LookaheadBudgetResult(BaseModel):
+    """Worst-case lookahead affordability check before starting a recursive step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    affordable: bool
+    worst_case_gpu_hours: float = Field(ge=0.0)
+    worst_case_api_cost_usd: float = Field(ge=0.0)
+    daily_api_cost_used_usd: float = Field(ge=0.0)
+    max_daily_api_cost_usd: float = Field(ge=0.0)
+    gpu_budget_check: BudgetCheckResult
+    reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
 class _EffectiveBudgetLimits:
     __slots__ = (
         "max_daily_gpu_hours",
@@ -227,6 +242,60 @@ class BudgetEnforcer:
             daily_gpu_hours_used=daily_used,
             weekly_gpu_hours_used=weekly_used,
             active_parallel_arms=active_running,
+        )
+
+    def check_lookahead_affordability(
+        self,
+        *,
+        candidate_gpu_hours: float,
+        confirmation_runs: int = 1,
+        eval_gpu_hours_per_run: float = 0.0,
+        estimated_api_cost_usd: float = 0.0,
+        daily_api_cost_used_usd: float = 0.0,
+        requested_arms: int = 1,
+        now: datetime | None = None,
+    ) -> LookaheadBudgetResult:
+        """Verify worst-case remaining candidate + confirmation + eval cost before starting a step."""
+        if candidate_gpu_hours < 0.0 or eval_gpu_hours_per_run < 0.0:
+            raise ValueError("GPU-hour estimates must be non-negative.")
+        if confirmation_runs < 0:
+            raise ValueError("confirmation_runs must be non-negative.")
+        if estimated_api_cost_usd < 0.0 or daily_api_cost_used_usd < 0.0:
+            raise ValueError("API USD cost estimates must be non-negative.")
+
+        total_runs = 1 + confirmation_runs
+        worst_case_gpu = float(total_runs * (candidate_gpu_hours + eval_gpu_hours_per_run))
+        worst_case_api = float(estimated_api_cost_usd)
+        gpu_check = self.check_launch(
+            requested_gpu_hours=worst_case_gpu,
+            requested_arms=requested_arms,
+            now=now,
+        )
+
+        reasons = list(gpu_check.reasons)
+        warnings = list(gpu_check.warnings)
+        max_api = float(self._cfg.budget.max_daily_api_cost_usd)
+        projected_api = daily_api_cost_used_usd + worst_case_api
+        if max_api > 0.0 and projected_api > max_api:
+            reasons.append(
+                f"Daily API USD cap exceeded: ${daily_api_cost_used_usd:.2f} used + "
+                f"${worst_case_api:.2f} projected = ${projected_api:.2f} > cap ${max_api:.2f}."
+            )
+        elif max_api > 0.0 and projected_api >= self._cfg.budget.warn_threshold_frac * max_api:
+            warnings.append(
+                f"Daily API USD utilization projected at {projected_api / max_api:.0%} "
+                f"(${projected_api:.2f}/${max_api:.2f})."
+            )
+
+        return LookaheadBudgetResult(
+            affordable=not reasons,
+            worst_case_gpu_hours=worst_case_gpu,
+            worst_case_api_cost_usd=worst_case_api,
+            daily_api_cost_used_usd=daily_api_cost_used_usd,
+            max_daily_api_cost_usd=max_api,
+            gpu_budget_check=gpu_check,
+            reasons=reasons,
+            warnings=warnings,
         )
 
 

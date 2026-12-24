@@ -186,6 +186,16 @@ EXPECTED_TOOLS = {
     "decide_approval_request",
     "open_graduation_pr",
     "send_notification_webhook",
+    # Zone-B Recursive Self-Improving Harness, Guard, Replay & Protocols — 9 tools
+    "get_harness_state",
+    "package_harness_evidence",
+    "propose_harness_edit",
+    "replay_harness_candidate",
+    "promote_harness_branch",
+    "rollback_harness_version",
+    "graft_harness_branches",
+    "freeze_campaign_protocol",
+    "check_lookahead_budget",
 }
 
 
@@ -816,7 +826,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 96
+            assert len(tools) == 105
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )

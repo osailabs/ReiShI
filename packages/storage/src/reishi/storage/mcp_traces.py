@@ -89,6 +89,9 @@ _OBSERVE_TOOLS: frozenset[str] = frozenset(
         "audit_run_integrity",
         "audit_experiment_integrity",
         "list_approval_requests",
+        "get_harness_state",
+        "package_harness_evidence",
+        "check_lookahead_budget",
     }
 )
 _ARCHIVE_TOOLS: frozenset[str] = frozenset(
@@ -159,6 +162,12 @@ _AUTOPILOT_TOOLS: frozenset[str] = frozenset(
         "decide_approval_request",
         "open_graduation_pr",
         "send_notification_webhook",
+        "propose_harness_edit",
+        "replay_harness_candidate",
+        "promote_harness_branch",
+        "rollback_harness_version",
+        "graft_harness_branches",
+        "freeze_campaign_protocol",
     }
 )
 

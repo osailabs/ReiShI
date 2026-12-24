@@ -31,6 +31,7 @@ from reishi.common.paths import atomic_write_bytes
 from reishi.common.provenance import compute_sha256_hex
 from reishi.storage.artifacts import ArtifactStore
 from reishi.storage.database import DatabaseManager, DatabaseRole
+from reishi.storage.harness_store import HarnessBranchRecord, ZoneBHarnessStore
 from reishi.storage.integrity_logs import IntegrityAuditEvent, read_integrity_events
 from reishi.storage.literature_store import (
     AcademicPaperRecord,
@@ -141,6 +142,8 @@ class DatasetExportSummary(_StrictModel):
     integrity_feedback_count: int = 0
     academic_papers_count: int = 0
     paper_recommendations_count: int = 0
+    harness_branches_count: int = 0
+    harness_credit_outcomes_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
@@ -1753,6 +1756,79 @@ class RsiDatasetExporter:
                     )
                 )
 
+        # 12d. Zone-B Recursive Harness Evolution Branches & CHANGE.json Credit Calibration
+        harness_branches: list[HarnessBranchRecord] = []
+        harness_credit_count = 0
+        if self._cfg is not None:
+            try:
+                h_store = ZoneBHarnessStore(
+                    self._cfg,
+                    base_dir=self._base_dir,
+                    artifact_store=self._artifact_store,
+                )
+                if h_store.branches_path.exists():
+                    harness_branches = h_store.list_branches(limit=1000)
+            except Exception:
+                harness_branches = []
+
+        pos_harness_branches: list[tuple[HarnessBranchRecord, str, float]] = []
+        neg_harness_branches: list[tuple[HarnessBranchRecord, str, float]] = []
+        for hb in harness_branches:
+            harness_credit_count += sum(
+                1 for co in hb.credit_assignment if co.matched is not None
+            )
+            if hb.decision == "accepted":
+                hb_pol: SignalPolarity = "positive"
+                hb_str = _clamp_strength(
+                    0.75 + (0.20 * hb.credit_accuracy if hb.credit_accuracy is not None else 0.10)
+                )
+            elif hb.decision in {"rejected", "rolled_back"}:
+                hb_pol = "negative"
+                hb_str = -0.85 if hb.is_duplicate_digest else -0.75
+            else:
+                hb_pol = "neutral"
+                hb_str = 0.0
+            hb_prompt = (
+                f"Propose a scoped Zone-B harness evolution edit (scope={hb.scope}, "
+                f"parent={hb.parent_version_id}) with machine-checked CHANGE.json credit expectations.\n"
+                f"Observed Mechanism: {hb.change_manifest.mechanism}\n"
+                f"Expected Gates: {_compact_json({k: v.model_dump(mode='json') for k, v in hb.change_manifest.expected.items()})}"
+            )
+            hb_resp = (
+                f"Branch {hb.branch_id} ({hb.decision}): {hb.change_manifest.change}\n"
+                f"Changed files: {', '.join(hb.changed_files)}\n"
+                f"Decision reason: {hb.decision_reason}\n"
+                f"Credit accuracy: {hb.credit_accuracy}\n"
+                f"Diff:\n{hb.unified_diff[:3000]}"
+            )
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("harness_evolution_branch", hb.branch_id),
+                    record_type="harness_evolution_branch",
+                    signal_polarity=hb_pol,
+                    signal_strength=hb_str,
+                    prompt=hb_prompt,
+                    response=hb_resp,
+                    labels={
+                        "branch_id": hb.branch_id,
+                        "scope": hb.scope,
+                        "decision": hb.decision,
+                        "parent_version_id": hb.parent_version_id,
+                        "promoted_version_id": hb.promoted_version_id,
+                        "is_duplicate_digest": hb.is_duplicate_digest,
+                        "credit_accuracy": hb.credit_accuracy,
+                        "changed_files": list(hb.changed_files),
+                        "reverted_out_of_scope_files": list(hb.reverted_out_of_scope_files),
+                    },
+                    raw=hb.model_dump(mode="json", exclude={"candidate_files"}),
+                    provenance=_prov("harness_store.branches", hb.branch_id, hb.decided_at or hb.created_at),
+                )
+            )
+            if hb_pol == "positive":
+                pos_harness_branches.append((hb, hb_resp, hb_str))
+            elif hb_pol == "negative":
+                neg_harness_branches.append((hb, hb_resp, hb_str))
+
         # Raw Parquet telemetry rows (for raw_telemetry.jsonl / offline training & analytics)
         for tbl in _raw_tables(opts):
             if tbl == "loss_anomalies":
@@ -2061,6 +2137,43 @@ class RsiDatasetExporter:
                 )
                 paper_pair_emitted += 1
 
+        # 13h. Zone-B Harness Evolution DPO pairs (accepted/promoted vs rejected/rolled-back)
+        harness_pair_emitted = 0
+        for p_hb, p_resp, p_str in pos_harness_branches:
+            for n_hb, n_resp, n_str in neg_harness_branches:
+                if harness_pair_emitted >= 30:
+                    break
+                same_scope = p_hb.scope == n_hb.scope
+                if not same_scope and any(nh.scope == p_hb.scope for nh, _, _ in neg_harness_branches):
+                    continue
+                pairs.append(
+                    PreferencePairRecord(
+                        pair_id=_stable_record_id(
+                            "dpo_harness_branch",
+                            f"{p_hb.branch_id}>{n_hb.branch_id}",
+                        ),
+                        pair_kind="harness_branch_outcome",
+                        prompt=(
+                            f"Propose a Zone-B harness edit for scope '{p_hb.scope}' that passes "
+                            "Static Guard, Shuffled-Target Audit, and >1 SE Paired Replay."
+                        ),
+                        chosen=p_resp,
+                        rejected=n_resp,
+                        margin=round(p_str - n_str, 4),
+                        labels={
+                            "scope": p_hb.scope,
+                            "chosen_branch_id": p_hb.branch_id,
+                            "rejected_branch_id": n_hb.branch_id,
+                        },
+                        provenance=_prov(
+                            "harness_store.branches",
+                            f"{p_hb.branch_id}>{n_hb.branch_id}",
+                            p_hb.decided_at or p_hb.created_at,
+                        ),
+                    )
+                )
+                harness_pair_emitted += 1
+
         all_recs = [*signals, *raw_records]
         polarity_counts = Counter(r.signal_polarity for r in all_recs)
         type_counts = Counter(r.record_type for r in all_recs)
@@ -2088,6 +2201,8 @@ class RsiDatasetExporter:
             integrity_feedback_count=len(integrity_feedback_events),
             academic_papers_count=len(academic_papers),
             paper_recommendations_count=len(paper_recs),
+            harness_branches_count=len(harness_branches),
+            harness_credit_outcomes_count=harness_credit_count,
             raw_telemetry_rows=len(raw_records),
             counts_by_record_type=dict(sorted(type_counts.items())),
             counts_by_polarity={
@@ -2248,6 +2363,14 @@ class RsiDatasetExporter:
         if paper_recs_jsonl:
             paper_recs_jsonl += "\n"
 
+        harness_jsonl = "\n".join(
+            _compact_json(r.model_dump(mode="json"))
+            for r in payload.signals
+            if r.record_type == "harness_evolution_branch"
+        )
+        if harness_jsonl:
+            harness_jsonl += "\n"
+
         files: dict[str, bytes] = {
             "all_signals.jsonl": all_jsonl.encode("utf-8"),
             "sft_messages.jsonl": sft_jsonl.encode("utf-8"),
@@ -2257,6 +2380,7 @@ class RsiDatasetExporter:
             "mcp_tool_traces.jsonl": mcp_jsonl.encode("utf-8"),
             "papers.jsonl": papers_jsonl.encode("utf-8"),
             "paper_recommendations.jsonl": paper_recs_jsonl.encode("utf-8"),
+            "harness_evolution.jsonl": harness_jsonl.encode("utf-8"),
             "raw_telemetry.jsonl": raw_jsonl.encode("utf-8"),
         }
         files["run_evidence.jsonl"] = b"".join(

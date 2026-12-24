@@ -689,6 +689,8 @@ export interface DatasetExportSummaryResponse {
   integrity_feedback_count?: number;
   academic_papers_count?: number;
   paper_recommendations_count?: number;
+  harness_branches_count?: number;
+  harness_credit_outcomes_count?: number;
   raw_telemetry_rows: number;
   counts_by_record_type: Record<string, number>;
   counts_by_polarity: Record<string, number>;
@@ -1548,4 +1550,256 @@ export interface PaperRecommendationListResponse {
   recommendations: PaperRecommendationRecord[];
   kind_filter: string | null;
   status_filter: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Zone-B Recursive Self-Improving Harness, Guard, Replay & Protocols
+// ---------------------------------------------------------------------------
+
+export type HarnessScope = 'planning' | 'integrity' | 'modeling' | 'literature' | 'all';
+export type GateDirection = 'raise' | 'keep' | 'lower';
+export type HarnessBranchDecision = 'pending' | 'accepted' | 'rejected' | 'grafted' | 'rolled_back';
+
+export interface HarnessGateExpectation {
+  direction: GateDirection;
+  size: string;
+  why: string;
+}
+
+export interface HarnessChangeManifest {
+  mechanism: string;
+  change: string;
+  components: string[];
+  expected: Record<string, HarnessGateExpectation>;
+}
+
+export interface HarnessGateCreditOutcome {
+  gate: string;
+  expected_direction: GateDirection;
+  expected_size: string;
+  baseline_value: number | null;
+  candidate_value: number | null;
+  observed_delta: number | null;
+  pooled_se: number | null;
+  matched: boolean | null;
+  note: string;
+}
+
+export interface HarnessGuardViolation {
+  code: string;
+  path: string;
+  severity: 'error' | 'warning';
+  detail: string;
+}
+
+export interface HarnessGuardReport {
+  passed: boolean;
+  violations: HarnessGuardViolation[];
+  guard_markdown: string;
+  scanned_files: number;
+  total_bytes: number;
+  max_float_constants_found: number;
+}
+
+export interface ShuffledTargetAuditReport {
+  passed: boolean;
+  script_path: string;
+  audit_mode: 'score_candidates' | 'fit_and_score' | 'skipped';
+  n_samples: number;
+  n_shuffles: number;
+  real_spearman: number | null;
+  id_invariance_max_diff: number;
+  id_invariance_passed: boolean;
+  max_abs_shuffled_spearman: number | null;
+  mean_abs_shuffled_spearman: number | null;
+  prior_limit: number;
+  reason: string;
+  error: string | null;
+}
+
+export interface StatisticalGateSummary {
+  gate: string;
+  n_incumbent: number;
+  n_candidate: number;
+  paired: boolean;
+  higher_is_better: boolean;
+  incumbent_mean: number;
+  candidate_mean: number;
+  delta: number;
+  pooled_se: number;
+  z_score: number;
+  clears_one_se: boolean;
+  incumbent_reliable_pass: boolean;
+  candidate_lost_reliable_gate: boolean;
+  shadow_twin_mean: number | null;
+  shadow_twin_delta: number | null;
+}
+
+export interface PairedReplayVerdict {
+  passed: boolean;
+  primary_gate: string;
+  primary_delta: number;
+  primary_se: number;
+  primary_z: number;
+  min_se_multiple: number;
+  clears_one_se: boolean;
+  regressed_reliable_gates: string[];
+  gate_summaries: StatisticalGateSummary[];
+  credit_outcomes: HarnessGateCreditOutcome[];
+  credit_accuracy: number | null;
+  is_duplicate_digest: boolean;
+  reason: string;
+}
+
+export interface HarnessActiveVersion {
+  schema_version: string;
+  version_id: string;
+  parent_version_id: string | null;
+  digest: string;
+  scope: HarnessScope;
+  status: string;
+  source_branch_id: string | null;
+  operator_version_id: string | null;
+  files: Record<string, string>;
+  created_by: string;
+  created_at: string;
+}
+
+export interface HarnessVersionSummary {
+  version_id: string;
+  parent_version_id: string | null;
+  digest: string;
+  scope: HarnessScope;
+  status: string;
+  source_branch_id: string | null;
+  operator_version_id: string | null;
+  file_count: number;
+  created_by: string;
+  created_at: string;
+}
+
+export interface HarnessBranchItem {
+  schema_version: string;
+  branch_id: string;
+  parent_version_id: string;
+  parent_digest: string;
+  candidate_digest: string;
+  scope: HarnessScope;
+  changed_files: string[];
+  reverted_out_of_scope_files: string[];
+  unified_diff: string;
+  change_manifest: HarnessChangeManifest;
+  guard_report: HarnessGuardReport | null;
+  shuffled_audit: { passed: boolean; audits: ShuffledTargetAuditReport[] } | null;
+  replay_report: PairedReplayVerdict | null;
+  credit_assignment: HarnessGateCreditOutcome[];
+  credit_accuracy: number | null;
+  decision: HarnessBranchDecision;
+  decision_reason: string;
+  is_duplicate_digest: boolean;
+  duplicate_of_branch_id: string | null;
+  grafted_from_branches: string[];
+  promoted_version_id: string | null;
+  created_by: string;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface HarnessBottleneckDiagnosis {
+  recommended_scope: HarnessScope;
+  binding_signal: string;
+  summary: string;
+  metrics: Record<string, unknown>;
+  suggested_evidence_refs: string[];
+}
+
+export interface ProtocolFreezeItem {
+  schema_version: string;
+  campaign_id: string;
+  protocol_digest: string;
+  harness_version_id: string;
+  harness_digest: string;
+  config_digest: string;
+  component_digests: Record<string, string>;
+  notes: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface ProtocolVerificationResponse {
+  campaign_id: string;
+  exists: boolean;
+  matched: boolean;
+  allow_protocol_change: boolean;
+  expected_protocol_digest: string | null;
+  current_protocol_digest: string | null;
+  drifted_components: string[];
+  detail: string;
+}
+
+export interface HarnessStateResponse {
+  active_version: HarnessActiveVersion;
+  versions: HarnessVersionSummary[];
+  branches: HarnessBranchItem[];
+  branch_counts: Record<string, number>;
+  scopes: Record<string, string[]>;
+  bottleneck: HarnessBottleneckDiagnosis;
+  credit_calibration_accuracy: number | null;
+  credit_outcomes_scored: number;
+  protocols: ProtocolFreezeItem[];
+}
+
+export interface HarnessProposeRequest {
+  scope: HarnessScope;
+  file_updates: Record<string, string>;
+  deleted_files?: string[];
+  mechanism: string;
+  change: string;
+  components?: string[];
+  expected: Record<string, HarnessGateExpectation>;
+  created_by?: string;
+  parent_version_id?: string | null;
+  forbidden_tokens?: string[];
+  run_shuffled_audit?: boolean;
+}
+
+export interface HarnessProposeResponse {
+  accepted_for_replay: boolean;
+  branch: HarnessBranchItem;
+  manifest_problems: string[];
+  guard_report: HarnessGuardReport | null;
+  shuffled_audits: ShuffledTargetAuditReport[];
+  reason: string;
+}
+
+export interface HarnessGateObservationRequest {
+  gate: string;
+  incumbent_scores: number[];
+  candidate_scores: number[];
+  higher_is_better?: boolean;
+  reliable_pass_threshold?: number | null;
+  shadow_twin_scores?: number[] | null;
+}
+
+export interface HarnessReplayResponse {
+  verdict: PairedReplayVerdict;
+  branch: HarnessBranchItem;
+}
+
+export interface HarnessGraftResponse {
+  succeeded: boolean;
+  branch: HarnessBranchItem | null;
+  conflicting_files: string[];
+  merged_files: string[];
+  reason: string;
+}
+
+export interface LookaheadBudgetResponse {
+  affordable: boolean;
+  worst_case_gpu_hours: number;
+  worst_case_api_cost_usd: number;
+  daily_api_cost_used_usd: number;
+  max_daily_api_cost_usd: number;
+  reasons: string[];
+  warnings: string[];
 }

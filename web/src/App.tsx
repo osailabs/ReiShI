@@ -4,6 +4,7 @@ import {
   Archive,
   BookOpen,
   ChevronDown,
+  GitBranch,
   LineChart,
   ScanSearch,
   ShieldAlert,
@@ -22,6 +23,7 @@ import { TopStatusBar } from './components/TopStatusBar';
 import { ArchiveView } from './views/ArchiveView';
 import { AuditInfraView } from './views/AuditInfraView';
 import { FrontierView } from './views/FrontierView';
+import { HarnessView } from './views/HarnessView';
 import { IncidentsView } from './views/IncidentsView';
 import { IntegrityView } from './views/IntegrityView';
 import { LiteratureView } from './views/LiteratureView';
@@ -37,6 +39,7 @@ export type TabId =
   | 'runs'
   | 'incidents'
   | 'integrity'
+  | 'harness'
   | 'notebooks'
   | 'audit';
 
@@ -54,6 +57,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'runs', label: 'Runs & Telemetry', icon: <Activity className="h-4 w-4" /> },
   { id: 'incidents', label: 'Incidents', icon: <ShieldAlert className="h-4 w-4" /> },
   { id: 'integrity', label: 'Integrity', icon: <ScanSearch className="h-4 w-4" /> },
+  { id: 'harness', label: 'Self-Improve', icon: <GitBranch className="h-4 w-4" /> },
   { id: 'notebooks', label: 'Notebooks', icon: <BookOpen className="h-4 w-4" /> },
   { id: 'audit', label: 'Sealed Audit & Infra', icon: <ShieldCheck className="h-4 w-4" /> },
 ];
@@ -65,6 +69,7 @@ const VIEW_TITLES: Record<Exclude<TabId, 'frontier'>, string> = {
   runs: 'Runs & telemetry',
   incidents: 'Incident log',
   integrity: 'Research integrity',
+  harness: 'Zone-B self-improving harness',
   notebooks: 'Notebooks',
   audit: 'Sealed audit & infrastructure',
 };
@@ -274,6 +279,7 @@ export function App() {
           {activeTab === 'integrity' && (
             <IntegrityView refreshToken={refreshToken} onReportUpdated={setIntegritySummary} />
           )}
+          {activeTab === 'harness' && <HarnessView refreshToken={refreshToken} />}
           {activeTab === 'notebooks' && <NotebooksView refreshToken={refreshToken} />}
           {activeTab === 'audit' && <AuditInfraView refreshToken={refreshToken} />}
         </div>
