@@ -591,6 +591,20 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text)
 
 
+def _strip_colab_chatter_lines(text: str) -> list[str]:
+    """Strip ANSI codes and remove `[colab]` CLI update-banner chatter lines."""
+    cleaned = _strip_ansi(text)
+    out: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[colab]"):
+            continue
+        out.append(line)
+    return out
+
+
 def _extract_email(text: str) -> str | None:
     match = _EMAIL_RE.search(text)
     return match.group(0) if match else None
@@ -963,10 +977,10 @@ class ColabCliManager:
             return None
         if res.returncode != 0:
             return None
-        text = _strip_ansi(res.stdout or res.stderr or "").strip()
-        if not text:
+        lines = _strip_colab_chatter_lines(res.stdout or res.stderr or "")
+        if not lines:
             return None
-        return text.splitlines()[0].strip()
+        return lines[0]
 
     def _get_usage_summary(self) -> str | None:
         try:
@@ -975,8 +989,10 @@ class ColabCliManager:
             return None
         if res.returncode != 0:
             return None
-        text = _strip_ansi(res.stdout or res.stderr or "").strip()
-        return text or None
+        lines = _strip_colab_chatter_lines(res.stdout or res.stderr or "")
+        if not lines:
+            return None
+        return " · ".join(lines)
 
     def _snapshot_oauth_state(
         self,

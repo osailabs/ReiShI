@@ -695,7 +695,14 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
             ) : (
               <Badge tone="slate">Not connected</Badge>
             )}
-            {colabUsageSummary && <Badge tone="blue">{colabUsageSummary}</Badge>}
+            {colabUsageSummary && (
+              <span
+                title={colabUsageSummary}
+                className="inline-flex max-w-full items-center truncate rounded-md border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 font-mono text-[10.5px] font-medium text-blue-300 sm:max-w-[460px]"
+              >
+                <span className="truncate">{colabUsageSummary}</span>
+              </span>
+            )}
             {colabSessions.length > 0 && (
               <Badge tone="emerald">
                 {colabSessions.length} active runtime{colabSessions.length === 1 ? '' : 's'}

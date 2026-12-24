@@ -502,8 +502,8 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
             className="mt-3 rounded-lg border border-white/[0.08] bg-[#040507] p-3 text-xs"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <Cloud className="h-4 w-4 text-[#93b4ff]" />
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Cloud className="h-4 w-4 shrink-0 text-[#93b4ff]" />
                 <span className="font-mono font-semibold text-slate-100">
                   Google Colab OAuth (OS Keychain)
                 </span>
@@ -520,7 +520,12 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
                   <Badge tone="slate">Not connected</Badge>
                 )}
                 {colabAuth?.usage_summary && (
-                  <Badge tone="blue">{colabAuth.usage_summary}</Badge>
+                  <span
+                    title={colabAuth.usage_summary}
+                    className="inline-flex max-w-full items-center truncate rounded-md border border-blue-500/30 bg-blue-500/10 px-2 py-0.5 font-mono text-[10.5px] font-medium text-blue-300"
+                  >
+                    <span className="truncate">{colabAuth.usage_summary}</span>
+                  </span>
                 )}
               </div>
 
