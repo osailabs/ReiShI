@@ -2212,7 +2212,13 @@ def create_app(
             max_raw_rows_per_table=max_raw_rows_per_table,
         )
         with reader_lock:
-            exporter = RsiDatasetExporter(cfg, base_dir=base_dir, db=db, telemetry_reader=reader)
+            exporter = RsiDatasetExporter(
+                cfg,
+                base_dir=base_dir,
+                db=db,
+                telemetry_reader=reader,
+                artifact_store=artifact_store,
+            )
             summary = exporter.get_summary(opts)
         return DatasetExportSummaryResponse(**summary.model_dump(mode="json"))
 
@@ -2235,7 +2241,13 @@ def create_app(
             max_raw_rows_per_table=max_raw_rows_per_table,
         )
         with reader_lock:
-            exporter = RsiDatasetExporter(cfg, base_dir=base_dir, db=db, telemetry_reader=reader)
+            exporter = RsiDatasetExporter(
+                cfg,
+                base_dir=base_dir,
+                db=db,
+                telemetry_reader=reader,
+                artifact_store=artifact_store,
+            )
             raw_bytes, media_type, filename, summary = exporter.serialize_export(
                 fmt=fmt, options=opts
             )

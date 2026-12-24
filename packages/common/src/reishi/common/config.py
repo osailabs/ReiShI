@@ -240,6 +240,10 @@ class MCPConfig(_StrictModel):
     sql_max_bytes: int = Field(default=65536, gt=0)
     chart_render_dpi: int = Field(default=160, gt=0)
     max_duplicate_idea_cosine: float = Field(default=0.92, gt=0.0, le=1.0)
+    record_tool_traces: bool = True
+    trace_dir: str = "./data/mcp_traces"
+    trace_max_response_bytes: int = Field(default=65536, gt=0)
+    trace_sync_to_artifact_store: bool = True
 
 
 class AutoIngestConfig(_StrictModel):

@@ -40,7 +40,7 @@ const FORMAT_CARDS: {
     id: 'zip',
     label: 'Full RSI Bundle',
     ext: '.zip',
-    desc: 'Manifest + SHA-256 + all signals, SFT chat, DPO pairs, incidents/negatives & raw telemetry.',
+    desc: 'Manifest + SHA-256 + all signals, SFT chat, DPO pairs, MCP tool traces, incidents & raw telemetry.',
     icon: FileArchive,
   },
   {
@@ -317,7 +317,7 @@ export function DatasetExportModal({ open, onClose }: DatasetExportModalProps) {
                     <strong className="text-slate-100">{summary.total_records.toLocaleString()}</strong>
                   </span>
                   <span>
-                    {summary.experiments_count} exp · {summary.runs_count} runs · {summary.journal_entries_count} journal · {summary.skeptic_reviews_count} skeptic
+                    {summary.experiments_count} exp · {summary.runs_count} runs · {summary.journal_entries_count} journal · {summary.skeptic_reviews_count} skeptic · {summary.mcp_tool_traces_count ?? 0} mcp traces
                   </span>
                 </div>
               </div>

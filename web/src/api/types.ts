@@ -674,6 +674,8 @@ export interface DatasetExportSummaryResponse {
   anomalies_count: number;
   journal_entries_count: number;
   skeptic_reviews_count: number;
+  mcp_tool_traces_count?: number;
+  mcp_sessions_count?: number;
   raw_telemetry_rows: number;
   counts_by_record_type: Record<string, number>;
   counts_by_polarity: Record<string, number>;

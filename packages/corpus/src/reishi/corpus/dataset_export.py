@@ -29,7 +29,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from reishi.common.config import ReishiConfig
 from reishi.common.paths import atomic_write_bytes
 from reishi.common.provenance import compute_sha256_hex
+from reishi.storage.artifacts import ArtifactStore
 from reishi.storage.database import DatabaseManager, DatabaseRole
+from reishi.storage.mcp_traces import (
+    McpToolTraceRecord,
+    group_traces_by_session,
+    read_mcp_traces,
+)
 from reishi.storage.models import (
     AgentReview,
     ErrorEvent,
@@ -130,6 +136,8 @@ class DatasetExportSummary(_StrictModel):
     anomalies_count: int = 0
     journal_entries_count: int = 0
     skeptic_reviews_count: int = 0
+    mcp_tool_traces_count: int = 0
+    mcp_sessions_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
@@ -285,9 +293,11 @@ class RsiDatasetExporter:
         base_dir: Path | None = None,
         db: DatabaseManager | None = None,
         telemetry_reader: DuckDBTelemetryReader | None = None,
+        artifact_store: ArtifactStore | None = None,
     ) -> None:
         self._cfg = cfg
         self._base_dir = base_dir
+        self._artifact_store = artifact_store
         self._owns_db = db is None
         self._owns_reader = telemetry_reader is None
         self._db = (
@@ -1151,6 +1161,218 @@ class RsiDatasetExporter:
                 )
             )
 
+        # 12b. MCP Tool-Call & Multi-Turn Session Trajectories (second-order RSI agent traces)
+        mcp_traces = read_mcp_traces(
+            self._cfg,
+            base_dir=self._base_dir,
+            artifact_store=self._artifact_store,
+            include_remote=True,
+        )
+        run_by_id: dict[str, Run] = {r.run_id: r for r in runs}
+        inc_by_id: dict[str, Incident] = {i.incident_id: i for i in incidents}
+
+        if axis_filter:
+            valid_exp_ids = set(exp_by_id)
+            valid_run_ids = set(run_by_id)
+            mcp_traces = [
+                tr
+                for tr in mcp_traces
+                if (
+                    str(tr.arguments.get("axis", "")).strip() == axis_filter
+                    or any(eid in valid_exp_ids for eid in tr.linked_experiment_ids)
+                    or any(rid in valid_run_ids for rid in tr.linked_run_ids)
+                )
+            ]
+
+        def _score_linked_outcomes(
+            exp_ids: list[str],
+            r_ids: list[str],
+            inc_ids: list[str],
+            *,
+            had_error: bool,
+        ) -> tuple[SignalPolarity, float, dict[str, Any]]:
+            linked_verdicts: list[str] = []
+            best_m_flop: float | None = None
+            has_pareto = False
+            has_failure = False
+            resolved_inc = False
+
+            for eid in exp_ids:
+                exp_obj = exp_by_id.get(eid)
+                if exp_obj is None:
+                    continue
+                linked_verdicts.append(exp_obj.verdict)
+                if exp_obj.verdict in {"refuted", "invalid"} or exp_obj.is_confounded:
+                    has_failure = True
+                for er in runs_by_exp.get(eid, []):
+                    if er.is_pareto_frontier:
+                        has_pareto = True
+                    if er.m_flop is not None and (best_m_flop is None or er.m_flop > best_m_flop):
+                        best_m_flop = float(er.m_flop)
+                    if er.status in {"failed", "pruned"}:
+                        has_failure = True
+
+            for rid in r_ids:
+                r_obj = run_by_id.get(rid)
+                if r_obj is None:
+                    continue
+                if r_obj.is_pareto_frontier:
+                    has_pareto = True
+                if r_obj.m_flop is not None and (best_m_flop is None or r_obj.m_flop > best_m_flop):
+                    best_m_flop = float(r_obj.m_flop)
+                if r_obj.status in {"failed", "pruned"}:
+                    has_failure = True
+
+            for iid in inc_ids:
+                inc_obj = inc_by_id.get(iid)
+                if inc_obj is not None and inc_obj.status in {"resolved", "mitigated"}:
+                    resolved_inc = True
+
+            outcome_meta = {
+                "linked_verdicts": sorted(set(linked_verdicts)),
+                "best_m_flop": best_m_flop,
+                "has_pareto": has_pareto,
+                "resolved_incident": resolved_inc,
+                "had_error": had_error,
+            }
+            if had_error:
+                return "negative", -0.70, outcome_meta
+            if has_pareto or "confirmed" in linked_verdicts or (best_m_flop is not None and best_m_flop > 1.0):
+                bonus = 0.15 if has_pareto else 0.0
+                if best_m_flop is not None and best_m_flop > 1.0:
+                    bonus += min(0.15, 0.25 * math.log(best_m_flop))
+                return "positive", _clamp_strength(0.65 + bonus), outcome_meta
+            if resolved_inc:
+                return "positive", 0.65, outcome_meta
+            if has_failure:
+                return "negative", -0.60, outcome_meta
+            return "neutral", 0.15, outcome_meta
+
+        for tr in mcp_traces:
+            pol, strength, outcome_meta = _score_linked_outcomes(
+                tr.linked_experiment_ids,
+                tr.linked_run_ids,
+                tr.linked_incident_ids,
+                had_error=(tr.status == "error"),
+            )
+            prompt_txt = (
+                f"MCP Session [{tr.session_id}] Step #{tr.seq} ({tr.tool_category}): "
+                f"Choose and execute the appropriate ReiShI MCP tool call."
+            )
+            resp_payload: dict[str, Any] = {
+                "tool_name": tr.tool_name,
+                "arguments": tr.arguments,
+                "status": tr.status,
+                "latency_ms": tr.latency_ms,
+                "response": tr.response,
+            }
+            if tr.status == "error":
+                resp_payload["error_type"] = tr.error_type
+                resp_payload["error_message"] = tr.error_message
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("mcp_tool_call", tr.trace_id),
+                    record_type="mcp_tool_call",
+                    signal_polarity=pol,
+                    signal_strength=strength,
+                    prompt=prompt_txt,
+                    response=_compact_json(resp_payload),
+                    labels={
+                        "session_id": tr.session_id,
+                        "seq": tr.seq,
+                        "tool_name": tr.tool_name,
+                        "tool_category": tr.tool_category,
+                        "status": tr.status,
+                        "linked_experiment_ids": tr.linked_experiment_ids,
+                        "linked_run_ids": tr.linked_run_ids,
+                        **outcome_meta,
+                    },
+                    raw=tr.model_dump(mode="json"),
+                    provenance=_prov("mcp_traces", tr.trace_id, tr.ts),
+                )
+            )
+
+        sessions_map = group_traces_by_session(mcp_traces)
+        scored_sessions: list[tuple[str, list[McpToolTraceRecord], SignalPolarity, float, dict[str, Any]]] = []
+        for sess_id, sess_traces in sessions_map.items():
+            all_exp_ids: list[str] = []
+            all_run_ids: list[str] = []
+            all_inc_ids: list[str] = []
+            error_count = 0
+            for tr in sess_traces:
+                if tr.status == "error":
+                    error_count += 1
+                for eid in tr.linked_experiment_ids:
+                    if eid not in all_exp_ids:
+                        all_exp_ids.append(eid)
+                for rid in tr.linked_run_ids:
+                    if rid not in all_run_ids:
+                        all_run_ids.append(rid)
+                for iid in tr.linked_incident_ids:
+                    if iid not in all_inc_ids:
+                        all_inc_ids.append(iid)
+
+            sess_pol, sess_strength, sess_meta = _score_linked_outcomes(
+                all_exp_ids,
+                all_run_ids,
+                all_inc_ids,
+                had_error=(error_count > 0 and not all_exp_ids and not all_run_ids),
+            )
+            if error_count > 0 and sess_pol == "positive":
+                sess_strength = _clamp_strength(sess_strength - min(0.25, 0.05 * error_count))
+
+            scored_sessions.append((sess_id, sess_traces, sess_pol, sess_strength, sess_meta))
+            tool_sequence = [t.tool_name for t in sess_traces]
+            trajectory_steps = [
+                {
+                    "seq": t.seq,
+                    "tool_name": t.tool_name,
+                    "arguments": t.arguments,
+                    "status": t.status,
+                    "latency_ms": t.latency_ms,
+                    "response": t.response,
+                    "error_type": t.error_type,
+                    "error_message": t.error_message,
+                }
+                for t in sess_traces
+            ]
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("mcp_session_trajectory", sess_id),
+                    record_type="mcp_session_trajectory",
+                    signal_polarity=sess_pol,
+                    signal_strength=sess_strength,
+                    prompt=(
+                        f"Autonomous ReiShI Research Session [{sess_id}]: Execute a multi-step "
+                        f"MCP tool workflow ({len(sess_traces)} calls) to inspect telemetry, "
+                        f"design/steer experiments, and verify outcomes."
+                    ),
+                    response=_compact_json(
+                        {
+                            "session_id": sess_id,
+                            "tool_sequence": tool_sequence,
+                            "steps": trajectory_steps,
+                            "outcome": sess_meta,
+                        }
+                    ),
+                    labels={
+                        "session_id": sess_id,
+                        "num_calls": len(sess_traces),
+                        "error_count": error_count,
+                        "tool_sequence": tool_sequence[:25],
+                        "linked_experiment_ids": all_exp_ids,
+                        "linked_run_ids": all_run_ids,
+                        **sess_meta,
+                    },
+                    raw={
+                        "session_id": sess_id,
+                        "trajectory": trajectory_steps,
+                        "outcome": sess_meta,
+                    },
+                    provenance=_prov("mcp_traces.sessions", sess_id, sess_traces[0].ts),
+                )
+            )
+
         # Raw Parquet telemetry rows (for raw_telemetry.jsonl / offline training & analytics)
         raw_telemetry_count = 0
         if opts.include_raw and opts.max_raw_rows_per_table > 0:
@@ -1290,6 +1512,46 @@ class RsiDatasetExporter:
                     )
                     emitted += 1
 
+        # 13c. Outcome-ranked MCP tool-use trajectory preference pairs (winning vs losing sessions)
+        pos_sessions = [s for s in scored_sessions if s[2] == "positive"]
+        neg_sessions = [s for s in scored_sessions if s[2] == "negative"]
+        mcp_pair_emitted = 0
+        for p_sid, p_traces, _pp, p_score, p_meta in pos_sessions:
+            for n_sid, n_traces, _np, n_score, n_meta in neg_sessions:
+                if p_sid == n_sid or mcp_pair_emitted >= 25:
+                    continue
+                pairs.append(
+                    PreferencePairRecord(
+                        pair_id=_stable_record_id("dpo_mcp_trajectory", f"{p_sid}>{n_sid}"),
+                        pair_kind="mcp_trajectory_outcome_pair",
+                        prompt=(
+                            "Operate the ReiShI MCP server to inspect research telemetry, "
+                            "avoid tool/experiment errors, and achieve a confirmed frontier win."
+                        ),
+                        chosen=_compact_json(
+                            {
+                                "session_id": p_sid,
+                                "tool_sequence": [t.tool_name for t in p_traces],
+                                "outcome": p_meta,
+                            }
+                        ),
+                        rejected=_compact_json(
+                            {
+                                "session_id": n_sid,
+                                "tool_sequence": [t.tool_name for t in n_traces],
+                                "outcome": n_meta,
+                            }
+                        ),
+                        margin=max(0.1, round(abs(p_score - n_score), 4)),
+                        labels={
+                            "chosen_session_id": p_sid,
+                            "rejected_session_id": n_sid,
+                        },
+                        provenance=_prov("mcp_traces.sessions", f"{p_sid}>{n_sid}", p_traces[-1].ts),
+                    )
+                )
+                mcp_pair_emitted += 1
+
         all_recs = [*signals, *raw_records]
         polarity_counts = Counter(r.signal_polarity for r in all_recs)
         type_counts = Counter(r.record_type for r in all_recs)
@@ -1310,6 +1572,8 @@ class RsiDatasetExporter:
             anomalies_count=len(anomalies_rows),
             journal_entries_count=len(journals),
             skeptic_reviews_count=len(reviews),
+            mcp_tool_traces_count=len(mcp_traces),
+            mcp_sessions_count=len(sessions_map),
             raw_telemetry_rows=raw_telemetry_count,
             counts_by_record_type=dict(sorted(type_counts.items())),
             counts_by_polarity={
@@ -1423,11 +1687,20 @@ class RsiDatasetExporter:
         if raw_jsonl:
             raw_jsonl += "\n"
 
+        mcp_jsonl = "\n".join(
+            _compact_json(r.model_dump(mode="json"))
+            for r in payload.signals
+            if r.record_type in {"mcp_tool_call", "mcp_session_trajectory"}
+        )
+        if mcp_jsonl:
+            mcp_jsonl += "\n"
+
         files: dict[str, bytes] = {
             "all_signals.jsonl": all_jsonl.encode("utf-8"),
             "sft_messages.jsonl": sft_jsonl.encode("utf-8"),
             "dpo_preferences.jsonl": dpo_jsonl.encode("utf-8"),
             "incidents_and_negatives.jsonl": neg_jsonl.encode("utf-8"),
+            "mcp_tool_traces.jsonl": mcp_jsonl.encode("utf-8"),
             "raw_telemetry.jsonl": raw_jsonl.encode("utf-8"),
         }
         manifest = {

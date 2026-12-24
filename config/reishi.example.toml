@@ -256,3 +256,7 @@ sql_max_rows = 500
 sql_max_bytes = 65536
 chart_render_dpi = 160
 max_duplicate_idea_cosine = 0.92 # circuit-breaker threshold for looping proposals
+record_tool_traces = true # log all MCP tool calls as JSONL trajectories for RSI training
+trace_dir = "./data/mcp_traces"
+trace_max_response_bytes = 65536
+trace_sync_to_artifact_store = true # in remote mode, mirror traces to S3/RustFS artifact bucket

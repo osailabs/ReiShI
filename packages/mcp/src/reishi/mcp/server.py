@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import inspect
 import json
+import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from mcp import types
 from mcp.server.mcpserver import MCPServer
@@ -12,6 +17,7 @@ from reishi.common.config import ReishiConfig
 from reishi.mcp.charts import ChartView, FrontierXAxis
 from reishi.mcp.tools import ReishiMcpService
 from reishi.storage.incident_repo import ErrorPhase, IncidentSeverity
+from reishi.storage.mcp_traces import McpTraceLogger
 
 _SERVER_INSTRUCTIONS = (
     "ReiShI autonomous pretraining research control & observability server. "
@@ -30,15 +36,76 @@ def _text_block(payload: Any) -> list[types.TextContent]:
     return [types.TextContent(type="text", text=_json_text(payload))]
 
 
+class _TracingMCPServer(MCPServer):
+    """MCPServer subclass that logs every tool invocation via `McpTraceLogger`."""
+
+    def __init__(
+        self,
+        *,
+        trace_logger: McpTraceLogger,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.reishi_trace_logger: McpTraceLogger = trace_logger
+
+    def tool(self, *tool_args: Any, **tool_kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:  # type: ignore[override]
+        inner_decorator = super().tool(*tool_args, **tool_kwargs)
+        trace_logger = self.reishi_trace_logger
+
+        def _decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+            sig = inspect.signature(fn)
+            explicit_name = tool_kwargs.get("name")
+            tool_name = str(explicit_name) if explicit_name else fn.__name__
+
+            @functools.wraps(fn)
+            def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                bound_args: dict[str, Any] = {}
+                with contextlib.suppress(Exception):
+                    bound = sig.bind_partial(*args, **kwargs)
+                    bound.apply_defaults()
+                    bound_args = dict(bound.arguments)
+                t0 = time.perf_counter()
+                try:
+                    result = fn(*args, **kwargs)
+                except BaseException as exc:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    with contextlib.suppress(Exception):
+                        trace_logger.record(
+                            tool_name,
+                            bound_args,
+                            status="error",
+                            latency_ms=elapsed_ms,
+                            error=exc,
+                        )
+                    raise
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                with contextlib.suppress(Exception):
+                    trace_logger.record(
+                        tool_name,
+                        bound_args,
+                        status="ok",
+                        latency_ms=elapsed_ms,
+                        raw_result=result,
+                    )
+                return result
+
+            return cast(Callable[..., Any], inner_decorator(_wrapped))
+
+        return _decorate
+
+
 def create_mcp_server(
     cfg: ReishiConfig,
     *,
     base_dir: Path | None = None,
     service: ReishiMcpService | None = None,
+    trace_logger: McpTraceLogger | None = None,
 ) -> MCPServer:
     """Create and configure the official MCP v2.x ``MCPServer`` with all ReiShI tools."""
     svc = service if service is not None else ReishiMcpService(cfg, base_dir=base_dir)
-    server = MCPServer(
+    logger = trace_logger if trace_logger is not None else McpTraceLogger(cfg, base_dir=base_dir)
+    server = _TracingMCPServer(
+        trace_logger=logger,
         name="reishi",
         version="0.1.0",
         instructions=_SERVER_INSTRUCTIONS,
@@ -1227,16 +1294,25 @@ def run_mcp_server(
     eff_host = host or cfg.mcp.bind_host
     eff_port = port if port is not None else cfg.mcp.bind_port
 
-    with ReishiMcpService(cfg, base_dir=base_dir) as service:
-        server = create_mcp_server(cfg, base_dir=base_dir, service=service)
-        if eff_transport == "stdio":
-            server.run(transport="stdio")
-        elif eff_transport == "streamable-http":
-            server.run(transport="streamable-http", host=eff_host, port=eff_port)
-        else:
-            raise ValueError(
-                f"Unsupported MCP transport {eff_transport!r}; expected 'stdio' or 'streamable-http'."
+    logger = McpTraceLogger(cfg, base_dir=base_dir)
+    try:
+        with ReishiMcpService(cfg, base_dir=base_dir) as service:
+            server = create_mcp_server(
+                cfg,
+                base_dir=base_dir,
+                service=service,
+                trace_logger=logger,
             )
+            if eff_transport == "stdio":
+                server.run(transport="stdio")
+            elif eff_transport == "streamable-http":
+                server.run(transport="streamable-http", host=eff_host, port=eff_port)
+            else:
+                raise ValueError(
+                    f"Unsupported MCP transport {eff_transport!r}; expected 'stdio' or 'streamable-http'."
+                )
+    finally:
+        logger.close()
 
 
 __all__ = [
