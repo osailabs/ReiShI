@@ -122,6 +122,7 @@ from reishi.storage.incident_repo import (
     IncidentSeverity,
     IncidentUpsert,
 )
+from reishi.storage.lineage import assess_run_lineage
 from reishi.storage.models import (
     AgentReview,
     ApprovalRequest,
@@ -501,13 +502,38 @@ class ReishiMcpService:
             anchors = list(
                 session.execute(anchor_stmt.order_by(FrontierAnchor.promoted_at.desc())).scalars()
             )
-            pareto_runs = list(
-                session.execute(
-                    sa.select(Run)
-                    .where(Run.is_pareto_frontier.is_(True))
-                    .order_by(Run.direct_flops.asc())
-                ).scalars()
+            all_runs = list(session.execute(sa.select(Run)).scalars())
+            all_exps = {e.experiment_id: e for e in session.execute(sa.select(Experiment)).scalars()}
+            runs_by_id = {r.run_id: r for r in all_runs}
+            pareto_runs_raw = [r for r in all_runs if r.is_pareto_frontier]
+            pareto_runs_raw.sort(key=lambda r: float(r.direct_flops or 0.0))
+
+        pareto_entries: list[dict[str, Any]] = []
+        excluded_unaccounted_cpt_runs: list[str] = []
+        for r in pareto_runs_raw:
+            lin = assess_run_lineage(r, all_exps.get(r.experiment_id), runs_by_id)
+            if not lin.eligible_for_cumulative_frontier:
+                excluded_unaccounted_cpt_runs.append(r.run_id)
+                continue
+            pareto_entries.append(
+                {
+                    "run_id": r.run_id,
+                    "experiment_id": r.experiment_id,
+                    "tier": r.tier,
+                    "schedule_phase": r.schedule_phase,
+                    "training_origin": lin.origin,
+                    "is_continued_pretrain": lin.is_continued_pretrain,
+                    "upstream_flops_accounted": lin.upstream_flops_accounted,
+                    "direct_flops": r.direct_flops,
+                    "all_in_flops": r.all_in_flops,
+                    "effective_cumulative_flops": lin.effective_cumulative_flops,
+                    "wallclock_gpu_hours": r.wallclock_gpu_hours,
+                    "final_uncheatable_bpb": r.final_uncheatable_bpb,
+                    "m_flop": r.m_flop,
+                    "m_wallclock": r.m_wallclock,
+                }
             )
+        pareto_entries.sort(key=lambda item: float(item["effective_cumulative_flops"] or 0.0))
 
         wf_rows = self.archive_read.get_multiplier_waterfall()
         return {
@@ -529,21 +555,8 @@ class ReishiMcpService:
                 }
                 for a in anchors
             ],
-            "pareto_runs": [
-                {
-                    "run_id": r.run_id,
-                    "experiment_id": r.experiment_id,
-                    "tier": r.tier,
-                    "schedule_phase": r.schedule_phase,
-                    "direct_flops": r.direct_flops,
-                    "all_in_flops": r.all_in_flops,
-                    "wallclock_gpu_hours": r.wallclock_gpu_hours,
-                    "final_uncheatable_bpb": r.final_uncheatable_bpb,
-                    "m_flop": r.m_flop,
-                    "m_wallclock": r.m_wallclock,
-                }
-                for r in pareto_runs
-            ],
+            "pareto_runs": pareto_entries,
+            "excluded_unaccounted_cpt_runs": excluded_unaccounted_cpt_runs,
             "multiplier_waterfall": [
                 {
                     "generation_seq": w.generation_seq,

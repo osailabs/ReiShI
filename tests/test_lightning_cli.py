@@ -348,3 +348,173 @@ def test_missing_cli_binary_errors_cleanly(tmp_path: Path, monkeypatch: pytest.M
     assert st.cli_installed is False
     with pytest.raises(LightningCliError, match="not installed"):
         mgr.start_studio("s1")
+
+
+def test_lightning_oauth_return_code_submission_retry_and_api(tmp_path: Path) -> None:
+    import queue
+
+    from fastapi.testclient import TestClient
+
+    from reishi.api.app import create_app
+
+    cfg, db, store = _make_setup(tmp_path)
+    state = {"authenticated": False}
+    spawned_cmds: list[list[str]] = []
+    received_codes: list[str] = []
+
+    def fake_runner(
+        cmd: list[str],
+        *,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float = 60.0,
+        env: dict[str, str] | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        args = cmd[1:]
+        if args == ["--version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="lightning 2026.12.23\n", stderr="")
+        if args[:2] == ["auth", "status"]:
+            if not state["authenticated"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout=json.dumps({"error": {"code": "UNAUTHENTICATED", "message": "Not logged in."}}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "username": "osai-researcher",
+                        "email": "research@osailabs.ai",
+                        "source": "keychain",
+                        "teamspace": "osailabs/frontier",
+                    }
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unauthenticated")
+
+    class _InteractiveOAuthPopen:
+        def __init__(self, cmd: list[str], *args: Any, **kwargs: Any) -> None:
+            spawned_cmds.append(list(cmd))
+            assert kwargs.get("stdin") == subprocess.PIPE
+            self._lines: queue.Queue[str] = queue.Queue()
+            self._lines.put("Open: https://platform.lightning.ai/oidc/authorize?client_id=cli\n")
+            self._rc: int | None = None
+            self.closed = False
+            self.stdout = self
+            self.stdin = self
+
+        def readline(self) -> str:
+            return self._lines.get()
+
+        def write(self, data: str) -> int:
+            code = data.strip()
+            received_codes.append(code)
+            if code == "valid-return-key-999":
+                state["authenticated"] = True
+                self._rc = 0
+                self._lines.put("Logged in successfully.\n")
+                self._lines.put("")
+            else:
+                self._lines.put(
+                    "That code was not accepted. It works once and expires after a minute. Try again.\n"
+                )
+            return len(data)
+
+        def flush(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+            if self._rc is None:
+                self._rc = -15
+                self._lines.put("")
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            self.close()
+
+        def kill(self) -> None:
+            self.close()
+
+        def wait(self, timeout: float | None = None) -> int:
+            while self._rc is None:
+                pass
+            return self._rc
+
+    mgr = LightningCliManager(
+        cfg,
+        base_dir=tmp_path,
+        db=db,
+        artifact_store=store,
+        subprocess_runner=fake_runner,
+        popen_factory=_InteractiveOAuthPopen,
+    )
+
+    # No active session yet -> submitting code fails cleanly
+    with pytest.raises(LightningCliError, match="No active Lightning AI OAuth"):
+        mgr.complete_oauth_login("orphan-code")
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        mgr.complete_oauth_login("   ")
+
+    with pytest.raises(ValueError, match="single line"):
+        mgr.complete_oauth_login("line1\nline2")
+
+    # Start OAuth -> spawns `--no-browser` and requests return code
+    started = mgr.start_oauth_login()
+    assert started.started is True
+    assert started.state == "pending_consent"
+    assert started.needs_return_code is True
+    assert started.auth_url == "https://platform.lightning.ai/oidc/authorize?client_id=cli"
+    assert "--no-browser" in spawned_cmds[0]
+
+    # Invalid return code keeps session alive and reports rejection detail
+    rejected = mgr.complete_oauth_login("expired-key")
+    assert rejected.authenticated is False
+    assert rejected.oauth_flow_state == "pending_consent"
+    assert rejected.needs_return_code is True
+    assert "not accepted" in rejected.detail.lower()
+
+    # Valid return code finishes login via stdin -> OS keychain authenticated
+    done = mgr.complete_oauth_login("valid-return-key-999")
+    assert done.authenticated is True
+    assert done.oauth_flow_state == "authenticated"
+    assert done.needs_return_code is False
+    assert done.email == "research@osailabs.ai"
+    assert received_codes == ["expired-key", "valid-return-key-999"]
+
+    # FastAPI endpoint test for POST /api/lightning/auth/oauth/start?force_restart=true & /complete
+    state["authenticated"] = False
+    received_codes.clear()
+    app = create_app(
+        cfg,
+        base_dir=tmp_path,
+        lightning_manager=mgr,
+    )
+    with TestClient(app) as client:
+        r_start = client.post("/api/lightning/auth/oauth/start?force_restart=true")
+        assert r_start.status_code == 200
+        body = r_start.json()
+        assert body["state"] == "pending_consent"
+        assert body["needs_return_code"] is True
+        assert body["auth_url"].startswith("https://platform.lightning.ai/oidc/authorize")
+
+        r_bad = client.post("/api/lightning/auth/oauth/complete", json={"code": "   "})
+        assert r_bad.status_code == 400
+
+        r_ok = client.post(
+            "/api/lightning/auth/oauth/complete",
+            json={"code": "valid-return-key-999"},
+        )
+        assert r_ok.status_code == 200
+        ok_body = r_ok.json()
+        assert ok_body["authenticated"] is True
+        assert ok_body["email"] == "research@osailabs.ai"
+        assert ok_body["needs_return_code"] is False

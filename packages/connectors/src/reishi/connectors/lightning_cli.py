@@ -128,6 +128,7 @@ class LightningAuthStatus(_StrictFrozenModel):
     expires_at: str | None = None
     oauth_flow_state: Literal["idle", "pending_consent", "authenticated", "error"] = "idle"
     oauth_auth_url: str | None = None
+    needs_return_code: bool = False
     detail: str = ""
 
 
@@ -140,6 +141,7 @@ class LightningOAuthStartResult(_StrictFrozenModel):
     username: str | None = None
     email: str | None = None
     state: Literal["pending_consent", "authenticated", "error"]
+    needs_return_code: bool = False
     detail: str
 
 
@@ -622,7 +624,9 @@ class LightningCliManager:
         self._oauth_state: Literal["idle", "pending_consent", "authenticated", "error"] = "idle"
         self._oauth_url: str | None = None
         self._oauth_detail: str = ""
+        self._oauth_needs_code: bool = False
         self._oauth_proc: Any | None = None
+        self._oauth_feedback_evt = threading.Event()
         self._studio_cache: dict[str, LightningStudioInfo] = {}
 
     @property
@@ -741,6 +745,15 @@ class LightningCliManager:
             flow_state = self._oauth_state
             flow_url = self._oauth_url
             flow_detail = self._oauth_detail
+            flow_needs_code = self._oauth_needs_code
+            if (
+                flow_state == "pending_consent"
+                and self._oauth_proc is not None
+                and self._oauth_proc.poll() is not None
+            ):
+                # Subprocess exited without completing auth
+                self._oauth_needs_code = False
+                flow_needs_code = False
 
         api_key = self._cfg.resolve_secret(
             self._cfg.connectors.lightning.api_key_env,
@@ -840,8 +853,10 @@ class LightningCliManager:
             with self._oauth_lock:
                 self._oauth_state = "authenticated"
                 self._oauth_url = None
+                self._oauth_needs_code = False
                 flow_state = "authenticated"
                 flow_url = None
+                flow_needs_code = False
         elif flow_detail:
             detail = flow_detail
 
@@ -859,11 +874,30 @@ class LightningCliManager:
             expires_at=expires_at,
             oauth_flow_state=flow_state,
             oauth_auth_url=flow_url,
+            needs_return_code=flow_needs_code,
             detail=detail,
         )
 
-    def start_oauth_login(self) -> LightningOAuthStartResult:
-        """Launch non-blocking `lightning login` browser OAuth flow storing tokens in OS keychain."""
+    def _terminate_oauth_proc_locked(self) -> None:
+        proc = self._oauth_proc
+        self._oauth_proc = None
+        self._oauth_needs_code = False
+        if proc is None:
+            return
+        with suppress(Exception):
+            stdin_stream = getattr(proc, "stdin", None)
+            if stdin_stream is not None:
+                stdin_stream.close()
+        with suppress(Exception):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    proc.kill()
+
+    def start_oauth_login(self, *, force_restart: bool = False) -> LightningOAuthStartResult:
+        """Launch non-blocking `lightning login --no-browser` OAuth flow saving to OS keychain."""
         current = self.get_auth_status()
         if not current.cli_installed or not current.cli_path:
             return LightningOAuthStartResult(
@@ -875,7 +909,7 @@ class LightningCliManager:
                     "Install via: curl -LsSf https://lightning.ai/cli/install.sh | sh"
                 ),
             )
-        if current.authenticated:
+        if current.authenticated and not force_restart:
             return LightningOAuthStartResult(
                 started=False,
                 already_authenticated=True,
@@ -887,7 +921,8 @@ class LightningCliManager:
 
         with self._oauth_lock:
             if (
-                self._oauth_state == "pending_consent"
+                not force_restart
+                and self._oauth_state == "pending_consent"
                 and self._oauth_proc is not None
                 and self._oauth_proc.poll() is None
             ):
@@ -896,23 +931,33 @@ class LightningCliManager:
                     already_authenticated=False,
                     auth_url=self._oauth_url,
                     state="pending_consent",
-                    detail="Lightning AI OAuth login is already in progress in your browser.",
+                    needs_return_code=self._oauth_needs_code,
+                    detail=(
+                        self._oauth_detail
+                        or "Lightning AI OAuth login is already in progress. Open the link and paste the return code."
+                    ),
                 )
 
-            cmd = [current.cli_path, "login"]
+            if force_restart:
+                self._terminate_oauth_proc_locked()
+
+            cmd = [current.cli_path, "login", "--no-browser"]
             if not self._cfg.connectors.lightning.use_keychain:
                 cmd.append("--no-keychain")
 
             try:
                 proc = self._popen(
                     cmd,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    bufsize=1,
                     env=self._build_cli_env(),
                 )
             except OSError as exc:
                 self._oauth_state = "error"
+                self._oauth_needs_code = False
                 self._oauth_detail = f"Failed to launch `lightning login`: {exc}"
                 return LightningOAuthStartResult(
                     started=False,
@@ -923,7 +968,12 @@ class LightningCliManager:
             self._oauth_proc = proc
             self._oauth_state = "pending_consent"
             self._oauth_url = None
-            self._oauth_detail = "Complete Lightning AI sign-in in your browser; credentials save to OS keychain."
+            self._oauth_needs_code = True
+            self._oauth_feedback_evt.clear()
+            self._oauth_detail = (
+                "Open the Lightning AI sign-in link in your browser, approve access, "
+                "then paste the return code below to save credentials to OS keychain."
+            )
 
         url_found_evt = threading.Event()
 
@@ -934,29 +984,54 @@ class LightningCliManager:
                 if stream is not None:
                     for raw_line in iter(stream.readline, ""):
                         clean = _strip_ansi(raw_line).strip()
-                        if clean:
-                            collected.append(clean)
-                            url = _extract_https_url(clean)
-                            if url and "lightning.ai" in url.lower():
-                                with self._oauth_lock:
+                        if not clean:
+                            continue
+                        collected.append(clean)
+                        url = _extract_https_url(clean)
+                        if url and "lightning.ai" in url.lower():
+                            with self._oauth_lock:
+                                if self._oauth_proc is proc:
                                     self._oauth_url = url
-                                url_found_evt.set()
+                                    self._oauth_needs_code = True
+                            url_found_evt.set()
+                        else:
+                            lower = clean.lower()
+                            if (
+                                "not accepted" in lower
+                                or "try again" in lower
+                                or "invalid" in lower
+                                or "expired" in lower
+                                or "failed" in lower
+                            ):
+                                with self._oauth_lock:
+                                    if self._oauth_proc is proc:
+                                        self._oauth_detail = clean
+                                self._oauth_feedback_evt.set()
                 rc = proc.wait(timeout=300)
-                if rc == 0:
-                    with self._oauth_lock:
-                        self._oauth_state = "authenticated"
-                        self._oauth_detail = "Lightning AI login saved to OS keychain."
-                else:
-                    msg = collected[-1] if collected else f"`lightning login` exited with code {rc}."
-                    with self._oauth_lock:
-                        self._oauth_state = "error"
-                        self._oauth_detail = msg
+                with self._oauth_lock:
+                    if self._oauth_proc is proc:
+                        self._oauth_needs_code = False
+                        if rc == 0:
+                            self._oauth_state = "authenticated"
+                            self._oauth_url = None
+                            self._oauth_detail = "Lightning AI login saved to OS keychain."
+                        else:
+                            msg = (
+                                collected[-1]
+                                if collected
+                                else f"`lightning login` exited with code {rc}."
+                            )
+                            self._oauth_state = "error"
+                            self._oauth_detail = msg
             except Exception as exc:
                 with self._oauth_lock:
-                    self._oauth_state = "error"
-                    self._oauth_detail = f"Lightning login failed: {exc}"
+                    if self._oauth_proc is proc:
+                        self._oauth_needs_code = False
+                        self._oauth_state = "error"
+                        self._oauth_detail = f"Lightning login failed: {exc}"
             finally:
                 url_found_evt.set()
+                self._oauth_feedback_evt.set()
 
         thread = threading.Thread(
             target=_watch_login,
@@ -964,12 +1039,13 @@ class LightningCliManager:
             daemon=True,
         )
         thread.start()
-        url_found_evt.wait(timeout=2.0)
+        url_found_evt.wait(timeout=2.5)
 
         with self._oauth_lock:
             state: str = self._oauth_state
             url = self._oauth_url
             detail = self._oauth_detail
+            needs_code = self._oauth_needs_code
 
         if state == "authenticated":
             refreshed = self.get_auth_status()
@@ -979,17 +1055,74 @@ class LightningCliManager:
                 username=refreshed.username,
                 email=refreshed.email,
                 state="authenticated",
+                needs_return_code=False,
                 detail=refreshed.detail or detail,
             )
         if state == "error":
-            return LightningOAuthStartResult(started=False, state="error", detail=detail)
+            return LightningOAuthStartResult(
+                started=False,
+                state="error",
+                needs_return_code=False,
+                detail=detail,
+            )
         return LightningOAuthStartResult(
             started=True,
             already_authenticated=False,
             auth_url=url,
             state="pending_consent",
+            needs_return_code=needs_code,
             detail=detail,
         )
+
+    def complete_oauth_login(
+        self,
+        code: str,
+        *,
+        timeout_sec: float = 15.0,
+    ) -> LightningAuthStatus:
+        """Submit the browser return code to a waiting `lightning login --no-browser` process."""
+        cleaned = code.strip()
+        if not cleaned:
+            raise ValueError("Return code must not be empty.")
+        if "\n" in cleaned or "\r" in cleaned:
+            raise ValueError("Return code must be a single line.")
+
+        with self._oauth_lock:
+            proc = self._oauth_proc
+            if proc is None or proc.poll() is not None:
+                self._oauth_needs_code = False
+                raise LightningCliError(
+                    "No active Lightning AI OAuth login is waiting for a return code. "
+                    "Click 'Connect Lightning.ai (OAuth)' to generate a fresh sign-in link."
+                )
+            stdin_stream = getattr(proc, "stdin", None)
+            if stdin_stream is None or getattr(stdin_stream, "closed", False):
+                raise LightningCliError(
+                    "Active Lightning AI OAuth session cannot accept a return code. Restart OAuth."
+                )
+            self._oauth_feedback_evt.clear()
+            try:
+                stdin_stream.write(f"{cleaned}\n")
+                stdin_stream.flush()
+            except OSError as exc:
+                self._oauth_state = "error"
+                self._oauth_needs_code = False
+                self._oauth_detail = f"Failed to send return code to `lightning login`: {exc}"
+                raise LightningCliError(self._oauth_detail) from exc
+
+        # Wait for CLI to accept code & exit 0, or print a rejection/retry prompt
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while time.monotonic() < deadline:
+            if self._oauth_feedback_evt.wait(timeout=0.2):
+                break
+            if proc.poll() is not None:
+                break
+
+        # Brief settle so _watch_login updates _oauth_state after proc exits
+        if proc.poll() is not None:
+            self._oauth_feedback_evt.wait(timeout=1.0)
+
+        return self.get_auth_status()
 
     def _studio_from_json_entry(
         self,

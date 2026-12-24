@@ -71,6 +71,10 @@ class FrontierSeriesItem(_ApiModel):
     schedule_phase: str
     hardware_sku: str
     is_pareto_frontier: bool
+    training_origin: str = "from_scratch"
+    is_continued_pretrain: bool = False
+    upstream_flops_accounted: bool = True
+    parent_checkpoint_run_id: str | None = None
     m_flop: float | None = None
     m_wallclock: float | None = None
     points: list[FrontierPointItem]
@@ -105,6 +109,8 @@ class FrontierViewResponse(_ApiModel):
     domain: str = "overall"
     available_domains: list[str] = Field(default_factory=list)
     x_axis: XAxisType
+    cpt_policy: str = "accounted_only"
+    excluded_unaccounted_cpt_runs: list[str] = Field(default_factory=list)
     bootstrap_mode: bool
     active_anchor: ActiveAnchorItem | None = None
     internal_series: list[FrontierSeriesItem]
@@ -1100,6 +1106,7 @@ class LightningAuthStatusResponse(_ApiModel):
     expires_at: str | None = None
     oauth_flow_state: str = "idle"
     oauth_auth_url: str | None = None
+    needs_return_code: bool = False
     detail: str = ""
 
 
@@ -1110,7 +1117,12 @@ class LightningOAuthStartResponse(_ApiModel):
     username: str | None = None
     email: str | None = None
     state: str
+    needs_return_code: bool = False
     detail: str
+
+
+class LightningOAuthCompleteRequest(_ApiModel):
+    code: str = Field(min_length=1, max_length=2048)
 
 
 class LightningStudioItem(_ApiModel):

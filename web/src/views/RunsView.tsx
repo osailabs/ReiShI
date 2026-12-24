@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { EChartsCoreOption } from 'echarts';
 import { Activity, AlertOctagon, GitCompare, Search, SlidersHorizontal, X } from 'lucide-react';
 import { reishiApi } from '../api/client';
@@ -27,7 +27,8 @@ import {
 import {
   PRIME_COLORS,
   PRIME_MONO_FONT,
-  createVerticalCurtainFill,
+  PRIME_SANS_FONT,
+  chartAreaFill,
   formatCompactFlops,
   formatCompactTokens,
   primeDataZoomSlider,
@@ -158,10 +159,10 @@ const COMPARE_COLORS = [
 
 const DEFAULT_RUNS_CACHE_KEY = '/api/runs?limit=50';
 
-function buildRunsCacheKey(status?: string): string {
+function buildRunsCacheKey(limit: number, status?: string): string {
   const sp = new URLSearchParams();
   if (status) sp.set('status', status);
-  sp.set('limit', '50');
+  sp.set('limit', String(limit));
   return `/api/runs?${sp.toString()}`;
 }
 
@@ -173,6 +174,14 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     () => reishiApi.peekCache<RunsResponse>(DEFAULT_RUNS_CACHE_KEY)?.total ?? 0,
   );
   const [statusFilter, setStatusFilter] = useState('');
+  const [runLimit, setRunLimit] = useState(50);
+  const [runSearch, setRunSearch] = useState('');
+  const visibleRuns = runs.filter(run =>
+    [run.run_id, run.experiment_short_code, run.experiment_title, run.hardware_sku]
+      .join(' ').toLowerCase().includes(runSearch.trim().toLowerCase()));
+  const listRequest = useRef(0);
+  const telemetryRequest = useRef(0);
+  const comparisonRequest = useRef(0);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
     () => reishiApi.peekCache<RunsResponse>(DEFAULT_RUNS_CACHE_KEY)?.items[0]?.run_id ?? null,
   );
@@ -222,7 +231,9 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   }, []);
 
   const fetchComparison = useCallback(async (runIds: string[], axis: CompareXAxis) => {
+    const request = ++comparisonRequest.current;
     if (runIds.length === 0) {
+      setCompareLoading(false);
       setCompareData(null);
       setCompareError(null);
       return;
@@ -231,20 +242,18 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     const cachedCompare = reishiApi.peekCache<CompareRunsResponse>(
       `/api/views/compare?${compareSp.toString()}`,
     );
-    if (cachedCompare) {
-      setCompareData(cachedCompare);
-    } else {
-      setCompareLoading(true);
-    }
+    setCompareData(cachedCompare);
+    setCompareLoading(!cachedCompare);
     setCompareError(null);
     try {
       const res = await reishiApi.compareRuns(runIds, axis);
-      setCompareData(res);
+      if (request === comparisonRequest.current) setCompareData(res);
     } catch (err) {
+      if (request !== comparisonRequest.current) return;
       setCompareError(err instanceof Error ? err.message : String(err));
       setCompareData(null);
     } finally {
-      setCompareLoading(false);
+      if (request === comparisonRequest.current) setCompareLoading(false);
     }
   }, []);
 
@@ -274,7 +283,8 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   }, []);
 
   const fetchRuns = useCallback(async () => {
-    const cacheKey = buildRunsCacheKey(statusFilter || undefined);
+    const request = ++listRequest.current;
+    const cacheKey = buildRunsCacheKey(runLimit, statusFilter || undefined);
     const cached = reishiApi.peekCache<RunsResponse>(cacheKey);
     if (cached) {
       setRuns(cached.items);
@@ -286,8 +296,9 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     try {
       const res = await reishiApi.getRuns({
         status: statusFilter || undefined,
-        limit: 50,
+        limit: runLimit,
       });
+      if (request !== listRequest.current) return;
       setRuns(res.items);
       setTotalRuns(res.total);
       setSelectedRunId((prev) => {
@@ -295,11 +306,12 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         return res.items[0]?.run_id ?? null;
       });
     } catch (err) {
+      if (request !== listRequest.current) return;
       setRunsError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRunsLoading(false);
+      if (request === listRequest.current) setRunsLoading(false);
     }
-  }, [statusFilter]);
+  }, [statusFilter, runLimit]);
 
   useEffect(() => {
     void fetchRuns();
@@ -321,22 +333,21 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   }, [refreshToken]);
 
   const fetchTelemetry = useCallback(async (runId: string) => {
+    const request = ++telemetryRequest.current;
     const cacheKey = `/api/runs/${encodeURIComponent(runId)}/telemetry?limit=500`;
     const cached = reishiApi.peekCache<RunTelemetryResponse>(cacheKey);
-    if (cached) {
-      setTelemetry(cached);
-    } else {
-      setTelemetryLoading(true);
-    }
+    setTelemetry(cached);
+    setTelemetryLoading(!cached);
     setTelemetryError(null);
     try {
       const res = await reishiApi.getRunTelemetry(runId, 500);
-      setTelemetry(res);
+      if (request === telemetryRequest.current) setTelemetry(res);
     } catch (err) {
+      if (request !== telemetryRequest.current) return;
       setTelemetryError(err instanceof Error ? err.message : String(err));
       setTelemetry(null);
     } finally {
-      setTelemetryLoading(false);
+      if (request === telemetryRequest.current) setTelemetryLoading(false);
     }
   }, []);
 
@@ -345,6 +356,8 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     setForensics(null);
     setForensicsError(null);
     if (!selectedRunId) {
+      ++telemetryRequest.current;
+      setTelemetryLoading(false);
       setTelemetry(null);
       return;
     }
@@ -360,14 +373,14 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       const pts = [...s.points]
         .sort((a, b) => a.x - b.x)
         .map((p) => {
-          const y = compareMetric === 'loss' ? p.train_loss : (p.train_bpb ?? p.val_bpb_overall);
-          return y !== null ? [p.x, y] : null;
+          const y = compareMetric === 'loss' ? p.train_loss : p.train_bpb;
+          return y != null && Number.isFinite(y) ? [p.x, y] : null;
         })
         .filter((pair): pair is [number, number] => pair !== null);
 
       if (pts.length > 0) {
         series.push({
-          name: `${baseName} (${compareMetric === 'loss' ? 'loss' : 'train_bpb'})`,
+          name: `${baseName} (${compareMetric === 'loss' ? 'loss' : 'training BPB'})`,
           type: 'line',
           data: pts,
           showSymbol: pts.length <= 16,
@@ -384,7 +397,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           .map((p) => [p.x, p.val_bpb_overall as number]);
         if (valPts.length > 0) {
           series.push({
-            name: `${baseName} (val_bpb)`,
+            name: `${baseName} (validation BPB)`,
             type: 'line',
             data: valPts,
             showSymbol: true,
@@ -405,13 +418,13 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         top: 2,
         right: 12,
         itemGap: 14,
-        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_SANS_FONT, fontSize: 11 },
         pageIconColor: PRIME_COLORS.hero,
         pageTextStyle: { color: PRIME_COLORS.textMuted },
       },
       grid: { top: 44, left: 70, right: showSliders ? 36 : 24, bottom: showSliders ? 84 : 56 },
       dataZoom: [
-        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'ctrl' },
         { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
         ...(showSliders
           ? [primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 })]
@@ -528,7 +541,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     if (trainBpb.length > 0) {
       if (denseCloud) {
         series.push({
-          name: 'train_bpb',
+          name: 'Training BPB',
           type: 'scatter',
           data: trainBpb,
           symbolSize: 3.0,
@@ -537,7 +550,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         });
       } else {
         series.push({
-          name: 'train_bpb',
+          name: 'Training BPB',
           type: 'line',
           data: trainBpb,
           smooth: false,
@@ -550,9 +563,9 @@ export function RunsView({ refreshToken }: RunsViewProps) {
             shadowBlur: 10,
             shadowColor: 'rgba(147, 180, 255, 0.28)',
           },
-          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2 },
+          itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.hero, borderWidth: 2 },
           areaStyle: {
-            color: createVerticalCurtainFill('rgba(147, 180, 255, 0.22)', 4),
+            color: chartAreaFill(),
             origin: 'start',
           },
           ...(cooldownArea ? { markArea: cooldownArea } : {}),
@@ -569,14 +582,14 @@ export function RunsView({ refreshToken }: RunsViewProps) {
 
     if (valBpb.length > 0) {
       series.push({
-        name: 'val_bpb_overall',
+        name: 'Validation BPB',
         type: 'line',
         data: valBpb,
         connectNulls: true,
         symbol: 'circle',
         symbolSize: 7,
         lineStyle: { color: PRIME_COLORS.white, width: 2.1 },
-        itemStyle: { color: '#000000', borderColor: PRIME_COLORS.white, borderWidth: 2 },
+        itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.white, borderWidth: 2 },
       });
     }
 
@@ -589,7 +602,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
 
     if (trainLoss.length > 0) {
       series.push({
-        name: 'train_loss',
+        name: 'Training loss',
         type: denseCloud ? 'scatter' : 'line',
         yAxisIndex: 1,
         data: trainLoss,
@@ -608,20 +621,23 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       backgroundColor: PRIME_COLORS.stageBg,
       tooltip: primeTooltipBase('axis'),
       legend: {
+        type: 'scroll',
+        pageIconColor: PRIME_COLORS.hero,
+        pageTextStyle: { color: PRIME_COLORS.textMuted },
         top: 2,
         right: 12,
         itemGap: 14,
-        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_SANS_FONT, fontSize: 11 },
       },
-      grid: { top: 40, left: 62, right: 62, bottom: showSliders ? 76 : 52 },
+      grid: { top: 55, left: 48, right: 48, bottom: showSliders ? 76 : 52 },
       dataZoom: [
-        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'ctrl' },
         ...(showSliders ? [primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 })] : []),
       ],
       xAxis: {
         type: 'value',
         scale: true,
-        name: effectiveStepXAxis === 'tokens' ? 'TRAINING TOKENS' : 'TRAINING STEPS',
+        name: effectiveStepXAxis === 'tokens' ? 'Training tokens' : 'Training steps',
         nameLocation: 'middle',
         nameGap: 30,
         nameTextStyle: {
@@ -656,7 +672,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         },
         {
           type: 'value',
-          name: 'LOSS',
+          name: 'Loss',
           nameGap: 14,
           nameTextStyle: {
             color: PRIME_COLORS.textMuted,
@@ -700,7 +716,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       xAxis: {
         type: 'value',
         scale: true,
-        name: effectiveStepXAxis === 'tokens' ? 'TRAINING TOKENS' : 'TRAINING STEPS',
+        name: effectiveStepXAxis === 'tokens' ? 'Training tokens' : 'Training steps',
         nameLocation: 'middle',
         nameGap: 28,
         nameTextStyle: {
@@ -743,9 +759,9 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                 symbol: 'circle',
                 symbolSize: 5.5,
                 lineStyle: { color: PRIME_COLORS.hero, width: 1.8 },
-                itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 1.8 },
+                itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.hero, borderWidth: 1.8 },
                 areaStyle: {
-                  color: createVerticalCurtainFill('rgba(147, 180, 255, 0.16)', 5),
+                  color: chartAreaFill(),
                   origin: 'start',
                 },
               }),
@@ -777,20 +793,23 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       backgroundColor: PRIME_COLORS.stageBg,
       tooltip: primeTooltipBase('axis'),
       legend: {
+        type: 'scroll',
+        pageIconColor: PRIME_COLORS.hero,
+        pageTextStyle: { color: PRIME_COLORS.textMuted },
         top: 2,
         right: 12,
         itemGap: 14,
-        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_SANS_FONT, fontSize: 11 },
       },
-      grid: { top: 40, left: 56, right: 64, bottom: showSliders ? 76 : 52 },
+      grid: { top: 55, left: 45, right: 50, bottom: showSliders ? 76 : 52 },
       dataZoom: [
-        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'ctrl' },
         ...(showSliders ? [primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 })] : []),
       ],
       xAxis: {
         type: 'category',
         data: steps,
-        name: 'STEP',
+        name: 'Step',
         nameLocation: 'middle',
         nameGap: 30,
         nameTextStyle: {
@@ -834,27 +853,27 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       ],
       series: [
         {
-          name: 'gpu_sm_util_pct',
+          name: 'GPU utilization (%)',
           type: 'line',
           data: smUtil,
           showSymbol: showDots,
           symbol: 'circle',
           symbolSize: 7,
           lineStyle: { color: PRIME_COLORS.hero, width: 2.2 },
-          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2 },
+          itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.hero, borderWidth: 2 },
         },
         {
-          name: 'mfu_pct',
+          name: 'MFU (%)',
           type: 'line',
           data: mfuPct,
           showSymbol: showDots,
           symbol: 'circle',
           symbolSize: 7,
           lineStyle: { color: PRIME_COLORS.emerald, width: 2.2 },
-          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.emerald, borderWidth: 2 },
+          itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.emerald, borderWidth: 2 },
         },
         {
-          name: 'hbm_alloc_gb',
+          name: 'HBM (GB)',
           type: 'line',
           yAxisIndex: 1,
           data: hbmAlloc,
@@ -862,10 +881,10 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           symbol: 'diamond',
           symbolSize: 7,
           lineStyle: { color: PRIME_COLORS.threshold, width: 1.8 },
-          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.threshold, borderWidth: 1.8 },
+          itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.threshold, borderWidth: 1.8 },
         },
         {
-          name: 'step_time_ms',
+          name: 'Step time (ms)',
           type: 'line',
           yAxisIndex: 1,
           data: stepTimeMs,
@@ -873,9 +892,9 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           symbol: 'circle',
           symbolSize: 6,
           lineStyle: { color: PRIME_COLORS.rose, width: 1.5, type: [4, 4] },
-          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.rose, borderWidth: 1.6 },
+          itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.rose, borderWidth: 1.6 },
         },
-      ],
+      ].filter(s => s.data.some(value => value != null)),
     };
   }, [telemetry, showSliders]);
 
@@ -891,16 +910,19 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         <EmptyState
           icon={<Activity className="h-5 w-5" />}
           title="No Training Runs Found"
+          action={statusFilter && (
+            <button className="telemetry-btn-secondary" type="button" onClick={() => setStatusFilter('')}>Clear status filter</button>
+          )}
           description="No runs match this filter yet. Launch or ingest a training run to inspect step-level loss/BPB trajectories, GPU utilization, optimizer diagnostics, and loss anomalies."
           commandHint="reishi ingest --help"
         />
       ) : (
-        <div className="grid gap-5 xl:grid-cols-12">
+        <div className="grid items-start gap-5 lg:grid-cols-[minmax(300px,26%)_minmax(0,1fr)]">
           {/* Run Selector Sidebar */}
-          <div className="telemetry-panel flex flex-col overflow-hidden xl:col-span-3">
+          <div className="telemetry-panel flex flex-col overflow-hidden">
             <div className="space-y-2 border-b border-slate-800 p-3">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-xs font-semibold text-slate-100">Runs ({totalRuns})</h2>
+                <h2 className="section-title">Runs <span className="ml-1 text-sm font-normal text-slate-400">{visibleRuns.length} / {totalRuns}</span></h2>
                 {compareRunIds.length > 0 && (
                   <button
                     type="button"
@@ -911,11 +933,16 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                   </button>
                 )}
               </div>
+              <div className="relative">
+                <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input className="telemetry-input w-full pl-9" type="search" aria-label="Search loaded runs"
+                  placeholder="Search loaded runs…" value={runSearch} onChange={e => setRunSearch(e.target.value)} />
+              </div>
               <select
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
+                onChange={e => { setStatusFilter(e.target.value); setRunSearch(''); }}
                 aria-label="Filter runs by status"
-                className="telemetry-input w-full font-mono text-xs"
+                className="telemetry-input w-full"
               >
                 <option value="">All statuses</option>
                 {RUN_STATUS_OPTIONS.map((s) => (
@@ -924,12 +951,13 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                   </option>
                 ))}
               </select>
-              <div className="text-[10px] text-slate-500">
-                Check runs to overlay in Multi-Run Comparison (max 10).
+              <div className="text-xs text-slate-400">
+                Select up to 10 runs to compare.
               </div>
             </div>
-            <div className="max-h-[700px] divide-y divide-slate-800/70 overflow-y-auto">
-              {runs.map((run) => {
+            <div className="max-h-64 divide-y divide-slate-800/70 overflow-y-auto lg:max-h-[660px]">
+              {!visibleRuns.length && <p className="p-4 text-center text-xs text-slate-400">No matching runs in this list.</p>}
+              {visibleRuns.map((run) => {
                 const active = run.run_id === selectedRunId;
                 const checked = compareRunIds.includes(run.run_id);
                 return (
@@ -937,33 +965,29 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                     key={run.run_id}
                     className={`flex items-start gap-2.5 px-3 py-3 transition ${
                       active
-                        ? 'border-l-2 border-cyan-400 bg-cyan-500/10'
+                        ? 'border-l-2 border-[#93b4ff] bg-[#93b4ff]/10'
                         : 'hover:bg-obsidian-850/70'
                     }`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
+                      disabled={!checked && compareRunIds.length >= 10}
                       onChange={() => toggleCompareRun(run.run_id)}
                       aria-label={`Compare ${run.run_id}`}
-                      className="mt-0.5 h-3.5 w-3.5 rounded border-slate-600 bg-obsidian-950 accent-cyan-400"
+                      className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer disabled:cursor-not-allowed"
                     />
                     <button
                       type="button"
+                      aria-pressed={active}
                       onClick={() => setSelectedRunId(run.run_id)}
                       className="min-w-0 flex-1 text-left"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate font-mono text-xs font-semibold text-slate-100">
+                          <span className="text-xs font-medium text-slate-100">
                             {run.run_id}
                           </span>
-                          {runIntegrity[run.run_id] && (
-                            <RunInlineTrustBadge
-                              summary={runIntegrity[run.run_id]}
-                              testId={`run-trust-badge-${run.run_id}`}
-                            />
-                          )}
                         </div>
                         <RunStatusBadge status={run.status} />
                       </div>
@@ -974,6 +998,12 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                         </div>
                       )}
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {runIntegrity[run.run_id] && (
+                            <RunInlineTrustBadge
+                              summary={runIntegrity[run.run_id]}
+                              testId={`run-trust-badge-${run.run_id}`}
+                            />
+                          )}
                         <Badge tone="slate">{run.tier}</Badge>
                         <Badge tone="blue">{run.hardware_sku}</Badge>
                         {run.is_pareto_frontier && <Badge tone="emerald">pareto</Badge>}
@@ -983,10 +1013,16 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                 );
               })}
             </div>
+            {runs.length < totalRuns && runLimit < 500 && (
+              <button type="button" className="telemetry-btn-secondary m-3" disabled={runsLoading}
+                onClick={() => setRunLimit(n => Math.min(500, n + 50))}>
+                {runsLoading ? 'Loading…' : 'Load more runs'}
+              </button>
+            )}
           </div>
 
           {/* Telemetry Detail Panel */}
-          <div className="space-y-5 xl:col-span-9">
+          <div className="space-y-5">
             {/* Multi-Run Comparison Panel */}
             {compareRunIds.length > 0 && (
               <div
@@ -1009,7 +1045,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                     <div
                       role="group"
                       aria-label="Comparison X-axis"
-                      className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1"
+                      className="segmented flex-wrap"
                     >
                       {(
                         [
@@ -1024,27 +1060,19 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                           key={axis}
                           type="button"
                           onClick={() => setCompareAxis(axis)}
-                          className={`rounded px-2 py-1 font-mono text-[11px] transition ${
-                            compareAxis === axis
-                              ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-500/40'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
+                          aria-pressed={compareAxis === axis}
                         >
                           {COMPARE_AXIS_LABELS[axis]}
                         </button>
                       ))}
                     </div>
-                    <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-obsidian-950 p-1">
+                    <div className="segmented flex-wrap">
                       {(['bpb', 'loss'] as const).map((m) => (
                         <button
                           key={m}
                           type="button"
                           onClick={() => setCompareMetric(m)}
-                          className={`rounded px-2 py-1 font-mono text-[11px] ${
-                            compareMetric === m
-                              ? 'bg-emerald-500/20 text-emerald-200'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
+                          aria-pressed={compareMetric === m}
                         >
                           {m === 'bpb' ? 'BPB' : 'Loss'}
                         </button>
@@ -1065,7 +1093,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                   <div className="flex h-56 items-center justify-center font-mono text-xs text-slate-400">
                     Loading comparison trajectories…
                   </div>
-                ) : compareData && compareData.series.some((s) => s.points.length > 0) ? (
+                ) : Array.isArray(compareChartOption.series) && compareChartOption.series.length > 0 ? (
                   <EChart
                     option={compareChartOption}
                     height={440}
@@ -1074,7 +1102,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                   />
                 ) : (
                   <div className="flex h-40 items-center justify-center text-xs text-slate-500">
-                    No step_metrics points available yet for the selected run(s).
+                    No measurements for this metric in the selected runs.
                   </div>
                 )}
               </div>
@@ -1102,25 +1130,25 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                 </div>
                 <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums">
                   <div>
-                    <div className="text-[10px] text-slate-500">BPB</div>
+                    <div className="text-[11px] text-slate-400">BPB</div>
                     <div className="text-cyan-300">
                       {formatBpb(toNumeric(selectedRun.final_uncheatable_bpb))}
                     </div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-500">M_FLOP</div>
+                    <div className="text-[11px] text-slate-400">FLOP multiplier</div>
                     <div className="text-emerald-300">
                       {formatMultiplier(toNumeric(selectedRun.m_flop))}
                     </div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-500">M_wall</div>
+                    <div className="text-[11px] text-slate-400">Time multiplier</div>
                     <div className="text-sky-300">
                       {formatMultiplier(toNumeric(selectedRun.m_wallclock))}
                     </div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-500">Direct FLOPs</div>
+                    <div className="text-[11px] text-slate-400">Direct FLOPs</div>
                     <div className="text-slate-200">
                       {formatSci(toNumeric(selectedRun.direct_flops), 2)}
                     </div>
@@ -1143,29 +1171,24 @@ export function RunsView({ refreshToken }: RunsViewProps) {
               </div>
             ) : telemetry ? (
               <>
-                <div className="grid gap-5 lg:grid-cols-2">
+                <div className="grid gap-5 xl:grid-cols-2">
                   <div className="prime-chart-stage p-5">
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span className="inline-block h-2 w-2 rounded-full bg-[#93b4ff]" />
-                        <span className="prime-axis-kicker">
-                          LOSS &amp; BPB ·{' '}
-                          {effectiveStepXAxis === 'tokens' ? 'TOKENS' : 'STEP'} TRAJECTORY
+                        <span className="section-title">
+                          Loss and bits per byte
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                      <div className="flex items-center gap-2">
                         {hasTokensAxis && (
-                          <div className="flex items-center gap-0.5 rounded border border-white/10 bg-white/[0.03] p-0.5">
+                          <div className="segmented">
                             {(['tokens', 'step'] as const).map((axisMode) => (
                               <button
                                 key={axisMode}
                                 type="button"
                                 onClick={() => setStepXAxis(axisMode)}
-                                className={`rounded px-1.5 py-0.5 transition ${
-                                  effectiveStepXAxis === axisMode
-                                    ? 'bg-[#93b4ff]/20 text-[#c9dbff]'
-                                    : 'text-slate-400 hover:text-slate-200'
-                                }`}
+                                aria-pressed={effectiveStepXAxis === axisMode}
                               >
                                 {axisMode === 'tokens' ? 'Tokens' : 'Step'}
                               </button>
@@ -1176,20 +1199,15 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                           type="button"
                           onClick={() => setShowSliders((prev) => !prev)}
                           aria-pressed={showSliders}
-                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 transition ${
-                            showSliders
-                              ? 'border-[#93b4ff]/50 bg-[#93b4ff]/15 text-[#c9dbff]'
-                              : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200'
-                          }`}
+                          className="icon-btn" aria-label="Show zoom sliders" title="Show zoom sliders"
                         >
-                          <SlidersHorizontal className="h-2.5 w-2.5" />
-                          Sliders
+                          <SlidersHorizontal size={16} />
                         </button>
                       </div>
                     </div>
-                    {telemetry.step_metrics.length === 0 ? (
-                      <div className="flex h-60 flex-col items-center justify-center gap-3 text-center text-xs text-slate-500">
-                        <div>No step_metrics emitted for this run yet.</div>
+                    {!Array.isArray(stepChartOption.series) || stepChartOption.series.length === 0 ? (
+                      <div className="flex min-h-36 flex-col items-center justify-center gap-3 text-center text-xs text-slate-500">
+                        <div>No loss or BPB measurements for this run yet.</div>
                         {selectedRun &&
                           (toNumeric(selectedRun.final_uncheatable_bpb) !== null ||
                             toNumeric(selectedRun.realized_tokens) !== null) && (
@@ -1248,11 +1266,11 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                   <div className="prime-chart-stage p-5">
                     <div className="mb-3 flex items-center gap-2">
                       <span className="inline-block h-2 w-2 rounded-full bg-[#6ee7b7]" />
-                      <span className="prime-axis-kicker">CONTINUOUS RESOURCE TIMELINE</span>
+                      <span className="section-title">Resource usage</span>
                     </div>
-                    {telemetry.resource_profiles.length === 0 ? (
-                      <div className="flex h-60 items-center justify-center text-xs text-slate-500">
-                        No resource_profiles emitted for this run yet.
+                    {!Array.isArray(resourceChartOption.series) || resourceChartOption.series.length === 0 ? (
+                      <div className="flex min-h-36 items-center justify-center text-xs text-slate-500">
+                        No resource measurements for this run yet.
                       </div>
                     ) : (
                       <EChart

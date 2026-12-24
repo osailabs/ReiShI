@@ -1,4 +1,5 @@
 export type FrontierXAxis = 'direct_flops' | 'all_in_flops' | 'wallclock';
+export type CptFrontierPolicy = 'accounted_only' | 'from_scratch_only' | 'all';
 export type CompareXAxis = 'step' | 'tokens' | 'direct_flops' | 'all_in_flops' | 'wallclock';
 
 export interface HealthResponse {
@@ -48,6 +49,10 @@ export interface FrontierInternalSeries {
   schedule_phase: string;
   hardware_sku: string;
   is_pareto_frontier: boolean;
+  training_origin?: 'from_scratch' | 'continued_pretrain_accounted' | 'continued_pretrain_unaccounted' | string;
+  is_continued_pretrain?: boolean;
+  upstream_flops_accounted?: boolean;
+  parent_checkpoint_run_id?: string | null;
   m_flop: number | null;
   m_wallclock: number | null;
   points: FrontierPoint[];
@@ -82,6 +87,8 @@ export interface FrontierViewResponse {
   domain?: string;
   available_domains?: string[];
   x_axis: FrontierXAxis;
+  cpt_policy?: CptFrontierPolicy | string;
+  excluded_unaccounted_cpt_runs?: string[];
   bootstrap_mode: boolean;
   active_anchor: FrontierAnchor | null;
   internal_series: FrontierInternalSeries[];
@@ -955,6 +962,7 @@ export interface LightningAuthStatus {
   expires_at: string | null;
   oauth_flow_state: LightningOAuthFlowState;
   oauth_auth_url: string | null;
+  needs_return_code?: boolean;
   detail: string;
 }
 
@@ -965,6 +973,7 @@ export interface LightningOAuthStartResult {
   username: string | null;
   email: string | null;
   state: 'pending_consent' | 'authenticated' | 'error';
+  needs_return_code?: boolean;
   detail: string;
 }
 

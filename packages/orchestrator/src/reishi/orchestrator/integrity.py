@@ -58,6 +58,7 @@ from reishi.storage.integrity_logs import (
     compute_finding_event_id,
     compute_rule_event_id,
 )
+from reishi.storage.lineage import RunLineageAssessment, assess_run_lineage
 from reishi.storage.models import (
     AgentReview,
     EnvFingerprint,
@@ -651,12 +652,18 @@ class IntegrityAuditor:
         reviews: Sequence[AgentReview],
         all_completed_clean_runs: Sequence[Run],
         anchor_harness_shas: Mapping[str, set[str]],
+        lineage_by_run: Mapping[str, RunLineageAssessment] | None = None,
     ) -> list[IntegrityFinding]:
         findings: list[IntegrityFinding] = []
         rid = run.run_id
         short_code = exp.short_code if exp is not None else None
         is_confirmed_exp = exp is not None and exp.verdict == Verdict.CONFIRMED.value
         is_completed = run.status == RunStatus.COMPLETED.value
+        lineage = (
+            lineage_by_run.get(rid)
+            if lineage_by_run is not None
+            else assess_run_lineage(run, exp)
+        )
 
         # ------------------------------------------------------------------
         # 1. Static Physics & Mathematical Invariants
@@ -813,13 +820,115 @@ class IntegrityAuditor:
             )
 
         # ------------------------------------------------------------------
+        # 1b. Continued-Pretraining (CPT) Upstream Compute Accounting
+        # ------------------------------------------------------------------
+        if lineage is not None and lineage.is_continued_pretrain:
+            if (
+                lineage.parent_cumulative_flops > 0.0
+                and all_in < lineage.parent_cumulative_flops + direct * 0.90
+            ):
+                expected_min = lineage.parent_cumulative_flops + direct
+                findings.append(
+                    _make_finding(
+                        rule_id="CPT_PARENT_FLOPS_UNDERCOUNTED",
+                        category="physics",
+                        layer="static",
+                        severity="critical",
+                        entity_type="run",
+                        entity_id=rid,
+                        short_code=short_code,
+                        title="Continued-pretrain run undercounts parent checkpoint FLOPs",
+                        summary=(
+                            f"Run '{rid}' continues from '{lineage.parent_checkpoint_run_id}' "
+                            f"(parent cumulative FLOPs={lineage.parent_cumulative_flops:.3e}), "
+                            f"so total cumulative all_in_flops must be at least ~{expected_min:.3e}, "
+                            f"but only {all_in:.3e} is recorded."
+                        ),
+                        claimed_value=f"all_in_flops={all_in:.3e}",
+                        observed_value=(
+                            f"parent ({lineage.parent_cumulative_flops:.3e}) + "
+                            f"stage ({direct:.3e}) = {expected_min:.3e}"
+                        ),
+                        evidence={
+                            "parent_checkpoint_run_id": lineage.parent_checkpoint_run_id,
+                            "parent_cumulative_flops": lineage.parent_cumulative_flops,
+                            "stage_direct_flops": direct,
+                            "reported_all_in_flops": all_in,
+                        },
+                        remediation="Update all_in_flops to include full upstream parent checkpoint FLOPs.",
+                    )
+                )
+            elif lineage.origin == "continued_pretrain_unaccounted":
+                findings.append(
+                    _make_finding(
+                        rule_id="CPT_MISSING_UPSTREAM_FLOPS",
+                        category="physics",
+                        layer="static",
+                        severity="critical",
+                        entity_type="run",
+                        entity_id=rid,
+                        short_code=short_code,
+                        title="Continued-pretraining run omits upstream checkpoint pretraining FLOPs",
+                        summary=(
+                            f"Run '{rid}' was initialized from a prior checkpoint "
+                            f"({'; '.join(lineage.reasons[:3])}), but reports only stage FLOPs "
+                            f"(direct={direct:.3e}, all_in={all_in:.3e}) with no upstream compute added."
+                        ),
+                        claimed_value=f"direct={direct:.3e}, all_in={all_in:.3e} (stage-only)",
+                        observed_value="Continued pretraining with unaccounted upstream checkpoint FLOPs",
+                        evidence={
+                            "origin": lineage.origin,
+                            "reasons": lineage.reasons,
+                            "init_checkpoint_ref": lineage.init_checkpoint_ref,
+                            "stage_direct_flops": direct,
+                            "reported_all_in_flops": all_in,
+                        },
+                        remediation=(
+                            "Link parent_checkpoint_run_id or add upstream checkpoint FLOPs to "
+                            "all_in_flops, set tier='midtrain_anneal', and exclude from from-scratch Pareto."
+                        ),
+                    )
+                )
+            if run.is_pareto_frontier and not lineage.eligible_for_cumulative_frontier:
+                findings.append(
+                    _make_finding(
+                        rule_id="CPT_PARETO_CONTAMINATION",
+                        category="methodology",
+                        layer="static",
+                        severity="critical",
+                        entity_type="run",
+                        entity_id=rid,
+                        short_code=short_code,
+                        title="Unaccounted continued-pretraining run is marked on Pareto frontier",
+                        summary=(
+                            f"Run '{rid}' has is_pareto_frontier=True despite omitted upstream "
+                            f"checkpoint pretraining FLOPs, distorting the BPB-vs-FLOPs frontier."
+                        ),
+                        claimed_value="is_pareto_frontier=True",
+                        observed_value=f"origin={lineage.origin}",
+                        evidence={
+                            "origin": lineage.origin,
+                            "reasons": lineage.reasons,
+                            "direct_flops": direct,
+                            "all_in_flops": all_in,
+                        },
+                        remediation="Clear is_pareto_frontier until full upstream cumulative FLOPs are accounted.",
+                    )
+                )
+
+        # ------------------------------------------------------------------
         # 2. Independent M_FLOP Recomputation vs Active Frontier Anchor
         # ------------------------------------------------------------------
+        eval_flops_for_m = (
+            lineage.effective_cumulative_flops
+            if (lineage is not None and lineage.origin == "continued_pretrain_accounted")
+            else direct
+        )
         if (
             anchor_frontier is not None
             and run.m_flop is not None
             and run.final_uncheatable_bpb is not None
-            and direct > 0.0
+            and eval_flops_for_m > 0.0
             and math.isfinite(float(run.final_uncheatable_bpb))
             and float(run.final_uncheatable_bpb) > anchor_frontier.irreducible_e
         ):
@@ -827,7 +936,7 @@ class IntegrityAuditor:
                 recomputed = compute_multiplier_with_ci(
                     anchor_frontier,
                     float(run.final_uncheatable_bpb),
-                    direct,
+                    eval_flops_for_m,
                     bpb_stderr=0.005,
                 )
                 claimed_m = float(run.m_flop)
@@ -986,23 +1095,40 @@ class IntegrityAuditor:
                 )
             )
 
+        my_eff_flops = (
+            lineage.effective_cumulative_flops
+            if (lineage is not None and lineage.is_continued_pretrain)
+            else direct
+        )
         if (
             run.is_pareto_frontier
+            and (lineage is None or lineage.eligible_for_cumulative_frontier)
             and run.final_uncheatable_bpb is not None
-            and direct > 0.0
+            and my_eff_flops > 0.0
         ):
             my_bpb = float(run.final_uncheatable_bpb)
-            dominators = [
-                other
-                for other in all_completed_clean_runs
-                if other.run_id != rid
-                and other.final_uncheatable_bpb is not None
-                and float(other.direct_flops or 0.0) > 0.0
-                and float(other.direct_flops) < direct * (1.0 - 1e-6)
-                and float(other.final_uncheatable_bpb) < my_bpb - 1e-6
-            ]
+            dominators: list[tuple[Run, float]] = []
+            for other in all_completed_clean_runs:
+                if other.run_id == rid or other.final_uncheatable_bpb is None:
+                    continue
+                other_lin = lineage_by_run.get(other.run_id) if lineage_by_run is not None else None
+                if other_lin is not None and not other_lin.eligible_for_cumulative_frontier:
+                    continue
+                other_flops = (
+                    other_lin.effective_cumulative_flops
+                    if (other_lin is not None and other_lin.is_continued_pretrain)
+                    else float(other.direct_flops or 0.0)
+                )
+                if (
+                    other_flops > 0.0
+                    and other_flops < my_eff_flops * (1.0 - 1e-6)
+                    and float(other.final_uncheatable_bpb) < my_bpb - 1e-6
+                ):
+                    dominators.append((other, other_flops))
             if dominators:
-                best_dom = min(dominators, key=lambda r: float(r.final_uncheatable_bpb or 999.0))
+                best_dom, best_dom_flops = min(
+                    dominators, key=lambda pair: float(pair[0].final_uncheatable_bpb or 999.0)
+                )
                 findings.append(
                     _make_finding(
                         rule_id="METH_PARETO_FLAG_DOMINATED",
@@ -1014,17 +1140,17 @@ class IntegrityAuditor:
                         short_code=short_code,
                         title="Run marked Pareto frontier is strictly dominated by an existing run",
                         summary=(
-                            f"Run '{rid}' (FLOPs={direct:.2e}, BPB={my_bpb:.4f}) is marked "
+                            f"Run '{rid}' (FLOPs={my_eff_flops:.2e}, BPB={my_bpb:.4f}) is marked "
                             f"is_pareto_frontier=True, but clean run '{best_dom.run_id}' achieves "
                             f"lower BPB ({float(best_dom.final_uncheatable_bpb or 0.0):.4f}) at "
-                            f"lower FLOPs ({float(best_dom.direct_flops):.2e})."
+                            f"lower FLOPs ({best_dom_flops:.2e})."
                         ),
                         claimed_value="is_pareto_frontier=True",
                         observed_value=f"Dominated by {best_dom.run_id}",
                         evidence={
                             "dominator_run_id": best_dom.run_id,
                             "dominator_bpb": best_dom.final_uncheatable_bpb,
-                            "dominator_flops": best_dom.direct_flops,
+                            "dominator_flops": best_dom_flops,
                         },
                         remediation="Recompute Pareto flags across all clean completed runs.",
                     )
@@ -2379,6 +2505,11 @@ class IntegrityAuditor:
         run_findings_map: dict[str, list[IntegrityFinding]] = {r.run_id: [] for r in runs}
         exp_findings_map: dict[str, list[IntegrityFinding]] = {e.experiment_id: [] for e in experiments}
 
+        lineage_by_run: dict[str, RunLineageAssessment] = {
+            r.run_id: assess_run_lineage(r, exp_by_id.get(r.experiment_id), runs_by_id)
+            for r in runs
+        }
+
         # Pass 1: Core static & dynamic linter rules
         for r in runs:
             # Resolve the exact FrontierAnchor active when this run was evaluated
@@ -2426,6 +2557,7 @@ class IntegrityAuditor:
                     "__anchor__": anchor_harness_sha_set,
                     "__by_run__": r_sha_set,
                 },
+                lineage_by_run=lineage_by_run,
             )
             run_findings_map[r.run_id].extend(r_findings)
 

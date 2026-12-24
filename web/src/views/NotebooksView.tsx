@@ -295,6 +295,8 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const [lightningOAuthStarting, setLightningOAuthStarting] = useState(false);
   const [lightningOAuthPolling, setLightningOAuthPolling] = useState(false);
   const [lightningOAuthUrl, setLightningOAuthUrl] = useState<string | null>(null);
+  const [lightningOAuthCode, setLightningOAuthCode] = useState('');
+  const [lightningOAuthSubmitting, setLightningOAuthSubmitting] = useState(false);
   const [lightningOAuthError, setLightningOAuthError] = useState<string | null>(null);
 
   // Launch Lightning Studio inline panel
@@ -922,14 +924,17 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
     }
   };
 
-  const handleStartLightningOAuth = async () => {
+  const handleStartLightningOAuth = async (forceRestart = false) => {
     setLightningOAuthStarting(true);
     setLightningOAuthError(null);
     try {
-      const res = await reishiApi.startLightningOAuth();
+      const res = await reishiApi.startLightningOAuth(
+        forceRestart ? { forceRestart: true } : undefined,
+      );
       if (res.already_authenticated || res.state === 'authenticated') {
         setLightningOAuthPolling(false);
         setLightningOAuthUrl(null);
+        setLightningOAuthCode('');
         const refreshed = await reishiApi.getLightningAuthStatus({ fresh: true }).catch(() => null);
         if (refreshed) {
           setLightningAuth(refreshed);
@@ -948,6 +953,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
             expires_at: prev?.expires_at ?? null,
             oauth_flow_state: 'authenticated',
             oauth_auth_url: null,
+            needs_return_code: false,
             detail: res.detail,
           }));
         }
@@ -955,6 +961,17 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       } else if (res.state === 'pending_consent') {
         setLightningOAuthUrl(res.auth_url);
         setLightningOAuthPolling(true);
+        setLightningAuth((prev) =>
+          prev
+            ? {
+                ...prev,
+                oauth_flow_state: 'pending_consent',
+                oauth_auth_url: res.auth_url,
+                needs_return_code: res.needs_return_code ?? true,
+                detail: res.detail,
+              }
+            : prev,
+        );
       } else {
         setLightningOAuthPolling(false);
         setLightningOAuthError(res.detail || 'Failed to start Lightning.ai OAuth flow.');
@@ -964,6 +981,35 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       setLightningOAuthError(err instanceof Error ? err.message : String(err));
     } finally {
       setLightningOAuthStarting(false);
+    }
+  };
+
+  const handleCompleteLightningOAuth = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const cleaned = lightningOAuthCode.trim();
+    if (!cleaned) return;
+    setLightningOAuthSubmitting(true);
+    setLightningOAuthError(null);
+    try {
+      const status = await reishiApi.completeLightningOAuth(cleaned);
+      setLightningAuth(status);
+      if (status.authenticated || status.oauth_flow_state === 'authenticated') {
+        setLightningOAuthPolling(false);
+        setLightningOAuthUrl(null);
+        setLightningOAuthCode('');
+        void refreshLightningStudios();
+      } else {
+        if (status.oauth_auth_url) {
+          setLightningOAuthUrl(status.oauth_auth_url);
+        }
+        setLightningOAuthError(
+          status.detail || 'Code was not accepted. Check the code or click New Link to retry.',
+        );
+      }
+    } catch (err) {
+      setLightningOAuthError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLightningOAuthSubmitting(false);
     }
   };
 
@@ -1474,26 +1520,71 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                 </div>
               )}
 
-              {effectiveLightningOAuthUrl && !lightningAuth?.authenticated && (
+              {(lightningOAuthPolling ||
+                lightningAuth?.oauth_flow_state === 'pending_consent' ||
+                Boolean(effectiveLightningOAuthUrl)) &&
+                !lightningAuth?.authenticated && (
                 <div
                   data-testid="lightning-oauth-consent-banner"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/[0.07] px-3 py-2 text-xs"
+                  className="space-y-2 rounded-lg border border-amber-400/30 bg-amber-500/[0.07] px-3 py-2.5 text-xs"
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[11px] font-medium text-amber-200">
-                      Complete Lightning.ai OAuth consent in your browser:
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-medium text-amber-200">
+                        1. Approve Lightning.ai sign-in in your browser, then paste the return code below:
+                      </div>
+                      {effectiveLightningOAuthUrl && (
+                        <a
+                          href={effectiveLightningOAuthUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-0.5 inline-flex max-w-full items-center gap-1 break-all font-mono text-[11px] text-amber-300 underline decoration-amber-400/40 hover:text-white"
+                        >
+                          {effectiveLightningOAuthUrl}
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                        </a>
+                      )}
                     </div>
-                    <a
-                      href={effectiveLightningOAuthUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-0.5 inline-flex max-w-full items-center gap-1 break-all font-mono text-[11px] text-amber-300 underline decoration-amber-400/40 hover:text-white"
-                    >
-                      {effectiveLightningOAuthUrl}
-                      <ExternalLink className="h-3 w-3 shrink-0" />
-                    </a>
+                    <div className="flex items-center gap-2">
+                      {lightningOAuthPolling && <Badge tone="cyan">Polling OS keychain…</Badge>}
+                      <button
+                        type="button"
+                        onClick={() => void handleStartLightningOAuth(true)}
+                        disabled={lightningOAuthStarting || lightningOAuthSubmitting}
+                        className="rounded border border-amber-400/30 bg-black/40 px-2 py-1 font-mono text-[10.5px] text-amber-200 hover:bg-amber-400/15 disabled:opacity-50"
+                      >
+                        New Link
+                      </button>
+                    </div>
                   </div>
-                  {lightningOAuthPolling && <Badge tone="cyan">Polling OS keychain…</Badge>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={lightningOAuthCode}
+                      onChange={(e) => setLightningOAuthCode(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleCompleteLightningOAuth();
+                        }
+                      }}
+                      placeholder="Paste return code from Lightning.ai…"
+                      aria-label="Lightning.ai OAuth return code"
+                      data-testid="lightning-oauth-code-input"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="telemetry-input min-w-[220px] flex-1 font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCompleteLightningOAuth()}
+                      disabled={lightningOAuthSubmitting || !lightningOAuthCode.trim()}
+                      data-testid="lightning-oauth-code-submit"
+                      className="telemetry-btn-primary shrink-0"
+                    >
+                      {lightningOAuthSubmitting ? 'Verifying…' : 'Submit Return Code'}
+                    </button>
+                  </div>
                 </div>
               )}
 

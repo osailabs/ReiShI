@@ -21,8 +21,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from reishi.common.flops import PowerLawFrontier
 from reishi.storage.database import DatabaseManager
+from reishi.storage.lineage import (
+    assess_run_lineage,
+    resolve_frontier_point_x,
+    should_include_run_on_frontier,
+)
 from reishi.storage.models import (
     CapabilityThreshold,
+    Experiment,
     ExternalReferenceModel,
     FrontierAnchor,
     MultiplierWaterfall,
@@ -240,86 +246,47 @@ def _render_bpb_vs_flops(
         where_clauses.append(run_filter)
 
     sql = (
-        f"SELECT run_id, step, eval_suite_id, domain, {x_col} AS x_val, bpb, ci_low, ci_high "
+        "SELECT run_id, step, eval_suite_id, domain, direct_flops, all_in_flops, "
+        "wallclock_gpu_hours, bpb, ci_low, ci_high "
         f"FROM v_frontier_bpb_vs_flops WHERE {' AND '.join(where_clauses)} "
         f"ORDER BY run_id, {x_col} ASC, step ASC"
     )
     qres = telemetry.query_metrics_sql(sql, limit=1000)
-    raw_frontier_rows: list[tuple[str, float, str, float, float]] = []
+    raw_frontier_rows: list[tuple[str, float, str, float, float, float, float]] = []
     domains_present: set[str] = set()
     for row in qres.rows:
         rid = str(row[0])
         step_v = _to_finite_float(row[1])
         dom = str(row[3] or "overall")
-        x_v = _to_finite_float(row[4])
-        bpb_v = _to_finite_float(row[5])
-        if x_v is None or bpb_v is None or x_v <= 0.0:
+        df_v = _to_finite_float(row[4]) or 0.0
+        af_v = _to_finite_float(row[5]) or 0.0
+        wh_v = _to_finite_float(row[6]) or 0.0
+        bpb_v = _to_finite_float(row[7])
+        x_v = wh_v if x_axis == "wallclock" else (af_v if x_axis == "all_in_flops" else df_v)
+        if x_v <= 0.0 or bpb_v is None:
             continue
         domains_present.add(dom)
-        raw_frontier_rows.append((rid, step_v if step_v is not None else 0.0, dom, x_v, bpb_v))
-
-    # Isolate to 'overall' domain when present so per-domain evals never create vertical spikes.
-    resolved_domain = "overall" if "overall" in domains_present else (sorted(domains_present)[0] if domains_present else "overall")
-    points_by_run: dict[str, list[dict[str, float]]] = {}
-    dedup_seen: dict[tuple[str, float, float], dict[str, float]] = {}
-    for rid, step_v, dom, x_v, bpb_v in raw_frontier_rows:
-        if dom != resolved_domain:
-            continue
-        dedup_seen[(rid, step_v, x_v)] = {"step": step_v, "x": x_v, "bpb": bpb_v}
-    for (rid, _step_v, _x_v), pt in dedup_seen.items():
-        points_by_run.setdefault(rid, []).append(pt)
-
-    source_kind = "v_frontier_bpb_vs_flops"
-    if not points_by_run:
-        sm_where = [f"{x_col} > 0", "val_bpb_overall IS NOT NULL"]
-        if run_filter:
-            sm_where.append(run_filter)
-        sm_res = telemetry.query_metrics_sql(
-            f"SELECT run_id, step, {x_col} AS x_val, val_bpb_overall "
-            f"FROM step_metrics WHERE {' AND '.join(sm_where)} "
-            f"ORDER BY run_id, {x_col} ASC",
-            limit=500,
-        )
-        for row in sm_res.rows:
-            rid = str(row[0])
-            step_v = _to_finite_float(row[1])
-            x_v = _to_finite_float(row[2])
-            bpb_v = _to_finite_float(row[3])
-            if x_v is None or bpb_v is None or x_v <= 0.0:
-                continue
-            points_by_run.setdefault(rid, []).append(
-                {
-                    "step": step_v if step_v is not None else 0.0,
-                    "x": x_v,
-                    "bpb": bpb_v,
-                }
-            )
-        if points_by_run:
-            source_kind = "step_metrics.val_bpb_overall"
+        raw_frontier_rows.append((rid, step_v if step_v is not None else 0.0, dom, df_v, af_v, wh_v, bpb_v))
 
     pareto_run_ids: set[str] = set()
     anchor_row: FrontierAnchor | None = None
     ext_models: list[ExternalReferenceModel] = []
+    lineage_by_run: dict[str, Any] = {}
+    db_runs_by_id: dict[str, Run] = {}
 
     with read_db.session() as session:
-        run_stmt = sa.select(Run)
-        if run_ids:
-            run_stmt = run_stmt.where(Run.run_id.in_(run_ids))
-        db_runs = list(session.execute(run_stmt).scalars())
-        for r in db_runs:
-            if r.is_pareto_frontier:
+        all_db_runs = list(session.execute(sa.select(Run)).scalars())
+        all_db_exps = {e.experiment_id: e for e in session.execute(sa.select(Experiment)).scalars()}
+        db_runs_by_id = {r.run_id: r for r in all_db_runs}
+        lineage_by_run = {
+            r.run_id: assess_run_lineage(r, all_db_exps.get(r.experiment_id), db_runs_by_id)
+            for r in all_db_runs
+        }
+        selected_db_runs = [r for r in all_db_runs if not run_ids or r.run_id in run_ids]
+        for r in selected_db_runs:
+            lin = lineage_by_run.get(r.run_id)
+            if r.is_pareto_frontier and (lin is None or lin.eligible_for_cumulative_frontier):
                 pareto_run_ids.add(r.run_id)
-        if not points_by_run:
-            for r in db_runs:
-                x_raw = getattr(r, x_col, None)
-                x_v = _to_finite_float(x_raw)
-                bpb_v = _to_finite_float(r.final_uncheatable_bpb)
-                if x_v is not None and x_v > 0.0 and bpb_v is not None:
-                    points_by_run.setdefault(r.run_id, []).append(
-                        {"step": 0.0, "x": x_v, "bpb": bpb_v}
-                    )
-            if points_by_run:
-                source_kind = "runs.final_uncheatable_bpb"
 
         anchor_stmt = sa.select(FrontierAnchor).where(FrontierAnchor.is_active.is_(True))
         if eval_suite_id:
@@ -342,6 +309,90 @@ def _render_bpb_vs_flops(
             if eval_suite_id:
                 ext_stmt = ext_stmt.where(ExternalReferenceModel.eval_suite_id == eval_suite_id)
             ext_models = list(session.execute(ext_stmt).scalars())
+
+    explicit_run_filter = bool(run_ids)
+    # Isolate to 'overall' domain when present so per-domain evals never create vertical spikes.
+    resolved_domain = "overall" if "overall" in domains_present else (sorted(domains_present)[0] if domains_present else "overall")
+    points_by_run: dict[str, list[dict[str, float]]] = {}
+    dedup_seen: dict[tuple[str, float, float], dict[str, float]] = {}
+    for rid, step_v, dom, df_v, af_v, wh_v, bpb_v in raw_frontier_rows:
+        if dom != resolved_domain:
+            continue
+        lin = lineage_by_run.get(rid)
+        if not explicit_run_filter and lin is not None and not should_include_run_on_frontier(lin, "accounted_only"):
+            continue
+        x_v = resolve_frontier_point_x(
+            x_axis=x_axis,
+            direct_flops=df_v,
+            all_in_flops=af_v,
+            wallclock_gpu_hours=wh_v,
+            assessment=lin,
+        )
+        if x_v <= 0.0:
+            continue
+        dedup_seen[(rid, step_v, x_v)] = {"step": step_v, "x": x_v, "bpb": bpb_v}
+    for (rid, _step_v, _x_v), pt in dedup_seen.items():
+        points_by_run.setdefault(rid, []).append(pt)
+
+    source_kind = "v_frontier_bpb_vs_flops"
+    if not points_by_run:
+        sm_where = [f"{x_col} > 0", "val_bpb_overall IS NOT NULL"]
+        if run_filter:
+            sm_where.append(run_filter)
+        sm_res = telemetry.query_metrics_sql(
+            "SELECT run_id, step, direct_flops, all_in_flops, wallclock_gpu_hours, val_bpb_overall "
+            f"FROM step_metrics WHERE {' AND '.join(sm_where)} "
+            f"ORDER BY run_id, {x_col} ASC",
+            limit=500,
+        )
+        for row in sm_res.rows:
+            rid = str(row[0])
+            step_v = _to_finite_float(row[1])
+            df_v = _to_finite_float(row[2]) or 0.0
+            af_v = _to_finite_float(row[3]) or 0.0
+            wh_v = _to_finite_float(row[4]) or 0.0
+            bpb_v = _to_finite_float(row[5])
+            lin = lineage_by_run.get(rid)
+            if not explicit_run_filter and lin is not None and not should_include_run_on_frontier(lin, "accounted_only"):
+                continue
+            x_v = resolve_frontier_point_x(
+                x_axis=x_axis,
+                direct_flops=df_v,
+                all_in_flops=af_v,
+                wallclock_gpu_hours=wh_v,
+                assessment=lin,
+            )
+            if x_v <= 0.0 or bpb_v is None:
+                continue
+            points_by_run.setdefault(rid, []).append(
+                {
+                    "step": step_v if step_v is not None else 0.0,
+                    "x": x_v,
+                    "bpb": bpb_v,
+                }
+            )
+        if points_by_run:
+            source_kind = "step_metrics.val_bpb_overall"
+
+    if not points_by_run:
+        for r in selected_db_runs:
+            lin = lineage_by_run.get(r.run_id)
+            if not explicit_run_filter and lin is not None and not should_include_run_on_frontier(lin, "accounted_only"):
+                continue
+            x_v = resolve_frontier_point_x(
+                x_axis=x_axis,
+                direct_flops=float(r.direct_flops or 0.0),
+                all_in_flops=float(r.all_in_flops or 0.0),
+                wallclock_gpu_hours=float(r.wallclock_gpu_hours or 0.0),
+                assessment=lin,
+            )
+            bpb_v = _to_finite_float(r.final_uncheatable_bpb)
+            if x_v > 0.0 and bpb_v is not None:
+                points_by_run.setdefault(r.run_id, []).append(
+                    {"step": 0.0, "x": x_v, "bpb": bpb_v}
+                )
+        if points_by_run:
+            source_kind = "runs.final_uncheatable_bpb"
 
     if not points_by_run and anchor_row is None and not ext_models:
         return _render_empty_result(

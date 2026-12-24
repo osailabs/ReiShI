@@ -167,26 +167,26 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
       {/* Live Incident Feedback Signal Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="telemetry-kpi-card px-4 py-3">
-          <div className="prime-axis-kicker">TOTAL INCIDENTS</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
+          <div className="metric-label">Incidents</div>
+          <div className="mt-1 text-2xl font-semibold tracking-tight text-white tabular-nums">
             {incidents.length}
           </div>
         </div>
         <div className="telemetry-kpi-card px-4 py-3">
-          <div className="prime-axis-kicker text-rose-400/90">OPEN / ACTIVE (-)</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-rose-300 tabular-nums">
+          <div className="metric-label text-rose-400/90">Open or active</div>
+          <div className="mt-1 text-2xl font-semibold tracking-tight text-rose-300 tabular-nums">
             {openIncidentsCount}
           </div>
         </div>
         <div className="telemetry-kpi-card px-4 py-3">
-          <div className="prime-axis-kicker text-emerald-400/90">RESOLVED WITH FIX (+)</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
+          <div className="metric-label text-emerald-400/90">Resolved or mitigated</div>
+          <div className="mt-1 text-2xl font-semibold tracking-tight text-emerald-300 tabular-nums">
             {resolvedIncidentsCount}
           </div>
         </div>
         <div className="telemetry-kpi-card px-4 py-3">
-          <div className="prime-axis-kicker text-amber-400/90">TOTAL OCCURRENCES</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-amber-200 tabular-nums">
+          <div className="metric-label text-amber-400/90">Occurrences</div>
+          <div className="mt-1 text-2xl font-semibold tracking-tight text-amber-200 tabular-nums">
             {totalOccurrences}
           </div>
         </div>
@@ -196,14 +196,14 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
       <div className="telemetry-panel flex flex-wrap items-center justify-between gap-3 p-4">
         <div className="flex flex-wrap items-center gap-2">
           <form
-            className="flex items-center gap-1.5"
+            className="flex max-w-full items-center gap-1.5"
             onSubmit={(e) => {
               e.preventDefault();
               setSearchQuery(searchInput.trim());
             }}
           >
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+            <div className="relative min-w-0">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
               <input
                 type="text"
                 value={searchInput}
@@ -222,7 +222,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
             aria-label="Filter incidents by category"
-            className="telemetry-input font-mono text-xs"
+            className="telemetry-input text-xs"
           >
             <option value="">All categories</option>
             {INCIDENT_CATEGORIES.map((cat) => (
@@ -236,7 +236,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             aria-label="Filter incidents by status"
-            className="telemetry-input font-mono text-xs"
+            className="telemetry-input text-xs"
           >
             <option value="">All statuses</option>
             {INCIDENT_STATUSES.map((s) => (
@@ -245,6 +245,11 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
               </option>
             ))}
           </select>
+          {(categoryFilter || statusFilter || searchQuery) && (
+            <button type="button" className="telemetry-btn-secondary" onClick={() => {
+              setCategoryFilter(''); setStatusFilter(''); setSearchQuery(''); setSearchInput('');
+            }}>Reset filters</button>
+          )}
         </div>
 
         <button
@@ -273,7 +278,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
           </div>
           <div className="grid gap-3 md:grid-cols-2">
             <div>
-              <label htmlFor="inc-title" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+              <label htmlFor="inc-title" className="mb-1.5 block text-xs font-medium text-slate-300">
                 Title
               </label>
               <input
@@ -287,7 +292,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
               />
             </div>
             <div>
-              <label htmlFor="inc-category" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+              <label htmlFor="inc-category" className="mb-1.5 block text-xs font-medium text-slate-300">
                 Category
               </label>
               <select
@@ -305,7 +310,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
             </div>
           </div>
           <div>
-            <label htmlFor="inc-symptoms" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+            <label htmlFor="inc-symptoms" className="mb-1.5 block text-xs font-medium text-slate-300">
               Symptoms Summary
             </label>
             <textarea
@@ -319,7 +324,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
             />
           </div>
           <div>
-            <label htmlFor="inc-components" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+            <label htmlFor="inc-components" className="mb-1.5 block text-xs font-medium text-slate-300">
               Affected Components (comma-separated, optional)
             </label>
             <input
@@ -366,7 +371,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
             </button>
           </div>
           <div>
-            <label htmlFor="res-root-cause" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+            <label htmlFor="res-root-cause" className="mb-1.5 block text-xs font-medium text-slate-300">
               Root Cause
             </label>
             <textarea
@@ -380,7 +385,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
             />
           </div>
           <div>
-            <label htmlFor="res-summary" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+            <label htmlFor="res-summary" className="mb-1.5 block text-xs font-medium text-slate-300">
               Resolution Summary
             </label>
             <textarea
@@ -394,7 +399,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
             />
           </div>
           <div>
-            <label htmlFor="res-guard" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+            <label htmlFor="res-guard" className="mb-1.5 block text-xs font-medium text-slate-300">
               Prevention Guard (optional)
             </label>
             <input
@@ -429,8 +434,8 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
         <div className="flex items-center justify-between border-b border-white/[0.075] px-4 py-3.5">
           <div className="flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 text-amber-400" />
-            <h2 className="text-sm font-medium tracking-tight text-white">
-              Engineering Incident &amp; Error Memory ({incidents.length})
+            <h2 className="section-title">
+              Incident history ({incidents.length})
             </h2>
           </div>
         </div>
@@ -443,14 +448,16 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
           <div className="p-4">
             <EmptyState
               icon={<ShieldAlert className="h-5 w-5" />}
-              title="No Incidents Recorded"
-              description="ReiShI's engineering error and resolution knowledge base is clean. Log runtime crashes, performance degradations, or kernel bugs above to build persistent troubleshooting memory."
+              title={statusFilter || categoryFilter || searchQuery ? 'No matching incidents' : 'No Incidents Recorded'}
+              description={statusFilter || categoryFilter || searchQuery
+                ? 'Try clearing your filters or searching for a different symptom.'
+                : 'Use Log Incident to record a runtime crash, performance issue or kernel bug.'}
             />
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-white/[0.075] bg-black/50 font-mono text-[10px] tracking-wider uppercase text-slate-400">
+            <table className="record-table w-full text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-[#191d26] text-[12px] text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Code</th>
                   <th className="px-4 py-2.5">Title &amp; Symptoms</th>
@@ -461,7 +468,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
                   <th className="px-4 py-2.5 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-white/[0.05] text-[11px]">
+              <tbody className="divide-y divide-white/[0.06] text-xs">
                 {incidents.map((inc) => {
                   const rowKey = inc.incident_id ?? inc.short_code;
                   const isExpanded = expandedIncidentIds.has(rowKey);
@@ -487,7 +494,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
                                 e.stopPropagation();
                                 toggleExpandedIncident(rowKey);
                               }}
-                              className="inline-flex h-4 w-4 items-center justify-center rounded text-slate-500 transition hover:bg-white/[0.08] hover:text-slate-200"
+                              className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 transition hover:bg-white/[0.08] hover:text-slate-200"
                             >
                               {isExpanded ? (
                                 <ChevronDown className="h-3.5 w-3.5" />
@@ -527,10 +534,10 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
                         <td className="px-4 py-3 whitespace-nowrap">
                           <IncidentStatusBadge status={inc.status} />
                         </td>
-                        <td className="max-w-[240px] px-4 py-3 text-slate-300">
+                        <td className="record-detail max-w-[240px] px-4 py-3 text-slate-300">
                           <p className="line-clamp-2 leading-relaxed">{inc.root_cause ?? '—'}</p>
                         </td>
-                        <td className="max-w-[260px] px-4 py-3 text-slate-300">
+                        <td className="record-detail max-w-[260px] px-4 py-3 text-slate-300">
                           <p className="line-clamp-2 leading-relaxed">
                             {inc.resolution_summary ?? '—'}
                           </p>
@@ -556,7 +563,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
                               Resolve
                             </button>
                           ) : (
-                            <span className="font-mono text-[10px] text-emerald-400">resolved</span>
+                            <span className="hidden text-slate-500 md:inline">—</span>
                           )}
                         </td>
                       </tr>

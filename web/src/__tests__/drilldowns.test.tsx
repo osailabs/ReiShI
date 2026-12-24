@@ -11,7 +11,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('Interactive drill-downs (Frontier inspector, Multi-Run Compare, Spike Forensics)', () => {
-  it('supports Frontier run chip inspector + Frontier-only filter toggle', async () => {
+  it('supports Frontier run explorer + Frontier-only filter toggle', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
@@ -127,7 +127,7 @@ describe('Interactive drill-downs (Frontier inspector, Multi-Run Compare, Spike 
       expect(screen.getByTestId('frontier-chart')).toHaveAttribute('data-chart-series-count', '1');
     });
 
-    // Click run chip -> fetches GET /api/experiments/EXP-0101 and renders detail card
+    // Click a run row -> fetches GET /api/experiments/EXP-0101 and renders detail card
     await user.click(screen.getByRole('button', { name: /EXP-0101/i }));
     await waitFor(() => {
       expect(screen.getByTestId('experiment-inspector')).toBeInTheDocument();
@@ -210,7 +210,7 @@ describe('Interactive drill-downs (Frontier inspector, Multi-Run Compare, Spike 
                   step: 100,
                   x: axis === 'tokens' ? 200000 : 100,
                   train_loss: 2.1,
-                  train_bpb: 1.05,
+                  train_bpb: null,
                   val_bpb_overall: 1.1,
                   lr: 0.002,
                 },
@@ -313,12 +313,18 @@ describe('Interactive drill-downs (Frontier inspector, Multi-Run Compare, Spike 
       expect(screen.getByLabelText('Compare run_b')).toBeInTheDocument();
     });
 
+    const search = screen.getByRole('searchbox', { name: 'Search loaded runs' });
+    await user.type(search, 'run_b');
+    expect(screen.queryByLabelText('Compare run_a')).not.toBeInTheDocument();
+    await user.clear(search);
+
     // Select 2 runs for comparison
     await user.click(screen.getByLabelText('Compare run_a'));
     await user.click(screen.getByLabelText('Compare run_b'));
 
     await waitFor(() => {
-      expect(screen.getByTestId('compare-chart')).toBeInTheDocument();
+      // Validation data alone must not produce a second, mislabeled training curve.
+      expect(screen.getByTestId('compare-chart')).toHaveAttribute('data-chart-series-count', '3');
       expect(fetchSpy).toHaveBeenCalledWith(
         '/api/views/compare?run_ids=run_a%2Crun_b&x_axis=step',
         expect.anything(),

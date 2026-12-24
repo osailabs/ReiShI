@@ -3,7 +3,7 @@ import type { EChartsCoreOption } from 'echarts';
 import { LineChart, SlidersHorizontal } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import type { CapabilityThreshold, MonorepoPoint, MonorepoViewResponse } from '../api/types';
-import { EChart } from '../components/EChart';
+import { EChart, useChartGroup } from '../components/EChart';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { Badge } from '../components/StatusBadges';
@@ -11,8 +11,10 @@ import { formatBpb, formatShortDate, formatTimestamp } from '../utils/format';
 import {
   PRIME_COLORS,
   PRIME_MONO_FONT,
+  PRIME_SANS_FONT,
+  tooltipText,
   computeNiceLinearTicks,
-  createVerticalCurtainFill,
+  chartAreaFill,
   primeDataZoomSlider,
   primeTooltipBase,
 } from '../utils/primeChartTheme';
@@ -29,15 +31,6 @@ function formatThresholdLabel(th: CapabilityThreshold): string {
   return `${th.label} (${th.target_value.toFixed(2)})`;
 }
 
-function compactRunTick(pt: MonorepoPoint, idx: number): string {
-  const short = pt.run_id
-    .replace(/^frontier-a2-/, '')
-    .replace(/^exp000/, 'e')
-    .replace(/^exp/, 'e')
-    .replace(/-50m$/, '');
-  return short.length > 14 ? `${short.slice(0, 13)}…` : short || `#${idx + 1}`;
-}
-
 export function MonorepoView({ refreshToken }: MonorepoViewProps) {
   const [data, setData] = useState<MonorepoViewResponse | null>(() =>
     reishiApi.peekCache<MonorepoViewResponse>('/api/views/monorepo'),
@@ -49,6 +42,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
   const [yScale, setYScale] = useState<'focused' | 'full' | 'log'>('focused');
   const [xMode, setXMode] = useState<'sequence' | 'time'>('sequence');
   const [paretoOnly, setParetoOnly] = useState(false);
+  const group = useChartGroup();
   const [showSliders, setShowSliders] = useState(false);
 
   const fetchData = useCallback(async () => {
@@ -76,7 +70,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
       const diff = new Date(a.ts).getTime() - new Date(b.ts).getTime();
       if (diff !== 0) return diff;
       return a.run_id.localeCompare(b.run_id);
-    });
+    }).map((point, i) => ({ ...point, checkpoint: i + 1 }));
   }, [data]);
 
   // Compute robust focused Y bounds around the main progression + capability thresholds
@@ -144,7 +138,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
 
     return {
       displayPoints: inlierPoints,
-      outlierPoints,
+      outlierPoints: inlierPoints === basePoints ? [] : outlierPoints,
       ySpec,
       upperCutoff,
     };
@@ -172,7 +166,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
     const pts = focusedAnalysis.displayPoints;
     if (!data || pts.length === 0) return {};
 
-    const categories = pts.map((p, idx) => compactRunTick(p, idx));
+    const categories = pts.map(p => `#${p.checkpoint}`);
     const useSeq = xMode === 'sequence';
 
     const pretrainSeries = pts
@@ -211,12 +205,12 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
             : p.is_pareto_frontier
               ? {
                   symbolSize: 8,
-                  itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2.2 },
+                  itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.hero, borderWidth: 2.2 },
                 }
               : {
                   symbolSize: 5.5,
                   itemStyle: {
-                    color: '#000000',
+                    color: PRIME_COLORS.stageBg,
                     borderColor: 'rgba(147, 180, 255, 0.55)',
                     borderWidth: 1.4,
                   },
@@ -225,9 +219,10 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
       })
       .filter((item): item is NonNullable<typeof item> => item !== null);
 
+    const eligible = evalSeries.filter(p => p.status !== 'failed');
     const bestEvalPoint =
-      evalSeries.length > 0
-        ? evalSeries.reduce((best, cur) =>
+      eligible.length > 0
+        ? eligible.reduce((best, cur) =>
             Number(cur.value[1]) < Number(best.value[1]) ? cur : best,
           )
         : null;
@@ -242,15 +237,15 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
         yAxis: th.target_value,
         name: th.label,
         label: {
-          formatter: formatThresholdLabel(th),
-          position: 'insideStartTop',
+          formatter: `Target · ${th.target_value.toFixed(2)}`,
+          position: 'insideEndTop',
           distance: 6,
           color: PRIME_COLORS.threshold,
-          backgroundColor: 'rgba(0, 0, 0, 0.84)',
+          backgroundColor: PRIME_COLORS.stageBg,
           padding: [2, 6],
           borderRadius: 2,
           fontFamily: PRIME_MONO_FONT,
-          fontSize: 10,
+          fontSize: 11,
         },
       }));
 
@@ -274,10 +269,10 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
           const lines: string[] = [];
           if (meta?.runId) {
             lines.push(
-              `<strong style="color:#f8fafc">${meta.shortCode ? `${meta.shortCode} · ` : ''}${meta.runId}</strong>`,
+              `<strong style="color:#f8fafc">${meta.shortCode ? `${tooltipText(meta.shortCode)} · ` : ''}${tooltipText(meta.runId)}</strong>`,
             );
             lines.push(
-              `<span style="color:#9ca3af">${formatTimestamp(meta.ts)}${meta.isPareto ? ' · ★ Pareto' : ''}${meta.status === 'failed' ? ' · FAILED' : ''}</span>`,
+              `<span style="color:#9ca3af">${tooltipText(formatTimestamp(meta.ts))}${meta.isPareto ? ' · Pareto' : ''}${meta.status === 'failed' ? ' · FAILED' : ''}</span>`,
             );
           }
           for (const raw of items) {
@@ -291,7 +286,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
           }
           if (meta?.gap !== undefined && meta.gap !== null && Number.isFinite(meta.gap)) {
             lines.push(
-              `Gen Gap: <span style="color:#6ee7b7">${meta.gap >= 0 ? '+' : ''}${meta.gap.toFixed(4)} nats</span>`,
+              `Generalization gap: <span style="color:#6ee7b7">${meta.gap >= 0 ? '+' : ''}${meta.gap.toFixed(4)} nats</span>`,
             );
           }
           return lines.join('<br/>');
@@ -301,7 +296,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
         top: 2,
         right: 12,
         itemGap: 18,
-        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_SANS_FONT, fontSize: 12 },
       },
       grid: {
         top: 38,
@@ -310,12 +305,10 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
         bottom: showSliders ? 84 : useSeq ? 64 : 52,
       },
       dataZoom: [
-        { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
-        { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
+        { type: 'inside', xAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'ctrl' },
         ...(showSliders
           ? [
               primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 }),
-              primeDataZoomSlider({ yAxisIndex: 0, right: 6, top: 38, bottom: 84, width: 11 }),
             ]
           : []),
       ],
@@ -324,14 +317,13 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
             type: 'category',
             data: categories,
             boundaryGap: true,
-            name: 'CHRONOLOGICAL CHECKPOINTS',
+            name: 'Checkpoint number',
             nameLocation: 'middle',
-            nameGap: 42,
+            nameGap: 35,
             nameTextStyle: {
               color: PRIME_COLORS.textMuted,
-              fontSize: 10,
-              fontFamily: PRIME_MONO_FONT,
-              letterSpacing: 1.2,
+              fontSize: 12,
+              fontFamily: PRIME_SANS_FONT,
             },
             axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
             axisTick: { show: true, length: 5, alignWithLabel: true, lineStyle: { color: PRIME_COLORS.spine } },
@@ -340,20 +332,21 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
               color: PRIME_COLORS.textMuted,
               fontFamily: PRIME_MONO_FONT,
               fontSize: 10,
-              rotate: categories.length > 10 ? 28 : 0,
+              hideOverlap: true,
               margin: 10,
             },
           }
         : {
             type: 'time',
-            name: 'DATE / TIME',
+            min: new Date(pts[0].ts).getTime(),
+            max: new Date(pts[pts.length - 1].ts).getTime(),
+            name: 'Evaluation time',
             nameLocation: 'middle',
             nameGap: 30,
             nameTextStyle: {
               color: PRIME_COLORS.textMuted,
-              fontSize: 10,
-              fontFamily: PRIME_MONO_FONT,
-              letterSpacing: 1.2,
+              fontSize: 12,
+              fontFamily: PRIME_SANS_FONT,
             },
             axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
             axisTick: { show: true, length: 5, lineStyle: { color: PRIME_COLORS.spine } },
@@ -388,18 +381,18 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
       },
       series: [
         {
-          name: 'pretrain_log_ppl',
+          name: 'Pretraining',
           type: 'line',
           data: pretrainSeries,
           smooth: false,
           symbol: 'circle',
           symbolSize: 5.5,
-          lineStyle: { color: 'rgba(248, 250, 252, 0.58)', width: 1.5, type: [4, 4] },
-          itemStyle: { color: '#000000', borderColor: 'rgba(248, 250, 252, 0.8)', borderWidth: 1.5 },
+          lineStyle: { color: PRIME_COLORS.emerald, width: 1.8, type: [5, 4] },
+          itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.emerald, borderWidth: 1.5 },
           z: 5,
         },
         {
-          name: 'eval_log_ppl',
+          name: 'Evaluation',
           type: 'line',
           data: evalSeries,
           smooth: false,
@@ -411,9 +404,9 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
             shadowBlur: 12,
             shadowColor: 'rgba(147, 180, 255, 0.30)',
           },
-          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2 },
+          itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.hero, borderWidth: 2 },
           areaStyle: {
-            color: createVerticalCurtainFill('rgba(147, 180, 255, 0.22)', 4),
+            color: chartAreaFill(),
             origin: 'start',
           },
           markPoint: bestEvalPoint
@@ -434,11 +427,11 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
                       show: true,
                       position: 'bottom',
                       distance: 10,
-                      formatter: `${bestEvalPoint.runId} (${Number(bestEvalPoint.value[1]).toFixed(4)})`,
+                      formatter: `Best · ${Number(bestEvalPoint.value[1]).toFixed(4)}`,
                       color: PRIME_COLORS.heroBright,
-                      backgroundColor: 'rgba(0, 0, 0, 0.86)',
-                      padding: [2, 6],
-                      borderRadius: 3,
+                      backgroundColor: '#263553',
+                      padding: [4, 7],
+                      borderRadius: 5,
                       fontFamily: PRIME_MONO_FONT,
                       fontSize: 10,
                     },
@@ -452,7 +445,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
                   silent: true,
                   symbol: 'none',
                   animation: false,
-                  lineStyle: { color: PRIME_COLORS.threshold, type: [2, 5], width: 1.15, opacity: 0.72 },
+                  lineStyle: { color: PRIME_COLORS.threshold, type: [4, 5], width: 1.15, opacity: 0.75 },
                   data: markLineData,
                 }
               : undefined,
@@ -462,12 +455,12 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
     };
   }, [data, focusedAnalysis, xMode, yScale, showSliders]);
 
-  // Synchronized Prime-style Generalization Gap delta panel (inspired by Prime Intellect Fig 4)
+  // Align both plots to the same checkpoint indices, including runs without a reported gap.
   const gapOption = useMemo<EChartsCoreOption | null>(() => {
     const pts = focusedAnalysis.displayPoints;
     if (pts.length === 0) return null;
     const useSeq = xMode === 'sequence';
-    const categories = pts.map((p, idx) => compactRunTick(p, idx));
+    const categories = pts.map(p => `#${p.checkpoint}`);
     const gapData = pts
       .map((p, idx) => {
         if (p.generalization_gap_log_ppl === null || !Number.isFinite(p.generalization_gap_log_ppl)) {
@@ -493,11 +486,12 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
           const g = Array.isArray(item?.data?.value) ? Number(item.data.value[1]) : Number.NaN;
           if (!Number.isFinite(g)) return '';
           return [
-            `<strong style="color:#f8fafc">${item.data?.runId ?? ''}</strong>`,
+            `<strong style="color:#f8fafc">${tooltipText(item.data?.runId)}</strong>`,
             `Eval − Pretrain: <span style="color:#93b4ff">${g >= 0 ? '+' : ''}${g.toFixed(4)} nats</span>`,
           ].join('<br/>');
         },
       },
+      dataZoom: [{ type: 'inside', xAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'ctrl' }],
       grid: { top: 18, left: 64, right: showSliders ? 36 : 24, bottom: useSeq ? 54 : 40 },
       xAxis: useSeq
         ? {
@@ -508,15 +502,17 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
             axisTick: { show: true, length: 4, alignWithLabel: true, lineStyle: { color: PRIME_COLORS.spine } },
             splitLine: { show: false },
             axisLabel: {
-              color: PRIME_COLORS.textDim,
+              color: PRIME_COLORS.textMuted,
               fontFamily: PRIME_MONO_FONT,
-              fontSize: 9.5,
-              rotate: categories.length > 10 ? 28 : 0,
+              fontSize: 11,
+              hideOverlap: true,
               margin: 8,
             },
           }
         : {
             type: 'time',
+            min: new Date(pts[0].ts).getTime(),
+            max: new Date(pts[pts.length - 1].ts).getTime(),
             axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
             axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
             splitLine: { show: false },
@@ -538,14 +534,14 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
       },
       series: [
         {
-          name: 'generalization_gap',
+          name: 'Generalization gap',
           type: 'line',
           data: gapData,
           smooth: false,
           symbol: 'circle',
           symbolSize: 6.5,
           lineStyle: { color: PRIME_COLORS.hero, width: 2 },
-          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 1.9 },
+          itemStyle: { color: PRIME_COLORS.stageBg, borderColor: PRIME_COLORS.hero, borderWidth: 1.9 },
           areaStyle: {
             color: 'rgba(147, 180, 255, 0.12)',
             origin: 0,
@@ -579,203 +575,103 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
         />
       ) : data && summary ? (
         <>
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="telemetry-panel p-4">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                Latest Generalization Gap
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            {[
+              ['Best evaluation', formatBpb(summary.bestEval), 'Log-PPL · lower is better'],
+              ['Latest gap', summary.latestGap != null
+                ? `${summary.latestGap >= 0 ? '+' : ''}${summary.latestGap.toFixed(4)}` : '—',
+                `Nats · ${formatShortDate(summary.latestTs)}`],
+              ['Pareto checkpoints', `${summary.paretoCount} / ${data.points.length}`, 'Across all evaluations'],
+              ['Capability targets', summary.thresholdCount, 'Calibrated thresholds'],
+            ].map(([label, value, detail]) => (
+              <div key={label} className="telemetry-panel p-4">
+                <p className="text-xs font-medium text-slate-300">{label}</p>
+                <div className="my-1 text-2xl font-semibold tracking-tight text-slate-50 tabular-nums">{value}</div>
+                <p className="text-xs text-slate-400">{detail}</p>
               </div>
-              <div className="mt-1.5 font-mono text-xl font-semibold text-cyan-300 tabular-nums">
-                {summary.latestGap !== null && Number.isFinite(summary.latestGap)
-                  ? `${summary.latestGap >= 0 ? '+' : ''}${summary.latestGap.toFixed(4)}`
-                  : '—'}
-              </div>
-              <div className="mt-1 font-mono text-[10px] text-slate-500">
-                as of {formatShortDate(summary.latestTs)}
-              </div>
-            </div>
-            <div className="telemetry-panel p-4">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                Best Eval Log-PPL
-              </div>
-              <div className="mt-1.5 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
-                {formatBpb(summary.bestEval, 4)}
-              </div>
-              <div className="mt-1 font-mono text-[10px] text-slate-500">lower is better</div>
-            </div>
-            <div className="telemetry-panel p-4">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                Pareto Frontier Points
-              </div>
-              <div className="mt-1.5 font-mono text-xl font-semibold text-slate-100 tabular-nums">
-                {summary.paretoCount} / {data.points.length}
-              </div>
-              <div className="mt-1 font-mono text-[10px] text-slate-500">
-                runs evaluated on monorepo
-              </div>
-            </div>
-            <div className="telemetry-panel p-4">
-              <div className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
-                Capability Thresholds
-              </div>
-              <div className="mt-1.5 font-mono text-xl font-semibold text-amber-300 tabular-nums">
-                {summary.thresholdCount}
-              </div>
-              <div className="mt-1 font-mono text-[10px] text-slate-500">
-                calibrated target bands
-              </div>
-            </div>
+            ))}
           </div>
 
-          <div className="prime-chart-stage space-y-5 p-6">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="prime-axis-kicker">
-                  LOG-PPL PROGRESSION ↓ {yScale === 'log' ? '· LOG SCALE' : ''}
-                </div>
-                <h2 className="mt-1 text-lg font-medium tracking-tight text-white">
-                  Monorepo Progression — pretrain_log_ppl vs. eval_log_ppl
-                </h2>
-                <p className="prime-editorial-caption mt-0.5">
-                  Chronological evaluation progression against calibrated capability thresholds.
-                </p>
-              </div>
+          <div className="prime-chart-stage p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="section-title">Pretraining and evaluation loss</h2>
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  aria-pressed={paretoOnly}
-                  onClick={() => setParetoOnly((prev) => !prev)}
-                  className={`rounded-md border px-2.5 py-1 font-mono text-[10px] transition ${
-                    paretoOnly
-                      ? 'border-[#93b4ff]/60 bg-[#93b4ff]/15 text-[#c9dbff]'
-                      : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/25'
-                  }`}
-                >
+                <button type="button" aria-pressed={paretoOnly} onClick={() => setParetoOnly(!paretoOnly)}
+                  className="telemetry-btn-secondary aria-pressed:text-emerald-300">
                   {paretoOnly ? 'Pareto Only' : 'All Runs'}
                 </button>
-                <div className="flex items-center gap-0.5 rounded-md border border-white/10 bg-white/[0.03] p-0.5 font-mono text-[10px]">
-                  {(
-                    [
-                      ['sequence', 'Sequence'],
-                      ['time', 'Timeline'],
-                    ] as const
-                  ).map(([mode, label]) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => setXMode(mode)}
-                      className={`rounded px-2 py-0.5 transition ${
-                        xMode === mode
-                          ? 'bg-[#93b4ff]/20 text-[#c9dbff]'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {label}
+                <div role="group" aria-label="Checkpoint order" className="segmented">
+                  {(['sequence', 'time'] as const).map(mode => (
+                    <button key={mode} type="button" aria-pressed={xMode === mode} onClick={() => setXMode(mode)}>
+                      {mode === 'sequence' ? 'Sequence' : 'Timeline'}
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center gap-0.5 rounded-md border border-white/10 bg-white/[0.03] p-0.5 font-mono text-[10px]">
-                  {(
-                    [
-                      ['focused', 'Focused Y'],
-                      ['full', 'Full Y'],
-                      ['log', 'Log Y'],
-                    ] as const
-                  ).map(([mode, label]) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => setYScale(mode)}
-                      className={`rounded px-2 py-0.5 transition ${
-                        yScale === mode
-                          ? 'bg-[#93b4ff]/20 text-[#c9dbff]'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {label}
+                <div role="group" aria-label="Loss scale" className="segmented">
+                  {(['focused', 'full', 'log'] as const).map(mode => (
+                    <button key={mode} type="button" aria-pressed={yScale === mode} onClick={() => setYScale(mode)}>
+                      {mode === 'focused' ? 'Focused' : mode === 'full' ? 'Full range' : 'Log scale'}
                     </button>
                   ))}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowSliders((prev) => !prev)}
-                  aria-pressed={showSliders}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[10px] transition ${
-                    showSliders
-                      ? 'border-[#93b4ff]/50 bg-[#93b4ff]/15 text-[#c9dbff]'
-                      : 'border-white/10 bg-white/[0.03] text-slate-400 hover:border-white/25 hover:text-slate-200'
-                  }`}
-                >
-                  <SlidersHorizontal className="h-3 w-3" />
-                  Sliders
+                <button type="button" onClick={() => setShowSliders(!showSliders)}
+                  aria-label="Show zoom slider" title="Show zoom slider" aria-pressed={showSliders} className="icon-btn">
+                  <SlidersHorizontal size={16} />
                 </button>
-                {summary.latestGap !== null && (
-                  <Badge tone={summary.latestGap <= 0.15 ? 'emerald' : 'amber'}>
-                    gap: {summary.latestGap >= 0 ? '+' : ''}
-                    {summary.latestGap.toFixed(4)}
-                  </Badge>
-                )}
               </div>
             </div>
 
-            {yScale === 'focused' && focusedAnalysis.outlierPoints.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-2 font-mono text-[11px] text-slate-300">
-                <span>
-                  Focused Y omits{' '}
-                  <span className="text-[#c9dbff]">
-                    {focusedAnalysis.outlierPoints.length} high-PPL / failed{' '}
-                    {focusedAnalysis.outlierPoints.length === 1 ? 'outlier' : 'outliers'}
-                  </span>{' '}
-                  ({focusedAnalysis.outlierPoints.map((p) => p.run_id).join(', ')}) so the core
-                  progression and threshold bands remain readable.
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setYScale('log')}
-                  className="shrink-0 rounded border border-[#93b4ff]/40 bg-[#93b4ff]/10 px-2 py-0.5 text-[10px] text-[#c9dbff] hover:bg-[#93b4ff]/20"
-                >
-                  Show all (Log Y)
-                </button>
+            {focusedAnalysis.outlierPoints.length > 0 && (
+              <div className="mb-3 flex flex-wrap items-baseline gap-2 text-xs text-slate-400">
+                <details>
+                  <summary className="cursor-pointer hover:text-slate-100">
+                    {focusedAnalysis.outlierPoints.length} failed or high-loss checkpoints hidden
+                  </summary>
+                  <p className="mt-2 max-w-xl font-mono text-[12px] leading-relaxed">
+                    {focusedAnalysis.outlierPoints.map(p => p.run_id).join(', ')}
+                  </p>
+                </details>
+                <button type="button" className="text-[#abc1ff] hover:underline" onClick={() => setYScale('full')}>Show all</button>
               </div>
             )}
-
-            <EChart
-              option={chartOption}
-              height={460}
-              ariaLabel="Monorepo log-PPL progression chart"
-              testId="monorepo-chart"
-            />
-
-            {gapOption && (
-              <div className="border-t border-white/[0.08] pt-4">
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="inline-block h-2 w-2 rounded-full bg-[#93b4ff]" />
-                    <span className="prime-axis-kicker">
-                      GENERALIZATION GAP · EVAL − PRETRAIN (NATS)
-                    </span>
+            {focusedAnalysis.displayPoints.some(p => p.eval_log_ppl != null || p.pretrain_log_ppl != null) ? (
+              <>
+                <EChart option={chartOption} group={group} height="clamp(320px, 46vh, 480px)"
+                  ariaLabel="Monorepo log-PPL progression chart" testId="monorepo-chart"
+                  footer={data.capability_thresholds.length ? (
+                    <details className="text-xs">
+                      <summary className="cursor-pointer hover:text-white">Capability targets · Log-PPL in nats</summary>
+                      <ul className="mt-2 space-y-1">
+                        {data.capability_thresholds.map(th => (
+                          <li key={th.threshold_id} className="text-[#efb76a]">{formatThresholdLabel(th)}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  ) : <span>Log-PPL in nats</span>} />
+                {gapOption && (
+                  <div className="mt-4 border-t border-white/[0.08] pt-4">
+                    <h3 className="text-sm font-medium">Generalization gap</h3>
+                    <p className="mb-2 mt-1 text-xs text-slate-400">Evaluation minus pretraining loss in nats. The dashed line marks zero.</p>
+                    <EChart option={gapOption} group={group} hideZoomTools height={200}
+                      ariaLabel="Monorepo generalization gap chart" testId="monorepo-gap-chart" />
                   </div>
-                  <span className="font-mono text-[10px] text-slate-500">
-                    dashed line = 0.00 (zero gap)
-                  </span>
-                </div>
-                <EChart
-                  option={gapOption}
-                  height={210}
-                  ariaLabel="Monorepo generalization gap chart"
-                  testId="monorepo-gap-chart"
-                />
-              </div>
+                )}
+              </>
+            ) : (
+              <EmptyState title="No matching checkpoints" description="No loss values are available for the current selection."
+                action={paretoOnly && <button type="button" className="telemetry-btn-secondary" onClick={() => setParetoOnly(false)}>Show all runs</button>} />
             )}
           </div>
 
           <div className="telemetry-panel overflow-hidden">
             <div className="border-b border-slate-800 px-4 py-3 text-xs font-semibold text-slate-200">
-              Recorded Monorepo Checkpoints ({data.points.length})
+              Recorded checkpoints ({data.points.length})
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-800 bg-obsidian-950/70 font-mono text-[10px] uppercase text-slate-400">
                   <tr>
+                    <th className="px-4 py-2.5">#</th>
                     <th className="px-4 py-2.5">Timestamp</th>
                     <th className="px-4 py-2.5">Run</th>
                     <th className="px-4 py-2.5">Exp</th>
@@ -789,6 +685,7 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
                 <tbody className="divide-y divide-slate-800/70 font-mono text-[11px] tabular-nums">
                   {sortedPoints.map((pt) => (
                     <tr key={`${pt.run_id}-${pt.ts}`} className="hover:bg-obsidian-850/60">
+                      <td className="px-4 py-2 text-slate-400">{pt.checkpoint}</td>
                       <td className="px-4 py-2 text-slate-400">{formatTimestamp(pt.ts)}</td>
                       <td className="px-4 py-2 text-slate-200">
                         {pt.run_id}

@@ -32,6 +32,7 @@ import type {
   CompareRunsResponse,
   CompareXAxis,
   ConnectorsResponse,
+  CptFrontierPolicy,
   CreateIdeaPayload,
   CreateIncidentPayload,
   CreateNotebookPayload,
@@ -278,13 +279,22 @@ export const reishiApi = {
     }),
 
   getFrontierView: (
-    params: { evalSuiteId?: string; domain?: string; xAxis?: FrontierXAxis } = {},
+    params: {
+      evalSuiteId?: string;
+      domain?: string;
+      xAxis?: FrontierXAxis;
+      cptPolicy?: CptFrontierPolicy;
+    } = {},
   ) =>
     requestJson<FrontierViewResponse>(
       `/api/views/frontier${buildQuery({
         eval_suite_id: params.evalSuiteId,
         domain: params.domain,
         x_axis: params.xAxis ?? 'direct_flops',
+        cpt_policy:
+          params.cptPolicy && params.cptPolicy !== 'accounted_only'
+            ? params.cptPolicy
+            : undefined,
       })}`,
     ),
 
@@ -453,9 +463,20 @@ export const reishiApi = {
       bypassCache: opts?.fresh,
     }),
 
-  startLightningOAuth: () =>
-    requestJson<LightningOAuthStartResult>('/api/lightning/auth/oauth/start', {
+  startLightningOAuth: (opts?: { forceRestart?: boolean }) =>
+    requestJson<LightningOAuthStartResult>(
+      `/api/lightning/auth/oauth/start${buildQuery({
+        force_restart: opts?.forceRestart ? 'true' : undefined,
+      })}`,
+      {
+        method: 'POST',
+      },
+    ),
+
+  completeLightningOAuth: (code: string) =>
+    requestJson<LightningAuthStatus>('/api/lightning/auth/oauth/complete', {
       method: 'POST',
+      body: JSON.stringify({ code }),
     }),
 
   getLightningStudios: (teamspace?: string, opts?: { fresh?: boolean }) =>

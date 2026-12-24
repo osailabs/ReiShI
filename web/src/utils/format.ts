@@ -19,14 +19,26 @@ export function formatSci(value: number | null | undefined, digits = 2): string 
   return value.toFixed(digits);
 }
 
-export function resolveFrontierPointX(p: FrontierPoint, xAxis: FrontierXAxis): number {
+export function resolveFrontierPointX(
+  p: FrontierPoint,
+  xAxis: FrontierXAxis,
+  preferCumulative = false,
+): number {
   if (xAxis === 'wallclock') {
     return Number.isFinite(p.wallclock_gpu_hours) && p.wallclock_gpu_hours > 0
       ? p.wallclock_gpu_hours
       : p.x;
   }
   if (xAxis === 'all_in_flops') {
-    return Number.isFinite(p.all_in_flops) && p.all_in_flops > 0 ? p.all_in_flops : p.x;
+    const allIn = Number.isFinite(p.all_in_flops) && p.all_in_flops > 0 ? p.all_in_flops : 0;
+    const srv = Number.isFinite(p.x) && p.x > 0 ? p.x : 0;
+    return preferCumulative ? Math.max(allIn, srv) : allIn || srv;
+  }
+  if (preferCumulative) {
+    const srv = Number.isFinite(p.x) && p.x > 0 ? p.x : 0;
+    const allIn = Number.isFinite(p.all_in_flops) && p.all_in_flops > 0 ? p.all_in_flops : 0;
+    const dir = Number.isFinite(p.direct_flops) && p.direct_flops > 0 ? p.direct_flops : 0;
+    return Math.max(srv, allIn, dir);
   }
   return Number.isFinite(p.direct_flops) && p.direct_flops > 0 ? p.direct_flops : p.x;
 }
@@ -165,19 +177,23 @@ export function interpolateCrossX(
   points: FrontierPoint[],
   targetBpb: number,
   xAxis: FrontierXAxis,
+  preferCumulative = false,
 ): number | null {
   const valid = points
-    .map((p) => ({ x: resolveFrontierPointX(p, xAxis), bpb: p.bpb }))
-    .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb))
+    .map((p) => ({ x: resolveFrontierPointX(p, xAxis, preferCumulative), bpb: p.bpb }))
+    .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.bpb) && p.bpb > 0)
     .sort((a, b) => a.x - b.x);
   if (valid.length === 0) return null;
 
-  for (let i = 0; i < valid.length - 1; i += 1) {
+  for (let i = 0; i < valid.length; i += 1) {
     const p1 = valid[i];
+    // A direct observation also counts for single checkpoints and flat segments.
+    if (targetBpb === p1.bpb) return p1.x;
+    if (i === valid.length - 1) break;
     const p2 = valid[i + 1];
     const minB = Math.min(p1.bpb, p2.bpb);
     const maxB = Math.max(p1.bpb, p2.bpb);
-    if (targetBpb >= minB && targetBpb <= maxB && p1.bpb !== p2.bpb) {
+    if (targetBpb > minB && targetBpb < maxB) {
       const t = (targetBpb - p1.bpb) / (p2.bpb - p1.bpb);
       const logX = Math.log10(p1.x) + t * (Math.log10(p2.x) - Math.log10(p1.x));
       return Math.pow(10, logX);
@@ -214,7 +230,10 @@ export function computeIsoLossCrosshair(
   let bestInternalLabel: string | null = null;
 
   for (const series of internalSeries) {
-    const crossX = interpolateCrossX(series.points, targetBpb, xAxis);
+    const preferCum = Boolean(
+      series.is_continued_pretrain && series.upstream_flops_accounted !== false,
+    );
+    const crossX = interpolateCrossX(series.points, targetBpb, xAxis, preferCum);
     if (crossX !== null && (bestInternalX === null || crossX < bestInternalX)) {
       bestInternalX = crossX;
       bestInternalRunId = series.run_id;

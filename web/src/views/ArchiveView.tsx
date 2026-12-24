@@ -272,29 +272,37 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
       {/* Compact Live Archive Signal Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="telemetry-kpi-card px-4 py-3">
-          <div className="prime-axis-kicker">ARCHIVED EXPERIMENTS</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
+          <div className="metric-label">Experiments</div>
+          <div className="mt-1 text-2xl font-semibold tracking-tight text-white tabular-nums">
             {totalExperiments}
           </div>
         </div>
         <div className="telemetry-kpi-card px-4 py-3">
-          <div className="prime-axis-kicker text-emerald-400/90">CONFIRMED (+)</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
+          <div className="metric-label text-emerald-400/90">Confirmed</div>
+          <div className="mt-1 text-2xl font-semibold tracking-tight text-emerald-300 tabular-nums">
             {confirmedCount}
           </div>
         </div>
         <div className="telemetry-kpi-card px-4 py-3">
-          <div className="prime-axis-kicker text-rose-400/90">REFUTED / INVALID (-)</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-rose-300 tabular-nums">
+          <div className="metric-label text-rose-400/90">Refuted or invalid</div>
+          <div className="mt-1 text-2xl font-semibold tracking-tight text-rose-300 tabular-nums">
             {negativeCount}
           </div>
         </div>
         <div className="telemetry-kpi-card px-4 py-3">
-          <div className="prime-axis-kicker text-[#93b4ff]">PENDING / QUEUED IDEAS</div>
-          <div className="mt-1 font-mono text-xl font-semibold text-slate-100 tabular-nums">
-            {pendingCount} <span className="text-xs font-normal text-slate-500">/ {ideas.length} ideas</span>
+          <div className="metric-label text-[#93b4ff]">Pending or running</div>
+          <div className="mt-1 text-2xl font-semibold tracking-tight text-slate-100 tabular-nums">
+            {pendingCount}
           </div>
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {experiments.length < totalExperiments && (
+          <span className="mr-auto text-xs text-slate-400">Verdict counts cover the {experiments.length} shown.</span>
+        )}
+        <a href="#prior-art" className="telemetry-btn-secondary"><Sparkles size={15} />Prior-art check</a>
+        <a href="#ideas" className="telemetry-btn-secondary"><Lightbulb size={15} />Idea inbox ({ideas.length})</a>
       </div>
 
       {/* Experiments Archive */}
@@ -302,21 +310,21 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.075] px-4 py-3.5">
           <div className="flex items-center gap-2">
             <Archive className="h-4 w-4 text-[#93b4ff]" />
-            <h2 className="text-sm font-medium tracking-tight text-white">
+            <h2 className="section-title">
               Experiment Archive ({totalExperiments})
             </h2>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <form
-              className="flex items-center gap-1.5"
+              className="flex max-w-full items-center gap-1.5"
               onSubmit={(e) => {
                 e.preventDefault();
                 setSearchQuery(searchInput.trim());
               }}
             >
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+              <div className="relative min-w-0">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
                 <input
                   type="text"
                   value={searchInput}
@@ -335,7 +343,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
               value={axisFilter}
               onChange={(e) => setAxisFilter(e.target.value)}
               aria-label="Filter by axis"
-              className="telemetry-input font-mono text-xs"
+              className="telemetry-input text-xs"
             >
               <option value="">All axes</option>
               {EXPERIMENT_AXES.map((axis) => (
@@ -349,7 +357,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
               value={verdictFilter}
               onChange={(e) => setVerdictFilter(e.target.value)}
               aria-label="Filter by verdict"
-              className="telemetry-input font-mono text-xs"
+              className="telemetry-input text-xs"
             >
               <option value="">All verdicts</option>
               {VERDICT_OPTIONS.map((v) => (
@@ -358,6 +366,11 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
                 </option>
               ))}
             </select>
+            {(axisFilter || verdictFilter || searchQuery) && (
+              <button type="button" className="telemetry-btn-secondary" onClick={() => {
+                setAxisFilter(''); setVerdictFilter(''); setSearchQuery(''); setSearchInput('');
+              }}>Reset filters</button>
+            )}
           </div>
         </div>
 
@@ -375,27 +388,27 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
           <div className="p-4">
             <EmptyState
               icon={<Archive className="h-5 w-5" />}
-              title="No Experiments Archived Yet"
+              title={axisFilter || verdictFilter || searchQuery ? 'No matching experiments' : 'No Experiments Archived Yet'}
               description="No experiments match the current filter criteria. Record your first experiment via the MCP server, SDK, or CLI."
               commandHint="reishi experiments list"
             />
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-white/[0.075] bg-black/50 font-mono text-[10px] tracking-wider uppercase text-slate-400">
+          <div className="max-h-[65vh] overflow-auto">
+            <table className="record-table w-full text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-[#191d26] text-[12px] text-slate-400">
                 <tr>
                   <th className="min-w-[140px] px-4 py-2.5">Code</th>
-                  <th className="min-w-[260px] px-4 py-2.5">Title</th>
+                  <th className="min-w-[300px] px-4 py-2.5">Title</th>
                   <th className="w-[130px] px-4 py-2.5">Axis</th>
                   <th className="w-[108px] px-4 py-2.5">Verdict</th>
                   <th className="w-[100px] px-4 py-2.5">Novelty</th>
                   <th className="w-[88px] px-4 py-2.5 text-right">M_FLOP</th>
                   <th className="w-[104px] px-4 py-2.5 text-right">M_wallclock</th>
-                  <th className="w-[300px] min-w-[240px] max-w-[340px] px-4 py-2.5">Diagnosis</th>
+                  <th className="w-[270px] min-w-[200px] max-w-[340px] px-4 py-2.5">Diagnosis</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-white/[0.05] text-[11px]">
+              <tbody className="divide-y divide-white/[0.06] text-xs">
                 {experiments.map((exp) => {
                   const isExpanded = expandedExpIds.has(exp.experiment_id);
                   const hasLongDetail =
@@ -422,7 +435,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
                                 e.stopPropagation();
                                 toggleExpandedExp(exp.experiment_id);
                               }}
-                              className="inline-flex h-4 w-4 items-center justify-center rounded text-slate-500 transition hover:bg-white/[0.08] hover:text-slate-200"
+                              className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 transition hover:bg-white/[0.08] hover:text-slate-200"
                             >
                               {isExpanded ? (
                                 <ChevronDown className="h-3.5 w-3.5" />
@@ -440,11 +453,11 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
                           </div>
                         </td>
                         <td className="max-w-md px-4 py-3">
-                          <div className="line-clamp-1 font-medium text-slate-100" title={exp.title}>
+                          <div className="line-clamp-2 font-medium text-slate-100" title={exp.title}>
                             {exp.title}
                           </div>
                           <div
-                            className="mt-0.5 line-clamp-1 text-[11px] text-slate-400"
+                            className="mt-0.5 line-clamp-1 text-[12px] text-slate-400"
                             title={exp.hypothesis}
                           >
                             {exp.hypothesis}
@@ -459,13 +472,13 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
                         <td className="px-4 py-3 whitespace-nowrap">
                           <NoveltyBadge novelty={exp.novelty_status} />
                         </td>
-                        <td className="px-4 py-3 text-right font-mono text-emerald-300 tabular-nums whitespace-nowrap">
+                        <td data-label="FLOP multiplier" className="px-4 py-3 text-right font-mono text-emerald-300 tabular-nums whitespace-nowrap">
                           {formatMultiplier(exp.best_m_flop)}
                         </td>
-                        <td className="px-4 py-3 text-right font-mono text-[#b4ccff] tabular-nums whitespace-nowrap">
+                        <td data-label="Wallclock multiplier" className="px-4 py-3 text-right font-mono text-[#b4ccff] tabular-nums whitespace-nowrap">
                           {formatMultiplier(exp.best_m_wallclock)}
                         </td>
-                        <td className="max-w-[320px] px-4 py-3 text-slate-400">
+                        <td className="record-detail max-w-[320px] px-4 py-3 text-slate-400">
                           {exp.diagnosis ? (
                             <div>
                               <p className="line-clamp-2 leading-relaxed text-slate-300/90">
@@ -530,7 +543,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
       {/* Prior-Art Check + Optional Async Idea Inbox */}
       <div className="grid gap-5 lg:grid-cols-2">
         {/* Prior-Art Check */}
-        <div className="telemetry-panel p-4">
+        <div id="prior-art" className="telemetry-panel scroll-mt-16 p-4">
           <div className="mb-3 flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-violet-400" />
             <div>
@@ -543,7 +556,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
 
           <form onSubmit={handlePriorArtCheck} className="space-y-3">
             <div>
-              <label htmlFor="pa-title" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+              <label htmlFor="pa-title" className="mb-1.5 block text-xs font-medium text-slate-300">
                 Proposed Experiment Title
               </label>
               <input
@@ -559,7 +572,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor="pa-axis" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+                <label htmlFor="pa-axis" className="mb-1.5 block text-xs font-medium text-slate-300">
                   Axis
                 </label>
                 <select
@@ -587,7 +600,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
             </div>
 
             <div>
-              <label htmlFor="pa-hypothesis" className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+              <label htmlFor="pa-hypothesis" className="mb-1.5 block text-xs font-medium text-slate-300">
                 Hypothesis / Summary (optional)
               </label>
               <textarea
@@ -681,16 +694,16 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
         </div>
 
         {/* Optional Async Idea Inbox */}
-        <div className="telemetry-panel flex flex-col p-4">
+        <div id="ideas" className="telemetry-panel flex scroll-mt-16 flex-col p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Lightbulb className="h-4 w-4 text-amber-400" />
               <div>
                 <h3 className="text-sm font-semibold text-slate-100">
-                  Async Idea Inbox ({ideas.length})
+                  Idea Inbox ({ideas.length})
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Optional queue for autonomous vetting and prior-art deduplication.
+                  Queue a hypothesis for review against earlier experiments.
                 </p>
               </div>
             </div>

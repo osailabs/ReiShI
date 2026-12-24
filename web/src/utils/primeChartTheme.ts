@@ -1,35 +1,20 @@
-/**
- * Prime Intellect-inspired editorial scientific chart theme & layout utilities for ECharts.
- *
- * Pure pitch-black `#000000` plot stages, luminous periwinkle-ice `#93b4ff` primary
- * trajectories, vertical scanline curtain fills, ultra-subtle dotted gridlines,
- * 1-2-5 logarithmic tick spacing, nice linear ticks, and deterministic 2D
- * collision-free editorial label placement.
- */
-
 export const PRIME_COLORS = {
-  stageBg: '#000000',
-  hero: '#93b4ff',
+  stageBg: '#12151d',
+  hero: '#91afff',
   heroBright: '#c9dbff',
   heroGlow: 'rgba(147, 180, 255, 0.22)',
-  secondaryPareto: ['#93b4ff', '#6ee7b7', '#7dd3fc', '#c4b5fd', '#fcd34d'],
-  candidate: [
-    'rgba(148, 163, 184, 0.50)',
-    'rgba(148, 163, 184, 0.42)',
-    'rgba(147, 180, 255, 0.36)',
-    'rgba(125, 211, 252, 0.36)',
-  ],
+  candidate: '#91a0b8',
   compareSeries: ['#93b4ff', '#f8fafc', '#6ee7b7', '#fcd34d', '#f472b6', '#7dd3fc'],
   white: '#f8fafc',
   textPrimary: '#e5e7eb',
-  textMuted: '#9ca3af',
-  textDim: '#6b7280',
+  textMuted: '#adb7c9',
+  textDim: '#929db1',
   spine: 'rgba(255, 255, 255, 0.28)',
   spineSubtle: 'rgba(255, 255, 255, 0.14)',
   gridDotted: 'rgba(255, 255, 255, 0.12)',
   gridSubtle: 'rgba(255, 255, 255, 0.06)',
-  threshold: '#fcd34d',
-  emerald: '#6ee7b7',
+  threshold: '#efb76a',
+  emerald: '#56dbbc',
   rose: '#fda4af',
   tooltipBg: 'rgba(4, 6, 10, 0.96)',
   tooltipBorder: 'rgba(255, 255, 255, 0.14)',
@@ -38,54 +23,20 @@ export const PRIME_COLORS = {
 export const PRIME_MONO_FONT = 'JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace';
 export const PRIME_SANS_FONT = 'Inter, ui-sans-serif, system-ui, -apple-system, sans-serif';
 
-/**
- * Create a crisp vertical-line curtain pattern (`CanvasPattern` source) matching
- * Prime Intellect's vertical scanline area fill under hero scaling curves.
- * Safely degrades to a clean vertical linear gradient in non-canvas / JSDOM environments.
- */
-export function createVerticalCurtainFill(
-  strokeRgba = 'rgba(147, 180, 255, 0.28)',
-  spacingPx = 4,
-): Record<string, unknown> {
-  if (
-    typeof document !== 'undefined' &&
-    !(typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent))
-  ) {
-    try {
-      const tile = document.createElement('canvas');
-      tile.width = spacingPx;
-      tile.height = 420;
-      const ctx = tile.getContext('2d');
-      if (ctx) {
-        const grad = ctx.createLinearGradient(0, 0, 0, tile.height);
-        grad.addColorStop(0, strokeRgba);
-        grad.addColorStop(0.55, 'rgba(147, 180, 255, 0.14)');
-        grad.addColorStop(0.88, 'rgba(147, 180, 255, 0.05)');
-        grad.addColorStop(1, 'rgba(147, 180, 255, 0.01)');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, 1, tile.height);
-        return {
-          image: tile,
-          repeat: 'repeat',
-        };
-      }
-    } catch {
-      // Fall through to gradient fill.
-    }
-  }
-
+export function chartAreaFill() {
   return {
     type: 'linear',
-    x: 0,
-    y: 0,
-    x2: 0,
-    y2: 1,
+    x: 0, y: 0, x2: 0, y2: 1,
     colorStops: [
-      { offset: 0, color: 'rgba(147, 180, 255, 0.26)' },
-      { offset: 0.72, color: 'rgba(147, 180, 255, 0.08)' },
-      { offset: 1, color: 'rgba(147, 180, 255, 0.01)' },
+      { offset: 0, color: 'rgba(126, 160, 255, 0.32)' },
+      { offset: 1, color: 'rgba(126, 160, 255, 0.015)' },
     ],
   };
+}
+
+/** Escape API strings interpolated into ECharts HTML tooltips. */
+export function tooltipText(text?: string | null): string {
+  return (text ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
 /** Format relative compute ratios cleanly like `0.1×`, `0.2×`, `0.5×`, `1×`, `2×`, `5×`, `10×`. */
@@ -428,6 +379,9 @@ export function computeEditorialLabelPlacements(
 export function primeTooltipBase(trigger: 'item' | 'axis' = 'item'): Record<string, unknown> {
   return {
     trigger,
+    confine: true,
+    transitionDuration: 0.08,
+    axisPointer: { lineStyle: { color: PRIME_COLORS.textDim, type: 'dashed' } },
     backgroundColor: PRIME_COLORS.tooltipBg,
     borderColor: PRIME_COLORS.tooltipBorder,
     borderWidth: 1,
@@ -435,10 +389,10 @@ export function primeTooltipBase(trigger: 'item' | 'axis' = 'item'): Record<stri
     textStyle: {
       color: PRIME_COLORS.textPrimary,
       fontFamily: PRIME_MONO_FONT,
-      fontSize: 11,
-      lineHeight: 18,
+      fontSize: 12,
+      lineHeight: 21,
     },
-    extraCssText: 'box-shadow: 0 16px 36px rgba(0, 0, 0, 0.78); backdrop-filter: blur(8px);',
+    extraCssText: 'max-width: min(340px, 90%); white-space: normal; overflow-wrap: anywhere; box-shadow: 0 8px 24px #0005;',
   };
 }
 
@@ -475,4 +429,28 @@ export function primeDataZoomSlider(
     },
     ...overrides,
   };
+}
+
+/** ECharts expresses zoom as percentages of the raw data extent, even on a log
+ * axis. Center zoom buttons in screen space so the point under the center stays put. */
+export function zoomWindow(
+  start: number,
+  end: number,
+  factor: number,
+  axis?: { type?: string; min?: number; max?: number },
+) {
+  const min = axis?.min ?? 0;
+  const max = axis?.max ?? 0;
+  const log = axis?.type === 'log' && min > 0 && max > min;
+  const toScreen = (p: number) => log
+    ? Math.log(1 + (max / min - 1) * p / 100) * 100 / Math.log(max / min)
+    : p;
+  const toData = (p: number) => log
+    ? (Math.pow(max / min, p / 100) - 1) * 100 / (max / min - 1)
+    : p;
+  const left = toScreen(start);
+  const right = toScreen(end);
+  const width = Math.min(100, Math.max(1, (right - left) * factor));
+  const x = Math.max(0, Math.min(100 - width, (left + right - width) / 2));
+  return { start: toData(x), end: toData(x + width) };
 }

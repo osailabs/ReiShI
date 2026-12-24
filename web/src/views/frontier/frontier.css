@@ -1,0 +1,174 @@
+.frontier-heading {
+  @apply flex flex-wrap items-center justify-between gap-4;
+}
+.frontier-filters {
+  @apply flex max-w-full flex-wrap items-center gap-2.5;
+}
+.filter-select {
+  @apply relative inline-flex h-9 min-w-0 items-center gap-2 rounded-lg border border-white/[0.12] bg-white/[0.035] px-3 text-[13px] text-slate-400 transition hover:border-white/25 focus-within:ring-2 focus-within:ring-[#93b4ff];
+}
+.filter-select svg {
+  @apply pointer-events-none shrink-0;
+}
+.filter-select svg:last-child {
+  @apply absolute right-2.5;
+}
+.filter-select select {
+  @apply -mr-3 h-full min-w-0 max-w-[16rem] appearance-none pr-9 bg-transparent font-medium text-slate-100 outline-none;
+  field-sizing: content;
+}
+
+.filter-select select:focus-visible {
+  outline: none;
+}
+.frontier-grid {
+  @apply grid items-start gap-5;
+  grid-template-columns: minmax(0, 1fr) clamp(324px, 25vw, 390px);
+}
+.frontier-summary {
+  @apply flex min-w-0 flex-col gap-4;
+}
+.leader-panel {
+  background: linear-gradient(105deg, #1a2237, #141926);
+  border-color: #303c59;
+}
+.frontier-plot {
+  @apply min-w-0 px-5 pb-3.5 pt-5;
+}
+.plot-legend {
+  @apply mb-6 mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-300;
+}
+.plot-legend span {
+  @apply inline-flex items-center gap-2;
+}
+.plot-legend i {
+  @apply relative inline-block w-5 border-t-2 border-current;
+}
+.plot-legend i:not(.legend-anchor)::after {
+  content: '';
+  @apply absolute left-1/2 top-[-1px] h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-current;
+}
+.legend-leader {
+  color: #91afff;
+}
+.legend-pareto {
+  color: var(--green);
+}
+.legend-candidate {
+  color: #91a0b8;
+  border-style: dashed;
+}
+.plot-legend i.legend-candidate::after {
+  background: var(--panel);
+  border: 1.5px solid currentColor;
+}
+.legend-anchor {
+  color: var(--gold);
+  border-style: dashed;
+}
+.loss-slider {
+  display: block;
+  width: 100%;
+  height: 24px;
+  cursor: pointer;
+  appearance: none;
+  border-block: 10px solid var(--panel);
+}
+.loss-slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px #91afff26;
+}
+.loss-slider:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.frontier-grid.expanded {
+  grid-template-columns: minmax(0, 1fr);
+}
+.frontier-grid.expanded .frontier-summary {
+  @apply grid items-start sm:grid-cols-2;
+}
+@media (max-width: 1050px) {
+  .frontier-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .frontier-summary {
+    @apply grid items-start sm:grid-cols-2;
+  }
+}
+@media (max-width: 639px) {
+  .frontier-plot {
+    @apply px-3;
+  }
+  .frontier-plot .segmented {
+    @apply w-full;
+  }
+  .frontier-plot .segmented button {
+    @apply px-1.5 text-[12px];
+  }
+  .frontier-plot > div:first-child > div {
+    @apply w-full justify-end;
+  }
+  .frontier-plot > div:first-child {
+    @apply relative;
+  }
+  .frontier-plot > div:first-child h2 {
+    @apply absolute left-0 top-1.5;
+  }
+  .frontier-plot > div:first-child .segmented {
+    order: 1;
+  }
+  .frontier-plot .popover-panel {
+    right: -38px;
+  }
+  .frontier-filters {
+    @apply w-full gap-2;
+  }
+  .filter-select {
+    @apply max-w-full flex-auto px-2.5;
+  }
+  .filter-select:first-child {
+    flex: 1 1 100%;
+  }
+  .filter-select svg:last-child {
+    right: 6px;
+  }
+  .filter-select:not(:first-child) svg:first-child {
+    display: none;
+  }
+  .filter-select > span {
+    @apply sr-only;
+  }
+  .frontier-filters > .icon-btn {
+    @apply absolute right-0 top-2;
+  }
+  .frontier-heading {
+    position: relative;
+  }
+  .frontier-filters > .telemetry-btn-secondary {
+    @apply px-2.5;
+  }
+  .frontier-plot .plot-legend {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .frontier-plot > div:last-child .segmented {
+    width: auto;
+  }
+  .frontier-plot > div:last-child .icon-btn {
+    width: 30px;
+  }
+  .frontier-plot > div:last-child {
+    gap: 4px;
+  }
+  .filter-select select {
+    @apply -mr-2.5 max-w-full flex-auto pr-6;
+  }
+  .plot-legend {
+    @apply mb-4 gap-x-3 text-[12px];
+  }
+}

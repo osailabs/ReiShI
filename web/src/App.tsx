@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   BookOpen,
+  ChevronDown,
   LineChart,
   ScanSearch,
   ShieldAlert,
@@ -27,14 +28,7 @@ import { NotebooksView } from './views/NotebooksView';
 import { RunsView } from './views/RunsView';
 
 export type TabId =
-  | 'frontier'
-  | 'monorepo'
-  | 'archive'
-  | 'runs'
-  | 'incidents'
-  | 'integrity'
-  | 'notebooks'
-  | 'audit';
+  'frontier' | 'monorepo' | 'archive' | 'runs' | 'incidents' | 'integrity' | 'notebooks' | 'audit';
 
 interface NavItem {
   id: TabId;
@@ -43,15 +37,25 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'frontier', label: 'Frontier', icon: <TrendingDown className="h-3.5 w-3.5" /> },
-  { id: 'monorepo', label: 'Monorepo Log-PPL', icon: <LineChart className="h-3.5 w-3.5" /> },
-  { id: 'archive', label: 'Archive & Ideas', icon: <Archive className="h-3.5 w-3.5" /> },
-  { id: 'runs', label: 'Runs & Telemetry', icon: <Activity className="h-3.5 w-3.5" /> },
-  { id: 'incidents', label: 'Incidents', icon: <ShieldAlert className="h-3.5 w-3.5" /> },
-  { id: 'integrity', label: 'Integrity', icon: <ScanSearch className="h-3.5 w-3.5" /> },
-  { id: 'notebooks', label: 'Notebooks', icon: <BookOpen className="h-3.5 w-3.5" /> },
-  { id: 'audit', label: 'Sealed Audit & Infra', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+  { id: 'frontier', label: 'Frontier', icon: <TrendingDown className="h-4 w-4" /> },
+  { id: 'monorepo', label: 'Monorepo Log-PPL', icon: <LineChart className="h-4 w-4" /> },
+  { id: 'archive', label: 'Archive & Ideas', icon: <Archive className="h-4 w-4" /> },
+  { id: 'runs', label: 'Runs & Telemetry', icon: <Activity className="h-4 w-4" /> },
+  { id: 'incidents', label: 'Incidents', icon: <ShieldAlert className="h-4 w-4" /> },
+  { id: 'integrity', label: 'Integrity', icon: <ScanSearch className="h-4 w-4" /> },
+  { id: 'notebooks', label: 'Notebooks', icon: <BookOpen className="h-4 w-4" /> },
+  { id: 'audit', label: 'Sealed Audit & Infra', icon: <ShieldCheck className="h-4 w-4" /> },
 ];
+
+const VIEW_TITLES: Record<Exclude<TabId, 'frontier'>, string> = {
+  monorepo: 'Monorepo log-perplexity',
+  archive: 'Research archive',
+  runs: 'Runs & telemetry',
+  incidents: 'Incident log',
+  integrity: 'Research integrity',
+  notebooks: 'Notebooks',
+  audit: 'Sealed audit & infrastructure',
+};
 
 const VALID_TAB_IDS = new Set<TabId>(NAV_ITEMS.map((item) => item.id));
 
@@ -69,6 +73,7 @@ function readInitialTab(): TabId {
 }
 
 export function App() {
+  const [showAllTabs, setShowAllTabs] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>(readInitialTab);
   const [health, setHealth] = useState<HealthResponse | null>(() =>
     reishiApi.peekCache<HealthResponse>('/api/health'),
@@ -95,6 +100,18 @@ export function App() {
       // Ignore storage write errors
     }
   }, [activeTab]);
+
+  useEffect(() => {
+    if (window.scrollY > 0) window.scrollTo(0, 0);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (showAllTabs) return;
+    const tab = document.getElementById(`tab-${activeTab}`);
+    if (tab && tab.parentElement && tab.parentElement.scrollWidth > tab.parentElement.clientWidth) {
+      tab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [activeTab, showAllTabs]);
 
   const fetchIntegritySummary = useCallback(async () => {
     const res = await reishiApi.getIntegrityReport().catch(() => null);
@@ -138,7 +155,7 @@ export function App() {
   }, [fetchHealth, fetchIntegritySummary]);
 
   return (
-    <div className="min-h-screen telemetry-grid-bg text-slate-100">
+    <div className="min-h-screen text-slate-100">
       <TopStatusBar
         health={health}
         connected={connected}
@@ -147,40 +164,79 @@ export function App() {
         onOpenAutoIngest={() => setAutoIngestOpen(true)}
         onOpenDatasetExport={() => setDatasetExportOpen(true)}
         integritySummary={integritySummary}
-        onOpenIntegrity={() => setActiveTab('integrity')}
+        onOpenIntegrity={() => {
+          setShowAllTabs(false);
+          setActiveTab('integrity');
+        }}
         onOpenApprovals={() => setApprovalsOpen(true)}
       />
 
-      {/* Sleek Editorial Navigation Strip */}
       <nav
         aria-label="Primary views"
-        className="border-b border-white/[0.06] bg-[#06070a]/85 backdrop-blur-md"
+        className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#101219]"
       >
-        <div className="mx-auto flex max-w-[1600px] items-center gap-1 overflow-x-auto px-4 py-1.5 sm:px-6">
-          {NAV_ITEMS.map((item) => {
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setActiveTab(item.id)}
-                className={`inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  active
-                    ? 'bg-white/[0.08] text-white ring-1 ring-white/[0.12]'
-                    : 'text-slate-400 hover:bg-white/[0.03] hover:text-slate-200'
-                }`}
-              >
-                <span className={active ? 'text-[#93b4ff]' : 'text-slate-500'}>{item.icon}</span>
-                {item.label}
-              </button>
-            );
-          })}
+        <div
+          id="dashboard-tabs"
+          role="tablist"
+          aria-label="Dashboard"
+          className={`page-width dashboard-tabs ${showAllTabs ? 'show-all-tabs' : ''}`}
+          onKeyDown={(event) => {
+            const tabs = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=tab]');
+            const current = NAV_ITEMS.findIndex((item) => item.id === activeTab);
+            let next: number;
+            switch (event.key) {
+              case 'ArrowRight':
+                next = (current + 1) % tabs.length;
+                break;
+              case 'ArrowLeft':
+                next = (current + tabs.length - 1) % tabs.length;
+                break;
+              case 'Home':
+                next = 0;
+                break;
+              case 'End':
+                next = tabs.length - 1;
+                break;
+              default:
+                return;
+            }
+            event.preventDefault();
+            tabs[next].focus();
+            setActiveTab(NAV_ITEMS[next].id);
+          }}
+        >
+          {NAV_ITEMS.map((item) => (
+            <button
+              key={item.id}
+              id={`tab-${item.id}`}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === item.id}
+              aria-controls="dashboard-view"
+              tabIndex={activeTab === item.id ? 0 : -1}
+              onClick={() => {
+                setActiveTab(item.id);
+                setShowAllTabs(false);
+              }}
+            >
+              {item.icon}
+              {item.label}
+            </button>
+          ))}
         </div>
+        <button
+          type="button"
+          className="icon-btn tabs-toggle"
+          aria-label="Show all views"
+          aria-controls="dashboard-tabs"
+          aria-expanded={showAllTabs}
+          onClick={() => setShowAllTabs(!showAllTabs)}
+        >
+          <ChevronDown size={17} className={showAllTabs ? 'rotate-180' : ''} />
+        </button>
       </nav>
 
-      <main className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6">
+      <main className="page-width py-6 sm:py-7">
         {healthError && (
           <div className="mb-5">
             <ErrorBanner
@@ -191,16 +247,23 @@ export function App() {
           </div>
         )}
 
-        {activeTab === 'frontier' && <FrontierView refreshToken={refreshToken} />}
-        {activeTab === 'monorepo' && <MonorepoView refreshToken={refreshToken} />}
-        {activeTab === 'archive' && <ArchiveView refreshToken={refreshToken} />}
-        {activeTab === 'runs' && <RunsView refreshToken={refreshToken} />}
-        {activeTab === 'incidents' && <IncidentsView refreshToken={refreshToken} />}
-        {activeTab === 'integrity' && (
-          <IntegrityView refreshToken={refreshToken} onReportUpdated={setIntegritySummary} />
-        )}
-        {activeTab === 'notebooks' && <NotebooksView refreshToken={refreshToken} />}
-        {activeTab === 'audit' && <AuditInfraView refreshToken={refreshToken} />}
+        <div id="dashboard-view" role="tabpanel" aria-labelledby={`tab-${activeTab}`} tabIndex={0}>
+          {activeTab !== 'frontier' && (
+            <h1 className="page-title mb-5">{VIEW_TITLES[activeTab]}</h1>
+          )}
+          {activeTab === 'frontier' && (
+            <FrontierView refreshToken={refreshToken} onIngest={() => setAutoIngestOpen(true)} />
+          )}
+          {activeTab === 'monorepo' && <MonorepoView refreshToken={refreshToken} />}
+          {activeTab === 'archive' && <ArchiveView refreshToken={refreshToken} />}
+          {activeTab === 'runs' && <RunsView refreshToken={refreshToken} />}
+          {activeTab === 'incidents' && <IncidentsView refreshToken={refreshToken} />}
+          {activeTab === 'integrity' && (
+            <IntegrityView refreshToken={refreshToken} onReportUpdated={setIntegritySummary} />
+          )}
+          {activeTab === 'notebooks' && <NotebooksView refreshToken={refreshToken} />}
+          {activeTab === 'audit' && <AuditInfraView refreshToken={refreshToken} />}
+        </div>
       </main>
 
       <ApprovalsDrawer
@@ -213,10 +276,7 @@ export function App() {
         onClose={() => setAutoIngestOpen(false)}
         onIngested={handleGlobalRefresh}
       />
-      <DatasetExportModal
-        open={datasetExportOpen}
-        onClose={() => setDatasetExportOpen(false)}
-      />
+      <DatasetExportModal open={datasetExportOpen} onClose={() => setDatasetExportOpen(false)} />
     </div>
   );
 }

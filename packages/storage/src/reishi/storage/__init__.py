@@ -69,6 +69,14 @@ from reishi.storage.integrity_logs import (
     compute_rule_event_id,
     read_integrity_events,
 )
+from reishi.storage.lineage import (
+    CptFrontierPolicy,
+    RunLineageAssessment,
+    RunTrainingOrigin,
+    assess_run_lineage,
+    resolve_frontier_point_x,
+    should_include_run_on_frontier,
+)
 from reishi.storage.mcp_traces import (
     MCP_TRACE_ARTIFACT_PREFIX,
     MCP_TRACE_SCHEMA_VERSION,
@@ -185,6 +193,7 @@ __all__ = [
     "BudgetPolicy",
     "CapabilityThreshold",
     "ClusterNode",
+    "CptFrontierPolicy",
     "DatabaseManager",
     "DatabaseRole",
     "DatasetSnapshot",
@@ -258,7 +267,9 @@ __all__ = [
     "RolePermissionError",
     "Run",
     "RunCreate",
+    "RunLineageAssessment",
     "RunSummaryUpdate",
+    "RunTrainingOrigin",
     "S3ArtifactStore",
     "SealedAuditBase",
     "SealedDivergenceAlert",
@@ -274,6 +285,7 @@ __all__ = [
     "WaterfallEntryCreate",
     "WeightIntervention",
     "append_executed_cell_to_notebook",
+    "assess_run_lineage",
     "build_nbformat_v45",
     "build_s3_config_statements",
     "classify_mcp_tool_category",
@@ -296,6 +308,8 @@ __all__ = [
     "read_integrity_events",
     "read_mcp_traces",
     "redact_sensitive_payload",
+    "resolve_frontier_point_x",
     "sanitize_mcp_response",
+    "should_include_run_on_frontier",
     "validate_readonly_sql",
 ]

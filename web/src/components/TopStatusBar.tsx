@@ -1,17 +1,14 @@
 import {
-  Activity,
   Bell,
-  Database,
+  ChevronDown,
   Download,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Upload,
-  Wifi,
-  WifiOff,
 } from 'lucide-react';
+import { Popover } from './Popover';
 import type { HealthResponse } from '../api/types';
-import { Badge } from './StatusBadges';
 
 export interface TopIntegritySummary {
   overall_trust_score: number;
@@ -64,163 +61,145 @@ export function TopStatusBar({
           : `Trust ${trustScoreRounded}%`
       : null;
   return (
-    <header className="sticky top-0 z-30 border-b border-white/[0.075] bg-[#040507]/90 backdrop-blur-xl">
-      <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-        {/* Brand + Mode Pills */}
-        <div className="flex items-center gap-3.5">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#93b4ff]/25 bg-black p-0.5 shadow-inner shadow-[#93b4ff]/15">
-              <img
-                src="/reishi-logo.png"
-                alt="ReiShI logo"
-                className="h-full w-full rounded-[6px] object-contain"
-              />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-sm font-semibold tracking-[0.06em] text-white">
-                  ReiShI
+    <header className="border-b border-white/[0.07] bg-[#101219]">
+      <div className="page-width flex min-h-16 items-center justify-between gap-2 py-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <img
+            src="/reishi-logo.png"
+            alt=""
+            className="h-9 w-9 shrink-0 rounded-lg mix-blend-screen"
+          />
+          <span className="text-xl font-semibold tracking-[-0.045em] text-white">ReiShI</span>
+          <Popover
+            label="Lab status"
+            align="left"
+            className="lab-status"
+            trigger={
+              <>
+                <span className="hidden max-w-36 truncate text-sm font-medium text-slate-300 md:block">
+                  {health?.lab_name}
                 </span>
-                {health?.lab_name && (
-                  <span className="border-l border-white/10 pl-2 text-xs font-medium text-slate-400">
-                    {health.lab_name}
+                <span
+                  role="status"
+                  className={`inline-flex items-center gap-2 text-xs font-medium ${loading ? 'text-slate-400' : connected ? 'text-emerald-300' : 'text-rose-300'}`}
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-current shadow-[0_0_7px_currentColor]" />
+                  <span className="max-lg:sr-only">
+                    {loading ? 'Connecting' : connected ? 'Live' : 'Offline'}
                   </span>
-                )}
-              </div>
-              <div className="font-mono text-[9.5px] tracking-[0.12em] text-slate-500 uppercase">
-                RSI Pretraining Control &amp; Telemetry
-              </div>
-            </div>
-          </div>
-
-          {health && (
-            <div className="hidden items-center gap-1.5 md:flex">
-              <Badge tone={health.storage_mode === 'remote' ? 'violet' : 'cyan'}>
-                <Database className="h-3 w-3" />
-                {health.storage_mode}
-              </Badge>
-              <Badge tone={health.autonomous_mode ? 'emerald' : 'amber'}>
-                <Activity className="h-3 w-3" />
-                {health.autonomous_mode ? 'autonomous' : 'supervised'}
-              </Badge>
-              {health.human_admin_enabled && (
-                <Badge tone="blue">
-                  <ShieldCheck className="h-3 w-3" />
-                  admin enabled
-                </Badge>
-              )}
-            </div>
-          )}
+                </span>
+                <ChevronDown size={14} className="text-slate-400" />
+              </>
+            }
+          >
+            {health ? (
+              <dl className="metric-list">
+                <div>
+                  <dt>Storage</dt>
+                  <dd>{health.storage_mode}</dd>
+                </div>
+                <div>
+                  <dt>Mode</dt>
+                  <dd>{health.autonomous_mode ? 'autonomous' : 'supervised'}</dd>
+                </div>
+                <div>
+                  <dt>Admin access</dt>
+                  <dd>{health.human_admin_enabled ? 'enabled' : 'disabled'}</dd>
+                </div>
+                <div className="border-t border-white/10 pt-3">
+                  <dt>Experiments</dt>
+                  <dd>{health.experiment_count}</dd>
+                </div>
+                <div>
+                  <dt>Runs</dt>
+                  <dd>{health.run_count}</dd>
+                </div>
+                <div>
+                  <dt>Incidents</dt>
+                  <dd>{health.incident_count}</dd>
+                </div>
+                <div>
+                  <dt>Notebooks</dt>
+                  <dd>{health.notebook_count}</dd>
+                </div>
+              </dl>
+            ) : loading ? (
+              'Connecting to lab…'
+            ) : (
+              'Lab status unavailable'
+            )}
+          </Popover>
         </div>
 
-        {/* Metrics + Quick RSI Actions */}
-        <div className="flex flex-wrap items-center gap-2">
-          {health && (
-            <div className="hidden items-center gap-3 rounded-lg border border-white/[0.075] bg-[#090b0f] px-3 py-1.5 font-mono text-[10.5px] tabular-nums xl:flex">
-              <span className="text-slate-500">
-                EXP <strong className="ml-0.5 text-slate-100">{health.experiment_count}</strong>
-              </span>
-              <span className="h-3 w-px bg-white/10" />
-              <span className="text-slate-500">
-                RUNS <strong className="ml-0.5 text-slate-100">{health.run_count}</strong>
-              </span>
-              <span className="h-3 w-px bg-white/10" />
-              <span className="text-slate-500">
-                INC <strong className="ml-0.5 text-slate-100">{health.incident_count}</strong>
-              </span>
-              <span className="h-3 w-px bg-white/10" />
-              <span className="text-slate-500">
-                NB <strong className="ml-0.5 text-slate-100">{health.notebook_count}</strong>
-              </span>
-            </div>
-          )}
-
+        <div className="flex items-center gap-1 sm:gap-2.5">
           {integritySummary && trustLabel && (
             <button
               type="button"
               onClick={onOpenIntegrity}
               data-testid="top-trust-pill"
-              title="Open Integrity Linter & Adaptive Learning Engine"
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] font-medium tabular-nums transition ${trustToneClass}`}
+              title={`${trustLabel} · Open integrity report`}
+              aria-label={trustLabel}
+              className={`flex h-9 items-center gap-2 rounded-lg px-2 text-xs font-medium transition sm:px-2.5 ${trustToneClass}`}
             >
               {integritySummary.critical_count > 0 || integritySummary.warning_count > 0 ? (
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                <ShieldAlert size={16} />
               ) : (
-                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                <ShieldCheck size={16} />
               )}
-              <span>{trustLabel}</span>
+              <span className="hidden lg:inline">{trustLabel}</span>
             </button>
           )}
-
           <button
             type="button"
             onClick={onOpenApprovals}
             data-testid="open-approvals-btn"
-            title="Open Human-in-the-Loop Approvals Inbox"
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-              pendingApprovalsCount > 0
-                ? 'border-amber-500/40 bg-amber-500/[0.12] text-amber-200 hover:border-amber-400/60 hover:bg-amber-500/[0.2]'
-                : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/20 hover:bg-white/[0.07] hover:text-white'
-            }`}
+            title="Open approvals"
+            aria-label={`Approvals${health ? ' (' + pendingApprovalsCount + ')' : ''}`}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-1.5 text-[13px] font-medium transition hover:bg-white/[0.06] sm:px-2.5 ${pendingApprovalsCount > 0 ? 'text-amber-200' : 'text-slate-200'}`}
           >
-            <Bell
-              className={`h-3.5 w-3.5 shrink-0 ${
-                pendingApprovalsCount > 0 ? 'text-amber-300' : 'text-slate-400'
-              }`}
-            />
-            <span>Approvals</span>
-            <span
-              data-testid="pending-approvals-count"
-              className={`inline-flex min-w-[1.25rem] items-center justify-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                pendingApprovalsCount > 0
-                  ? 'bg-amber-400/20 text-amber-100'
-                  : 'bg-white/[0.07] text-slate-400'
-              }`}
-            >
-              {pendingApprovalsCount}
-            </span>
+            <Bell size={16} />
+            <span className="hidden sm:block">Approvals</span>
+            {health && (
+              <span
+                data-testid="pending-approvals-count"
+                className={`rounded-md px-1.5 text-[11px] font-semibold leading-[18px] tabular-nums ${pendingApprovalsCount > 0 ? 'bg-amber-300/15 text-amber-300' : 'bg-white/[0.07] text-slate-400'}`}
+              >
+                {pendingApprovalsCount}
+              </span>
+            )}
           </button>
-
+          <div className="mx-1 hidden h-5 w-px bg-white/10 sm:block" />
           <button
             type="button"
             onClick={onOpenAutoIngest}
             data-testid="open-auto-ingest-btn"
-            className="telemetry-btn-secondary"
+            title="Auto-Ingest"
+            aria-label="Auto-Ingest"
+            className="telemetry-btn-secondary header-action"
           >
-            <Upload className="h-3.5 w-3.5 text-[#93b4ff]" />
-            Auto-Ingest
+            <Upload size={15} />
+            <span className="hidden sm:block">Auto-Ingest</span>
           </button>
-
           <button
             type="button"
             onClick={onOpenDatasetExport}
             data-testid="open-dataset-export-btn"
-            className="telemetry-btn-subtle"
+            title="Export Dataset"
+            aria-label="Export Dataset"
+            className="telemetry-btn-primary header-action"
           >
-            <Download className="h-3.5 w-3.5" />
-            Export Dataset
+            <Download size={15} />
+            <span className="hidden sm:block">Export Dataset</span>
           </button>
-
-          <div
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] ${
-              connected
-                ? 'border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-300'
-                : 'border-rose-500/30 bg-rose-500/[0.08] text-rose-300'
-            }`}
-          >
-            {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-            {connected ? 'Live' : 'Offline'}
-          </div>
-
           <button
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            className="telemetry-btn-secondary"
+            className="icon-btn"
             aria-label="Refresh dashboard"
+            title="Refresh dashboard"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
+            <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
           </button>
         </div>
       </div>

@@ -111,6 +111,7 @@ from reishi.api.schemas import (
     LightningAuthStatusResponse,
     LightningExecRequest,
     LightningExecResponse,
+    LightningOAuthCompleteRequest,
     LightningOAuthStartResponse,
     LightningStopRequest,
     LightningStopResponse,
@@ -207,6 +208,12 @@ from reishi.storage.incident_repo import (
     IncidentRepository,
     IncidentResolution,
     IncidentUpsert,
+)
+from reishi.storage.lineage import (
+    CptFrontierPolicy,
+    assess_run_lineage,
+    resolve_frontier_point_x,
+    should_include_run_on_frontier,
 )
 from reishi.storage.models import (
     ApprovalRequest,
@@ -919,6 +926,7 @@ def create_app(
         eval_suite_id: Annotated[str | None, Query()] = None,
         domain: Annotated[str | None, Query()] = None,
         x_axis: Annotated[XAxisType, Query()] = "direct_flops",
+        cpt_policy: Annotated[CptFrontierPolicy, Query()] = "accounted_only",
         force_refresh: Annotated[bool, Query()] = False,
     ) -> FrontierViewResponse:
         explicit_suite = eval_suite_id.strip() if eval_suite_id and eval_suite_id.strip() else None
@@ -1130,9 +1138,21 @@ def create_app(
             grouped_rows.setdefault((rid, sid, dom), []).append(row_dict)
 
         internal_series: list[FrontierSeriesItem] = []
+        excluded_unaccounted_cpt_runs: list[str] = []
+        excluded_seen: set[str] = set()
         for (rid, sid, dom), pts in grouped_rows.items():
             run_obj = runs_by_id.get(rid)
             exp_obj = exps_by_id.get(run_obj.experiment_id) if run_obj is not None else None
+            lineage = (
+                assess_run_lineage(run_obj, exp_obj, runs_by_id)
+                if run_obj is not None
+                else None
+            )
+            if lineage is not None and not should_include_run_on_frontier(lineage, cpt_policy):
+                if lineage.origin == "continued_pretrain_unaccounted" and rid not in excluded_seen:
+                    excluded_seen.add(rid)
+                    excluded_unaccounted_cpt_runs.append(rid)
+                continue
             # Deduplicate identical (step, x) rows within the same (run, suite, domain)
             # keeping the latest timestamp so duplicate eval flushes never draw vertical spikes.
             deduped_points: dict[tuple[int, float], FrontierPointItem] = {}
@@ -1140,12 +1160,13 @@ def create_app(
                 direct_f = float(p["direct_flops"])
                 all_in_f = float(p["all_in_flops"])
                 wall_h = float(p["wallclock_gpu_hours"])
-                if x_axis == "all_in_flops":
-                    x_val = all_in_f
-                elif x_axis == "wallclock":
-                    x_val = wall_h
-                else:
-                    x_val = direct_f
+                x_val = resolve_frontier_point_x(
+                    x_axis=x_axis,
+                    direct_flops=direct_f,
+                    all_in_flops=all_in_f,
+                    wallclock_gpu_hours=wall_h,
+                    assessment=lineage,
+                )
                 step_int = int(p["step"])
                 deduped_points[(step_int, x_val)] = FrontierPointItem(
                     step=step_int,
@@ -1160,6 +1181,12 @@ def create_app(
                 )
             points_out = sorted(deduped_points.values(), key=lambda item: (item.step, item.x))
             last_phase = str(pts[-1]["schedule_phase"]) if pts else "decayed"
+            effective_pareto = (
+                bool(run_obj.is_pareto_frontier)
+                and (lineage is None or lineage.eligible_for_cumulative_frontier)
+                if run_obj is not None
+                else False
+            )
             internal_series.append(
                 FrontierSeriesItem(
                     run_id=rid,
@@ -1172,7 +1199,13 @@ def create_app(
                     status=run_obj.status if run_obj is not None else "unknown",
                     schedule_phase=run_obj.schedule_phase if run_obj is not None else last_phase,
                     hardware_sku=run_obj.hardware_sku if run_obj is not None else "unknown",
-                    is_pareto_frontier=run_obj.is_pareto_frontier if run_obj is not None else False,
+                    is_pareto_frontier=effective_pareto,
+                    training_origin=lineage.origin if lineage is not None else "from_scratch",
+                    is_continued_pretrain=lineage.is_continued_pretrain if lineage is not None else False,
+                    upstream_flops_accounted=lineage.upstream_flops_accounted if lineage is not None else True,
+                    parent_checkpoint_run_id=(
+                        lineage.parent_checkpoint_run_id if lineage is not None else None
+                    ),
                     m_flop=run_obj.m_flop if run_obj is not None else None,
                     m_wallclock=run_obj.m_wallclock if run_obj is not None else None,
                     points=points_out,
@@ -1234,6 +1267,8 @@ def create_app(
             domain=resolved_domain,
             available_domains=available_domains_ordered,
             x_axis=x_axis,
+            cpt_policy=cpt_policy,
+            excluded_unaccounted_cpt_runs=excluded_unaccounted_cpt_runs,
             bootstrap_mode=bootstrap_mode,
             active_anchor=active_anchor_item,
             internal_series=internal_series,
@@ -2908,9 +2943,24 @@ def create_app(
         return LightningAuthStatusResponse(**st.model_dump())
 
     @app.post("/api/lightning/auth/oauth/start", response_model=LightningOAuthStartResponse)
-    def start_lightning_oauth() -> LightningOAuthStartResponse:
-        res = lightning_mgr.start_oauth_login()
+    def start_lightning_oauth(
+        force_restart: Annotated[bool, Query()] = False,
+    ) -> LightningOAuthStartResponse:
+        res = lightning_mgr.start_oauth_login(force_restart=force_restart)
         return LightningOAuthStartResponse(**res.model_dump())
+
+    @app.post("/api/lightning/auth/oauth/complete", response_model=LightningAuthStatusResponse)
+    def complete_lightning_oauth(
+        payload: LightningOAuthCompleteRequest,
+    ) -> LightningAuthStatusResponse:
+        try:
+            st = lightning_mgr.complete_oauth_login(payload.code)
+        except (ValueError, LightningCliError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from None
+        return LightningAuthStatusResponse(**st.model_dump())
 
     @app.get("/api/lightning/studios", response_model=LightningStudioListResponse)
     def list_lightning_studios(

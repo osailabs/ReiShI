@@ -91,8 +91,12 @@ describe('Honest empty states across all primary views', () => {
     await waitFor(() => {
       expect(screen.getByText('Test Lab')).toBeInTheDocument();
     });
-    expect(screen.getByText('local')).toBeInTheDocument();
-    expect(screen.getByText('autonomous')).toBeInTheDocument();
+    const status = screen.getByRole('button', { name: 'Lab status' });
+    await user.click(status);
+    expect(screen.getByText('local')).toBeVisible();
+    expect(screen.getByText('autonomous')).toBeVisible();
+    await user.keyboard('{Escape}');
+    expect(status).toHaveFocus();
 
     // 1. Frontier empty state (no chart plotted!)
     await waitFor(() => {
@@ -105,7 +109,11 @@ describe('Honest empty states across all primary views', () => {
     expect(screen.getByText(/reishi ingest/i)).toBeInTheDocument();
 
     // 2. Monorepo empty state (no chart plotted!)
-    await user.click(screen.getByRole('tab', { name: /Monorepo Log-PPL/i }));
+    screen.getByRole('tab', { name: 'Frontier' }).focus();
+    await user.keyboard('{ArrowRight}');
+    const monorepo = screen.getByRole('tab', { name: /Monorepo Log-PPL/i });
+    expect(monorepo).toHaveFocus();
+    expect(monorepo).toHaveAttribute('aria-selected', 'true');
     await waitFor(() => {
       expect(
         screen.getByText('No Monorepo Log-PPL Evaluations Recorded'),

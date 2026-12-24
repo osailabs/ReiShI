@@ -679,4 +679,209 @@ describe('Lightning.ai Studios OAuth, Launcher, Hot Switch-Machine, Live Follow,
       within(card).getByRole('button', { name: /Connect Lightning\.ai \(OAuth\)/i }),
     ).toBeDisabled();
   });
+
+  it(
+    'accepts a pasted Lightning.ai OAuth return code in AuditInfraView and supports New Link restart',
+    async () => {
+      let authenticated = false;
+      let startCalls = 0;
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method = (init?.method ?? 'GET').toUpperCase();
+
+        if (url.startsWith('/api/sealed-audit')) {
+          return jsonResponse({ detail: 'Forbidden' }, 403);
+        }
+        if (url.startsWith('/api/connectors')) {
+          return jsonResponse({
+            connectors: [],
+            local_host: { cpu_count: 8, ram_gb: 32, free_disk_gb: 200 },
+          });
+        }
+        if (url.startsWith('/api/providers')) {
+          return jsonResponse({ providers: [], role_routing: {} });
+        }
+        if (url.startsWith('/api/auth/status')) {
+          return jsonResponse({
+            credentials: [],
+            human_admin_enabled: true,
+            tailscale_admin_enabled: false,
+            tailscale_admin_logins: [],
+            tailscale_login: null,
+            tailscale_dns_name: null,
+          });
+        }
+        if (url === '/api/colab/auth/status') {
+          return jsonResponse({
+            cli_installed: false,
+            cli_path: null,
+            cli_version: null,
+            authenticated: false,
+            auth_strategy: 'oauth2',
+            email: null,
+            scopes: [],
+            keychain_backed: false,
+            usage_summary: null,
+            oauth_flow_state: 'idle',
+            oauth_auth_url: null,
+            detail: 'Colab CLI not installed.',
+          });
+        }
+        if (url === '/api/remote-hosts') {
+          return jsonResponse({ configured_hosts: [], sessions: [] });
+        }
+        if (url === '/api/lightning/auth/status' && method === 'GET') {
+          if (authenticated) {
+            return jsonResponse({
+              cli_installed: true,
+              cli_path: '/usr/local/bin/lightning',
+              cli_version: 'lightning 2026.12.23',
+              authenticated: true,
+              auth_source: 'keychain',
+              username: 'alice',
+              email: 'alice@lightning.ai',
+              user_id: 'usr-123',
+              teamspace: 'osai-labs/frontier',
+              keychain_backed: true,
+              expires_at: null,
+              oauth_flow_state: 'authenticated',
+              oauth_auth_url: null,
+              needs_return_code: false,
+              detail: 'Authenticated as alice@lightning.ai (keychain).',
+            });
+          }
+          return jsonResponse({
+            cli_installed: true,
+            cli_path: '/usr/local/bin/lightning',
+            cli_version: 'lightning 2026.12.23',
+            authenticated: false,
+            auth_source: 'none',
+            username: null,
+            email: null,
+            user_id: null,
+            teamspace: null,
+            keychain_backed: false,
+            expires_at: null,
+            oauth_flow_state: startCalls > 0 ? 'pending_consent' : 'idle',
+            oauth_auth_url:
+              startCalls > 0
+                ? `https://platform.lightning.ai/oidc/authorize?n=${startCalls}`
+                : null,
+            needs_return_code: startCalls > 0,
+            detail:
+              startCalls > 0
+                ? 'Paste the return code below.'
+                : 'Not authenticated with Lightning.ai CLI.',
+          });
+        }
+        if (url.startsWith('/api/lightning/auth/oauth/start') && method === 'POST') {
+          startCalls += 1;
+          return jsonResponse({
+            started: true,
+            already_authenticated: false,
+            auth_url: `https://platform.lightning.ai/oidc/authorize?n=${startCalls}`,
+            username: null,
+            email: null,
+            state: 'pending_consent',
+            needs_return_code: true,
+            detail: 'Open link and paste return code.',
+          });
+        }
+        if (url === '/api/lightning/auth/oauth/complete' && method === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { code?: string };
+          if (body.code === 'ret-key-xyz') {
+            authenticated = true;
+            return jsonResponse({
+              cli_installed: true,
+              cli_path: '/usr/local/bin/lightning',
+              cli_version: 'lightning 2026.12.23',
+              authenticated: true,
+              auth_source: 'keychain',
+              username: 'alice',
+              email: 'alice@lightning.ai',
+              user_id: 'usr-123',
+              teamspace: 'osai-labs/frontier',
+              keychain_backed: true,
+              expires_at: null,
+              oauth_flow_state: 'authenticated',
+              oauth_auth_url: null,
+              needs_return_code: false,
+              detail: 'Authenticated as alice@lightning.ai (keychain).',
+            });
+          }
+          return jsonResponse({
+            cli_installed: true,
+            cli_path: '/usr/local/bin/lightning',
+            cli_version: 'lightning 2026.12.23',
+            authenticated: false,
+            auth_source: 'none',
+            username: null,
+            email: null,
+            user_id: null,
+            teamspace: null,
+            keychain_backed: false,
+            expires_at: null,
+            oauth_flow_state: 'pending_consent',
+            oauth_auth_url: `https://platform.lightning.ai/oidc/authorize?n=${startCalls}`,
+            needs_return_code: true,
+            detail: 'That code was not accepted. Try again.',
+          });
+        }
+
+        return jsonResponse({ detail: `Unexpected: ${url}` }, 404);
+      });
+
+      const user = userEvent.setup();
+      render(<AuditInfraView refreshToken={0} />);
+
+      const card = await screen.findByTestId('lightning-oauth-card');
+      expect(within(card).getByText('v2026.12.23')).toBeInTheDocument();
+
+      await user.click(
+        within(card).getByRole('button', { name: /Connect Lightning\.ai \(OAuth\)/i }),
+      );
+
+      const codeInput = await within(card).findByTestId('lightning-oauth-code-input');
+      const submitBtn = within(card).getByTestId('lightning-oauth-code-submit');
+      expect(submitBtn).toBeDisabled();
+
+      // Restart link passes force_restart=true
+      await user.click(within(card).getByRole('button', { name: /New Link/i }));
+      await waitFor(() => {
+        expect(
+          fetchSpy.mock.calls.some(([reqUrl]) =>
+            String(reqUrl).includes('/api/lightning/auth/oauth/start?force_restart=true'),
+          ),
+        ).toBe(true);
+      });
+
+      // Paste return code and submit
+      await user.type(codeInput, 'ret-key-xyz');
+      expect(submitBtn).toBeEnabled();
+      await user.click(submitBtn);
+
+      await waitFor(() => {
+        const completeCall = fetchSpy.mock.calls.find(
+          ([reqUrl, reqInit]) =>
+            reqUrl === '/api/lightning/auth/oauth/complete' &&
+            (reqInit?.method ?? 'GET').toUpperCase() === 'POST',
+        );
+        expect(completeCall).toBeDefined();
+        expect(JSON.parse(String(completeCall?.[1]?.body ?? '{}'))).toEqual({
+          code: 'ret-key-xyz',
+        });
+        expect(
+          within(card).getByText(/✓ Connected: alice@lightning\.ai \(OS keychain\)/i),
+        ).toBeInTheDocument();
+      });
+      expect(within(card).queryByTestId('audit-lightning-oauth-consent')).not.toBeInTheDocument();
+    },
+    10000,
+  );
 });

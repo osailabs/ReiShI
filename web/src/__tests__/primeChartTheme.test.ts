@@ -6,9 +6,19 @@ import {
   formatCompactTokens,
   formatRelativeRatio,
   generateLog125Ticks,
+  zoomWindow,
 } from '../utils/primeChartTheme';
 
 describe('Prime Intellect editorial chart math & layout helpers', () => {
+  it('keeps the center of the visible compute range fixed on logarithmic zoom', () => {
+    const axis = { type: 'log', min: 1e15, max: 1e17 };
+    const range = zoomWindow(0, 100, 0.5, axis);
+    const valueAt = (p: number) => axis.min + (axis.max - axis.min) * p / 100;
+    expect(Math.log10(valueAt(range.start))).toBeCloseTo(15.5);
+    expect(Math.log10(valueAt(range.end))).toBeCloseTo(16.5);
+    expect(zoomWindow(0, 100, 0.5)).toEqual({ start: 25, end: 75 });
+  });
+
   it('generates clean 1-2-5 log ticks with balanced padding', () => {
     const spec = generateLog125Ticks(1.317e15, 4.41e16);
     expect(spec.min).toBeLessThan(1.317e15);
