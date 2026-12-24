@@ -207,4 +207,20 @@ describe('HarnessView', () => {
       expect(screen.getByText(/AFFORDABLE/)).toBeTruthy();
     });
   });
+
+  it('builds /api/harness/state query string via reishiApi.getHarnessState', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(MOCK_HARNESS_STATE), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const res = await reishiApi.getHarnessState({ branchLimit: 40, fresh: true });
+    expect(res.active_version.version_id).toBe('k1');
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/harness/state?branch_limit=40',
+      expect.anything(),
+    );
+  });
 });

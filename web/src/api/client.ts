@@ -876,7 +876,7 @@ export const reishiApi = {
   // Zone-B Self-Improving Harness, Guard, Replay & Protocols
   getHarnessState: (params: { branchLimit?: number; fresh?: boolean } = {}) =>
     requestJson<HarnessStateResponse>(
-      `/api/harness/state${qs({ branch_limit: params.branchLimit })}`,
+      `/api/harness/state${buildQuery({ branch_limit: params.branchLimit })}`,
       {},
       undefined,
       { bypassCache: params.fresh },
