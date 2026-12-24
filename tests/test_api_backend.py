@@ -28,6 +28,7 @@ from reishi.common.enums import (
     SchedulePhase,
 )
 from reishi.connectors.colab_cli import ColabCliManager
+from reishi.connectors.lightning_cli import LightningCliManager
 from reishi.connectors.ssh_host import RemoteSshHostManager
 from reishi.corpus.forensics import BadBatchForensicsIndex, BatchDocumentRef
 from reishi.eval.sealed_worker import SealedAuditWorker
@@ -2795,5 +2796,736 @@ def test_remote_ssh_hosts_probe_sessions_exec_notebook_dispatch_and_stop(tmp_pat
             assert sr["action"] == "stop"
             assert sr["ok"] is True
             assert client.get("/api/remote-hosts").json()["sessions"] == []
+    finally:
+        mgr_db.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Lightning.ai CLI OAuth, Studios, Switch-Machine, Exec & Live `lightning:<studio>` Dispatch
+# ---------------------------------------------------------------------------
+
+
+class _FakeLineStream:
+    """Line-buffered fake stdout implementing `.readline()` for `iter(stream.readline, '')`."""
+
+    def __init__(self, lines: Iterator[str]) -> None:
+        self._iter = lines
+
+    def readline(self) -> str:
+        return next(self._iter, "")
+
+
+class _FakeLightningOAuthProcess:
+    """Thread-safe fake Popen that yields a Lightning OAuth URL and waits on an Event."""
+
+    def __init__(
+        self,
+        *,
+        auth_url: str,
+        release_event: threading.Event,
+        done_event: threading.Event,
+        final_lines: list[str],
+        returncode: int = 0,
+    ) -> None:
+        self._auth_url = auth_url
+        self._release = release_event
+        self._done_evt = done_event
+        self._final_lines = final_lines
+        self._returncode = returncode
+        self._done = False
+        self.stdout = _FakeLineStream(self._line_stream())
+
+    def _line_stream(self) -> Iterator[str]:
+        yield f"Open this URL in your browser to sign in: {self._auth_url}\n"
+        self._release.wait(timeout=5.0)
+        yield from self._final_lines
+
+    def poll(self) -> int | None:
+        return self._returncode if self._done else None
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._release.wait(timeout=timeout or 5.0)
+        self._done = True
+        self._done_evt.set()
+        return self._returncode
+
+
+def test_lightning_rest_oauth_studios_switch_exec_notebook_dispatch_and_stop(
+    tmp_path: Path,
+) -> None:
+    """End-to-end offline TestClient test covering all 7 /api/lightning/* routes & lightning: dispatch."""
+    fake_bin = tmp_path / "bin" / "lightning"
+    fake_bin.parent.mkdir(parents=True, exist_ok=True)
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    ssh_cfg_path = tmp_path / ".ssh" / "config"
+
+    cfg = ReishiConfig.model_validate(
+        {
+            "profile": {"mode": "local", "lab_name": "lightning-test-lab", "autonomous_mode": True},
+            "metadata_db": {"local_url": f"sqlite:///{(tmp_path / 'archive.db').as_posix()}"},
+            "analytics_db": {"local_parquet_root": (tmp_path / "parquet").as_posix()},
+            "artifact_store": {"local_root": (tmp_path / "artifacts").as_posix()},
+            "telemetry_sync": {"spool_dir": (tmp_path / "spool").as_posix()},
+            "notebooks": {
+                "enable_embedded_workbench": True,
+                "jupyter_gateway_url": "http://127.0.0.1:59999",
+                "notebook_artifact_prefix": "notebooks/",
+            },
+            "connectors": {
+                "lightning": {
+                    "cli_binary": fake_bin.as_posix(),
+                    "default_teamspace": "osailabs/rsi",
+                    "default_machine": "L4",
+                    "use_keychain": True,
+                    "auto_configure_ssh": True,
+                    "auto_ingest_logs": True,
+                    "ssh_config_path": ssh_cfg_path.as_posix(),
+                }
+            },
+        }
+    )
+
+    mgr_db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=tmp_path)
+    mgr_db.create_schema()
+    mgr_store = create_artifact_store(cfg, base_dir=tmp_path)
+
+    test_png_b64 = base64.b64encode(_COLAB_TEST_PNG).decode("ascii")
+    oauth_url = "https://lightning.ai/oauth/authorize?client_id=reishi-cli&state=lk123"
+    oauth_release = threading.Event()
+    oauth_done = threading.Event()
+
+    lk_start = "<<<REISHI_LK_JSON>>>"
+    lk_end = "<<<END_REISHI_LK_JSON>>>"
+
+    state: dict[str, Any] = {
+        "authenticated": False,
+        "studios": {},
+        "cli_calls": [],
+        "fail_start_studio": None,
+        "fail_switch_machine": False,
+        "fail_kernel": False,
+        "fail_shell": False,
+        "fail_stop": False,
+    }
+
+    def fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeLightningOAuthProcess:
+        state["cli_calls"].append(("popen", list(cmd)))
+        return _FakeLightningOAuthProcess(
+            auth_url=oauth_url,
+            release_event=oauth_release,
+            done_event=oauth_done,
+            final_lines=["Successfully logged in to Lightning AI (saved to keychain).\n"],
+            returncode=0,
+        )
+
+    def _wrap_run_json(output: str, stderr: str = "", exit_code: int = 0) -> str:
+        return json.dumps({"output": output, "stderr": stderr, "exit_code": exit_code})
+
+    def fake_subprocess_runner(
+        cmd: list[str],
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        state["cli_calls"].append(("run", list(cmd)))
+        args = cmd[1:]
+
+        if args == ["--version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="lightning 2.5.1\n", stderr="")
+
+        if args[:2] == ["auth", "status"]:
+            if state["authenticated"]:
+                payload = {
+                    "username": "researcher",
+                    "email": "researcher@osailabs.ai",
+                    "user_id": "usr-007",
+                    "teamspace": "osailabs/rsi",
+                    "source": "keychain",
+                    "expires_at": "2027-01-01T00:00:00Z",
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout=json.dumps({"error": {"message": "Not logged in to Lightning AI."}}),
+                stderr="",
+            )
+
+        if args[:2] == ["auth", "whoami"]:
+            if state["authenticated"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "username": "researcher",
+                            "email": "researcher@osailabs.ai",
+                            "user_id": "usr-007",
+                        }
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout=json.dumps({"error": {"message": "Not logged in"}}),
+                stderr="",
+            )
+
+        if args[:2] == ["studio", "list"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"studios": list(state["studios"].values())}),
+                stderr="",
+            )
+
+        if args[:2] == ["studio", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+        if args[:2] == ["studio", "start"]:
+            studio_name = args[2]
+            if state["fail_start_studio"] == studio_name:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="Insufficient credits for requested machine\n"
+                )
+            machine = args[args.index("--machine") + 1]
+            interruptible = args[args.index("--interruptible") + 1] == "true"
+            entry = {
+                "id": f"st-{studio_name}",
+                "name": studio_name,
+                "teamspace": "osailabs/rsi",
+                "machine": machine,
+                "interruptible": interruptible,
+                "status": "running",
+                "public_ip": "34.120.42.10",
+            }
+            state["studios"][studio_name] = entry
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(entry), stderr="")
+
+        if args[:2] == ["ssh", "generate"]:
+            studio_name = args[args.index("--name") + 1]
+            snippet = (
+                f"Host lightning-studio-{studio_name}\n"
+                "    HostName 34.120.42.10\n"
+                "    User zeus\n"
+                "    IdentityFile ~/.ssh/lightning_ed25519\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=snippet, stderr="")
+
+        if args[:2] == ["studio", "switch-machine"]:
+            studio_name = args[2]
+            machine = args[3]
+            if state["fail_switch_machine"]:
+                state["fail_switch_machine"] = False
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr=f"No {machine} capacity available right now\n"
+                )
+            interruptible = args[args.index("--interruptible") + 1] == "true"
+            entry = state["studios"].get(
+                studio_name,
+                {"id": f"st-{studio_name}", "name": studio_name, "teamspace": "osailabs/rsi"},
+            )
+            entry["machine"] = machine
+            entry["interruptible"] = interruptible
+            entry["status"] = "running"
+            state["studios"][studio_name] = entry
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(entry), stderr="")
+
+        if args[:2] == ["studio", "stop"]:
+            studio_name = args[2]
+            if state["fail_stop"]:
+                state["fail_stop"] = False
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr=f"Studio '{studio_name}' failed to stop cleanly\n"
+                )
+            state["studios"].pop(studio_name, None)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"name": studio_name, "status": "stopped"}), stderr=""
+            )
+
+        if args[:2] == ["studio", "run-with-exit-code"]:
+            studio_name = args[4]
+            remote_cmd = args[5]
+
+            # 1. Persistent kernel daemon deploy
+            if 'KDIR="$HOME/.reishi_lightning_kernels/' in remote_cmd:
+                if state["fail_kernel"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=_wrap_run_json("", "kernel daemon unreachable", exit_code=1),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=_wrap_run_json("", "", exit_code=0), stderr=""
+                )
+
+            # 2. Persistent kernel client request (ping / exec / shutdown)
+            if "client.py" in remote_cmd and lk_start in remote_cmd:
+                if state["fail_kernel"]:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+                before_pipe = remote_cmd.split(" | base64 -d |", 1)[0]
+                req_b64 = before_pipe.rsplit("printf %s ", 1)[1].strip().strip("'")
+                req = json.loads(base64.b64decode(req_b64).decode("utf-8"))
+                action = req.get("action")
+                if action == "ping":
+                    kresp: dict[str, Any] = {"ok": True, "pong": True, "pid": 9001}
+                elif action == "shutdown":
+                    kresp = {"ok": True, "shutdown": True}
+                elif action == "exec":
+                    code = str(req.get("code") or "")
+                    capture_img = bool(req.get("capture_image", True))
+                    if "REISHI_LIGHTNING_BRIDGE_READY" in code:
+                        kresp = {
+                            "ok": True,
+                            "stdout": (
+                                "Python: /home/zeus/miniconda3/bin/python (3.11.9)\n"
+                                "Device: NVIDIA L4 (24.0GB)\n"
+                                f"REISHI_LIGHTNING_BRIDGE_READY studio={studio_name} "
+                                "machine=L4 gpu=NVIDIA L4 (24.0GB) run_id=auto\n"
+                            ),
+                            "stderr": "",
+                            "returncode": 0,
+                            "elapsed_ms": 11.4,
+                            "image_png_base64": None,
+                        }
+                    elif "reishi_log_step(" in code:
+                        kresp = {
+                            "ok": True,
+                            "stdout": (
+                                "step=40 | loss=1.980000 | val_bpb=1.045000 | lr=0.0003 | "
+                                "tokens=40960 | flops=4.800000e+15\n"
+                            ),
+                            "stderr": "",
+                            "returncode": 0,
+                            "elapsed_ms": 38.6,
+                            "image_png_base64": test_png_b64 if capture_img else None,
+                        }
+                    else:
+                        kresp = {
+                            "ok": True,
+                            "stdout": f"REMOTE_LIGHTNING_KERNEL[{studio_name}]: {code.strip()}\n",
+                            "stderr": "",
+                            "returncode": 0,
+                            "elapsed_ms": 9.2,
+                            "image_png_base64": test_png_b64 if capture_img else None,
+                        }
+                else:
+                    kresp = {"ok": False, "stderr": f"Unknown action: {action}", "returncode": 1}
+
+                wrapped = f"{lk_start}{json.dumps(kresp)}{lk_end}"
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=_wrap_run_json(wrapped, "", exit_code=0), stderr=""
+                )
+
+            # 3. Direct shell command via `exec_shell`
+            if state["fail_shell"]:
+                state["fail_shell"] = False
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=_wrap_run_json(f"NVIDIA H100 80GB HBM3 ({remote_cmd.strip()})\n", "", 0),
+                stderr="",
+            )
+
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"Unexpected CLI args: {args}")
+
+    lightning_mgr = LightningCliManager(
+        cfg,
+        base_dir=tmp_path,
+        db=mgr_db,
+        artifact_store=mgr_store,
+        subprocess_runner=fake_subprocess_runner,
+        popen_factory=fake_popen,
+    )
+    app = create_app(cfg, base_dir=tmp_path, lightning_manager=lightning_mgr)
+    assert app.state.lightning_manager is lightning_mgr
+
+    try:
+        with TestClient(app) as client:
+            # 1. OAuth status (idle) -> start OAuth -> pending_consent -> authenticated
+            st0 = client.get("/api/lightning/auth/status")
+            assert st0.status_code == 200
+            d0 = st0.json()
+            assert d0["cli_installed"] is True
+            assert d0["cli_version"] == "lightning 2.5.1"
+            assert d0["authenticated"] is False
+            assert d0["auth_source"] == "none"
+            assert d0["oauth_flow_state"] == "idle"
+
+            oauth_resp = client.post("/api/lightning/auth/oauth/start")
+            assert oauth_resp.status_code == 200
+            od = oauth_resp.json()
+            assert od["started"] is True
+            assert od["already_authenticated"] is False
+            assert od["state"] == "pending_consent"
+            assert od["auth_url"] == oauth_url
+
+            st_pending = client.get("/api/lightning/auth/status")
+            assert st_pending.status_code == 200
+            dp = st_pending.json()
+            assert dp["authenticated"] is False
+            assert dp["oauth_flow_state"] == "pending_consent"
+            assert dp["oauth_auth_url"] == oauth_url
+
+            # Complete OAuth consent
+            state["authenticated"] = True
+            oauth_release.set()
+            assert oauth_done.wait(timeout=5.0)
+
+            st_authed = client.get("/api/lightning/auth/status")
+            assert st_authed.status_code == 200
+            da = st_authed.json()
+            assert da["authenticated"] is True
+            assert da["auth_source"] == "keychain"
+            assert da["username"] == "researcher"
+            assert da["email"] == "researcher@osailabs.ai"
+            assert da["user_id"] == "usr-007"
+            assert da["teamspace"] == "osailabs/rsi"
+            assert da["keychain_backed"] is True
+            assert da["oauth_flow_state"] == "authenticated"
+            assert da["oauth_auth_url"] is None
+
+            oauth_again = client.post("/api/lightning/auth/oauth/start")
+            assert oauth_again.status_code == 200
+            assert oauth_again.json()["already_authenticated"] is True
+            assert oauth_again.json()["state"] == "authenticated"
+
+            # 2. List studios (empty) + teamspace validation (422)
+            list0 = client.get("/api/lightning/studios")
+            assert list0.status_code == 200
+            l0 = list0.json()
+            assert l0["cli_installed"] is True
+            assert l0["authenticated"] is True
+            assert l0["username"] == "researcher"
+            assert l0["email"] == "researcher@osailabs.ai"
+            assert l0["teamspace"] == "osailabs/rsi"
+            assert l0["studios"] == []
+
+            assert client.get("/api/lightning/studios?teamspace=bad$ts/a/b").status_code == 422
+
+            # 3. 422 & 502 error paths on POST /api/lightning/studios
+            assert (
+                client.post(
+                    "/api/lightning/studios",
+                    json={"studio_name": "../escape", "machine": "L4"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/lightning/studios",
+                    json={"studio_name": "exp-bad-gpu", "machine": "V100"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/lightning/studios",
+                    json={"studio_name": "exp-extra", "unknown_key": 1},
+                ).status_code
+                == 422
+            )
+            state["fail_start_studio"] = "exp-quota"
+            fail_start = client.post(
+                "/api/lightning/studios",
+                json={"studio_name": "exp-quota", "machine": "H100"},
+            )
+            assert fail_start.status_code == 502
+            assert "Insufficient credits" in fail_start.json()["detail"]
+
+            # 4. POST /api/lightning/studios -> 201 (`lightning:exp-l4`), SSH config & live .ipynb
+            start_resp = client.post(
+                "/api/lightning/studios",
+                json={
+                    "studio_name": "exp-l4",
+                    "machine": "L4",
+                    "teamspace": "osailabs/rsi",
+                    "interruptible": False,
+                    "configure_ssh": True,
+                    "bootstrap_export_cell": True,
+                    "create_notebook": True,
+                },
+            )
+            assert start_resp.status_code == 201
+            st_item = start_resp.json()
+            assert st_item["studio_name"] == "exp-l4"
+            assert st_item["studio_id"] == "st-exp-l4"
+            assert st_item["teamspace"] == "osailabs/rsi"
+            assert st_item["machine"] == "L4"
+            assert st_item["interruptible"] is False
+            assert st_item["status"] == "running"
+            assert st_item["public_ip"] == "34.120.42.10"
+            assert st_item["ssh_host_alias"] == "reishi-lightning-exp-l4"
+            assert st_item["ssh_command"] == "ssh reishi-lightning-exp-l4"
+            assert st_item["studio_url"] == "https://lightning.ai/studios/st-exp-l4"
+            assert st_item["bootstrap_ok"] is True
+            nb_id = st_item["notebook_id"]
+            assert isinstance(nb_id, str) and len(nb_id) == 36
+            assert ssh_cfg_path.is_file()
+            assert "Host reishi-lightning-exp-l4" in ssh_cfg_path.read_text(encoding="utf-8")
+
+            listed = client.get("/api/lightning/studios").json()
+            assert len(listed["studios"]) == 1
+            assert listed["studios"][0]["studio_name"] == "exp-l4"
+            assert listed["studios"][0]["notebook_id"] == nb_id
+
+            nb_detail = client.get(f"/api/notebooks/{nb_id}").json()
+            assert nb_detail["kernel_target"] == "lightning:exp-l4"
+            assert len(nb_detail["cells"]) == 2
+            assert nb_detail["cells"][0]["cell_type"] == "markdown"
+            assert "lightning:exp-l4" in nb_detail["cells"][0]["source"]
+            assert nb_detail["cells"][1]["cell_type"] == "code"
+            assert "REISHI_LIGHTNING_BRIDGE_READY" in nb_detail["cells"][1]["source"]
+
+            # 5. Live `lightning:exp-l4` dispatch via POST /api/notebooks/{notebook_id}/execute
+            calls_before = len(state["cli_calls"])
+            nb_exec = client.post(
+                f"/api/notebooks/{nb_id}/execute",
+                json={
+                    "cell_index": 1,
+                    "source": "print('lightning_workbench_live')",
+                },
+            )
+            assert nb_exec.status_code == 200
+            ned = nb_exec.json()
+            assert ned["returncode"] == 0
+            assert ned["stdout"] == "REMOTE_LIGHTNING_KERNEL[exp-l4]: print('lightning_workbench_live')\n"
+            assert ned["outputs"][0] == {
+                "output_type": "stream",
+                "name": "stdout",
+                "text": "REMOTE_LIGHTNING_KERNEL[exp-l4]: print('lightning_workbench_live')\n",
+            }
+            assert any(
+                out.get("output_type") == "display_data"
+                and out.get("data", {}).get("image/png") == test_png_b64
+                for out in ned["outputs"]
+            )
+
+            new_calls = state["cli_calls"][calls_before:]
+            assert any(
+                kind == "run"
+                and "run-with-exit-code" in argv
+                and "exp-l4" in argv
+                and "client.py" in argv[-1]
+                for kind, argv in new_calls
+            )
+
+            nb_after_dispatch = client.get(f"/api/notebooks/{nb_id}").json()
+            assert nb_after_dispatch["cells"][1]["source"] == "print('lightning_workbench_live')"
+            assert nb_after_dispatch["cells"][1]["execution_count"] >= 2
+
+            # Live workbench execute with reishi_log_step() also triggers telemetry ingestion refresh
+            nb_exec_tel = client.post(
+                f"/api/notebooks/{nb_id}/execute",
+                json={"cell_index": 1, "source": "reishi_log_step(40, 1.98, val_bpb=1.045)"},
+            )
+            assert nb_exec_tel.status_code == 200
+            assert nb_exec_tel.json()["returncode"] == 0
+            assert client.get("/api/health").json()["table_row_counts"]["step_metrics"] >= 1
+
+            # LightningCliError during notebook workbench execute returns UI-friendly returncode=1
+            state["fail_kernel"] = True
+            nb_exec_err = client.post(
+                f"/api/notebooks/{nb_id}/execute",
+                json={"cell_index": 1, "source": "import time; time.sleep(999)"},
+            )
+            state["fail_kernel"] = False
+            assert nb_exec_err.status_code == 200
+            assert nb_exec_err.json()["returncode"] == 1
+            assert nb_exec_err.json()["stderr"]
+
+            # Malformed lightning: kernel_target -> 422
+            bad_nb = client.post(
+                "/api/notebooks",
+                json={
+                    "title": "Malformed Lightning Target",
+                    "kernel_target": "lightning:../bad-studio",
+                    "cells": [{"cell_type": "code", "source": "print(1)"}],
+                },
+            ).json()
+            assert (
+                client.post(
+                    f"/api/notebooks/{bad_nb['notebook_id']}/execute",
+                    json={"cell_index": 0},
+                ).status_code
+                == 422
+            )
+
+            # NotebookWorkbenchService without lightning_manager rejects lightning:<studio> cleanly
+            unconfigured_svc = NotebookWorkbenchService(
+                app.state.db,
+                cfg,
+                artifact_store=mgr_store,
+                base_dir=tmp_path,
+                lightning_manager=None,
+            )
+            with pytest.raises(
+                NotebookValidationError, match="Lightning CLI manager is not configured"
+            ):
+                unconfigured_svc.execute_cell(nb_id, 1)
+
+            # 6. POST /api/lightning/studios/exp-l4/switch-machine (L4 -> H100) + 422/502 errors
+            assert (
+                client.post(
+                    "/api/lightning/studios/exp-l4/switch-machine",
+                    json={"machine": "BOGUS_GPU"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/lightning/studios/bad$name/switch-machine",
+                    json={"machine": "H100"},
+                ).status_code
+                == 422
+            )
+            state["fail_switch_machine"] = True
+            fail_sw = client.post(
+                "/api/lightning/studios/exp-l4/switch-machine",
+                json={"machine": "H100"},
+            )
+            assert fail_sw.status_code == 502
+            assert "capacity" in fail_sw.json()["detail"].lower()
+
+            sw_resp = client.post(
+                "/api/lightning/studios/exp-l4/switch-machine",
+                json={"machine": "H100", "interruptible": True},
+            )
+            assert sw_resp.status_code == 200
+            sw = sw_resp.json()
+            assert sw["studio_name"] == "exp-l4"
+            assert sw["machine"] == "H100"
+            assert sw["interruptible"] is True
+            assert sw["status"] == "running"
+            assert sw["notebook_id"] == nb_id
+
+            # 7. POST /api/lightning/studios/exp-l4/exec (kernel + telemetry refresh + shell + errors)
+            exec_k = client.post(
+                "/api/lightning/studios/exp-l4/exec",
+                json={
+                    "mode": "kernel",
+                    "code_or_command": (
+                        "reishi_log_step(40, 1.98, val_bpb=1.045, lr=3e-4, tokens=40960, flops=4.8e15)"
+                    ),
+                    "run_id": "run-lightning-h100-1",
+                    "append_to_notebook": True,
+                    "capture_image": True,
+                },
+            )
+            assert exec_k.status_code == 200
+            ek = exec_k.json()
+            assert ek["studio_name"] == "exp-l4"
+            assert ek["mode"] == "kernel_exec"
+            assert ek["returncode"] == 0
+            assert ek["ingested_steps"] >= 1
+            assert ek["ingested_evals"] >= 1
+            assert ek["notebook_id"] == nb_id
+            assert ek["cell_index"] == 2
+            assert ek["image_png_base64"] == test_png_b64
+
+            # Verify DuckDB reader was immediately invalidated & refreshed
+            tel_resp = client.get("/api/runs/run-lightning-h100-1/telemetry")
+            assert tel_resp.status_code == 200
+            step_rows = tel_resp.json()["step_metrics"]
+            assert len(step_rows) == 1
+            assert step_rows[0]["step"] == 40
+            assert abs(float(step_rows[0]["train_loss"]) - 1.98) < 1e-6
+
+            health_after = client.get("/api/health").json()
+            assert health_after["table_row_counts"]["step_metrics"] >= 1
+            assert health_after["table_row_counts"]["eval_results"] >= 1
+
+            exec_s = client.post(
+                "/api/lightning/studios/exp-l4/exec",
+                json={
+                    "mode": "shell",
+                    "code_or_command": "nvidia-smi --query-gpu=name --format=csv,noheader",
+                    "append_to_notebook": True,
+                },
+            )
+            assert exec_s.status_code == 200
+            es = exec_s.json()
+            assert es["studio_name"] == "exp-l4"
+            assert es["mode"] == "studio_run"
+            assert "NVIDIA H100 80GB HBM3" in es["stdout"]
+            assert es["returncode"] == 0
+            assert es["notebook_id"] == nb_id
+            assert es["cell_index"] == 3
+
+            nb_after_exec = client.get(f"/api/notebooks/{nb_id}").json()
+            assert len(nb_after_exec["cells"]) == 4
+            assert nb_after_exec["cells"][3]["source"].startswith("# %% [lightning:exp-l4]")
+
+            # Exec error paths: empty shell command -> 422, invalid studio -> 422, CLI failure -> 502
+            assert (
+                client.post(
+                    "/api/lightning/studios/exp-l4/exec",
+                    json={"mode": "shell", "code_or_command": "   "},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/lightning/studios/bad$name/exec",
+                    json={"mode": "kernel", "code_or_command": "print(1)"},
+                ).status_code
+                == 422
+            )
+            state["fail_shell"] = True
+            assert (
+                client.post(
+                    "/api/lightning/studios/exp-l4/exec",
+                    json={"mode": "shell", "code_or_command": "sleep 999"},
+                ).status_code
+                == 502
+            )
+            state["fail_kernel"] = True
+            assert (
+                client.post(
+                    "/api/lightning/studios/exp-l4/exec",
+                    json={"mode": "kernel", "code_or_command": "print('boom')"},
+                ).status_code
+                == 502
+            )
+            state["fail_kernel"] = False
+
+            # 8. POST /api/lightning/studios/exp-l4/stop (restart_only=True, errors, restart_only=False)
+            restart_resp = client.post(
+                "/api/lightning/studios/exp-l4/stop",
+                json={"restart_only": True},
+            )
+            assert restart_resp.status_code == 200
+            rr = restart_resp.json()
+            assert rr["studio_name"] == "exp-l4"
+            assert rr["action"] == "restart_kernel"
+            assert rr["ok"] is True
+            assert len(client.get("/api/lightning/studios").json()["studios"]) == 1
+            assert "Host reishi-lightning-exp-l4" in ssh_cfg_path.read_text(encoding="utf-8")
+
+            assert (
+                client.post(
+                    "/api/lightning/studios/bad$name/stop",
+                    json={"restart_only": False},
+                ).status_code
+                == 422
+            )
+            state["fail_stop"] = True
+            assert (
+                client.post(
+                    "/api/lightning/studios/exp-l4/stop",
+                    json={"restart_only": False},
+                ).status_code
+                == 502
+            )
+
+            stop_resp = client.post("/api/lightning/studios/exp-l4/stop")
+            assert stop_resp.status_code == 200
+            sr = stop_resp.json()
+            assert sr["studio_name"] == "exp-l4"
+            assert sr["action"] == "stop"
+            assert sr["ok"] is True
+            assert client.get("/api/lightning/studios").json()["studios"] == []
+            assert "Host reishi-lightning-exp-l4" not in ssh_cfg_path.read_text(encoding="utf-8")
     finally:
         mgr_db.dispose()

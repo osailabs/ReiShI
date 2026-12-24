@@ -1612,6 +1612,192 @@ def create_mcp_server(
             )
         )
 
+    # ------------------------------------------------------------------
+    # Lightning.ai Studio CLI, OpenSSH & Persistent Notebook Kernel Control
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        description="Inspect Lightning AI CLI installation, OAuth/keychain or API-key authentication state, and active teamspace."
+    )
+    def lightning_auth_status() -> list[types.TextContent]:
+        return _text_block(svc.lightning_auth_status())
+
+    @server.tool(
+        description="List Lightning AI Studios enriched with ReiShI Notebook IDs, OpenSSH aliases, and machine status."
+    )
+    def lightning_list_studios(
+        teamspace: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(svc.lightning_list_studios(teamspace=teamspace))
+
+    @server.tool(
+        description="Create/start a Lightning AI Studio (CPU/T4/L4/L40S/A100/H100/H200/B200), configure OpenSSH, boot a persistent Python kernel, bootstrap the ReiShI export bridge, create a live .ipynb mirror, and register the ClusterNode."
+    )
+    def lightning_start_studio(
+        idempotency_key: str,
+        studio_name: str,
+        machine: str | None = None,
+        teamspace: str | None = None,
+        interruptible: bool | None = None,
+        experiment_id: str | None = None,
+        run_id: str | None = None,
+        configure_ssh: bool | None = None,
+        bootstrap_export_cell: bool = True,
+        create_notebook: bool = True,
+        session_id: str = "mcp-lightning",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.lightning_start_studio(
+                idempotency_key=idempotency_key,
+                studio_name=studio_name,
+                machine=machine,
+                teamspace=teamspace,
+                interruptible=interruptible,
+                experiment_id=experiment_id,
+                run_id=run_id,
+                configure_ssh=configure_ssh,
+                bootstrap_export_cell=bootstrap_export_cell,
+                create_notebook=create_notebook,
+                session_id=session_id,
+            )
+        )
+
+    @server.tool(
+        description="Hot-switch a running Lightning AI Studio to a new machine SKU (e.g., CPU -> L4 / H100 / B200), redeploy the persistent kernel, and update its ClusterNode."
+    )
+    def lightning_switch_machine(
+        idempotency_key: str,
+        studio_name: str,
+        machine: str,
+        interruptible: bool = False,
+        session_id: str = "mcp-lightning",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.lightning_switch_machine(
+                idempotency_key=idempotency_key,
+                studio_name=studio_name,
+                machine=machine,
+                interruptible=interruptible,
+                session_id=session_id,
+            )
+        )
+
+    @server.tool(
+        description="Execute Python code on a Lightning AI Studio persistent kernel, capture matplotlib PNGs, auto-ingest telemetry/incidents, refresh DuckDB cache, and mirror output to the Studio .ipynb."
+    )
+    def lightning_run_cell(
+        idempotency_key: str,
+        studio_name: str,
+        code: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 300.0,
+        env: dict[str, str] | None = None,
+        capture_image: bool = True,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> list[types.ImageContent | types.TextContent]:
+        payload = svc.lightning_run_cell(
+            idempotency_key=idempotency_key,
+            studio_name=studio_name,
+            code=code,
+            notebook_id=notebook_id,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            timeout_sec=timeout_sec,
+            env=env,
+            capture_image=capture_image,
+            ingest_logs=ingest_logs,
+            append_to_notebook=append_to_notebook,
+        )
+        blocks: list[types.ImageContent | types.TextContent] = []
+        img_b64 = payload.get("image_png_base64")
+        if isinstance(img_b64, str) and img_b64:
+            blocks.append(
+                types.ImageContent(
+                    type="image",
+                    data=img_b64,
+                    mime_type="image/png",
+                )
+            )
+            payload = {
+                **payload,
+                "image_png_base64": f"<image_content:{len(img_b64)}_base64_chars>",
+            }
+        blocks.append(types.TextContent(type="text", text=_json_text(payload)))
+        return blocks
+
+    @server.tool(
+        description="Execute a non-interactive shell or training command on a Lightning AI Studio, auto-ingest telemetry/incidents, refresh DuckDB cache, and mirror to .ipynb."
+    )
+    def lightning_exec(
+        idempotency_key: str,
+        studio_name: str,
+        command: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 300.0,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.lightning_exec(
+                idempotency_key=idempotency_key,
+                studio_name=studio_name,
+                command=command,
+                notebook_id=notebook_id,
+                run_id=run_id,
+                eval_suite_id=eval_suite_id,
+                timeout_sec=timeout_sec,
+                ingest_logs=ingest_logs,
+                append_to_notebook=append_to_notebook,
+            )
+        )
+
+    @server.tool(
+        description="Upload or download files and directories between the local workspace and a Lightning AI Studio."
+    )
+    def lightning_sync_files(
+        idempotency_key: str,
+        studio_name: str,
+        direction: Literal["upload", "download"],
+        local_path: str,
+        remote_path: str,
+        teamspace: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.lightning_sync_files(
+                idempotency_key=idempotency_key,
+                studio_name=studio_name,
+                direction=direction,
+                local_path=local_path,
+                remote_path=remote_path,
+                teamspace=teamspace,
+            )
+        )
+
+    @server.tool(
+        description="Stop (sleep) a Lightning AI Studio (cleaning up ~/.ssh/config and marking its ClusterNode offline) or restart only its persistent Python kernel."
+    )
+    def lightning_stop_studio(
+        idempotency_key: str,
+        studio_name: str,
+        restart_only: bool = False,
+        remove_ssh_config: bool = True,
+        session_id: str = "mcp-lightning",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.lightning_stop_studio(
+                idempotency_key=idempotency_key,
+                studio_name=studio_name,
+                restart_only=restart_only,
+                remove_ssh_config=remove_ssh_config,
+                session_id=session_id,
+            )
+        )
+
     return server
 
 

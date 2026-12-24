@@ -26,6 +26,11 @@ from reishi.common.enums import (
 )
 from reishi.common.flops import ModelFlopSpec, direct_flops_per_token
 from reishi.connectors.colab_cli import ColabCliManager
+from reishi.connectors.lightning_cli import (
+    _LK_END_MARKER,
+    _LK_START_MARKER,
+    LightningCliManager,
+)
 from reishi.connectors.literature_feed import ExternalLiteratureIngester
 from reishi.connectors.ssh_host import RemoteSshHostManager
 from reishi.mcp import (
@@ -156,6 +161,15 @@ EXPECTED_TOOLS = {
     "remote_host_ssh_exec",
     "remote_host_sync_files",
     "remote_host_stop_session",
+    # Lightning.ai Studios CLI & persistent notebook kernels — 8 tools
+    "lightning_auth_status",
+    "lightning_list_studios",
+    "lightning_start_studio",
+    "lightning_switch_machine",
+    "lightning_run_cell",
+    "lightning_exec",
+    "lightning_sync_files",
+    "lightning_stop_studio",
 }
 
 
@@ -786,7 +800,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 74
+            assert len(tools) == 82
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )
@@ -2028,6 +2042,13 @@ def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> N
             assert lazy_ssh_mgr._db is svc.write_db
             assert svc._get_ssh_host_manager() is lazy_ssh_mgr
 
+            # Verify LightningCliManager is lazily instantiated only on first use and uses MCP_OPERATOR write_db
+            assert svc._lightning_manager is None
+            lazy_lightning_mgr = svc._get_lightning_manager()
+            assert isinstance(lazy_lightning_mgr, LightningCliManager)
+            assert lazy_lightning_mgr._db is svc.write_db
+            assert svc._get_lightning_manager() is lazy_lightning_mgr
+
             mutating_calls: list[tuple[str, Any]] = [
                 ("enqueue_idea", lambda: svc.enqueue_idea(" ", "t", "d")),
                 ("update_idea_status", lambda: svc.update_idea_status("", "id", "deferred")),
@@ -2120,6 +2141,42 @@ def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> N
                     lambda: svc.remote_host_stop_session(
                         idempotency_key="", host_id="tt_p150", session_name="s1"
                     ),
+                ),
+                (
+                    "lightning_start_studio",
+                    lambda: svc.lightning_start_studio(idempotency_key="", studio_name="exp-l4"),
+                ),
+                (
+                    "lightning_switch_machine",
+                    lambda: svc.lightning_switch_machine(
+                        idempotency_key="", studio_name="exp-l4", machine="H100"
+                    ),
+                ),
+                (
+                    "lightning_run_cell",
+                    lambda: svc.lightning_run_cell(
+                        idempotency_key="", studio_name="exp-l4", code="print(1)"
+                    ),
+                ),
+                (
+                    "lightning_exec",
+                    lambda: svc.lightning_exec(
+                        idempotency_key="", studio_name="exp-l4", command="nvidia-smi"
+                    ),
+                ),
+                (
+                    "lightning_sync_files",
+                    lambda: svc.lightning_sync_files(
+                        idempotency_key="",
+                        studio_name="exp-l4",
+                        direction="upload",
+                        local_path="/tmp/a.py",
+                        remote_path="a.py",
+                    ),
+                ),
+                (
+                    "lightning_stop_studio",
+                    lambda: svc.lightning_stop_studio(idempotency_key="", studio_name="exp-l4"),
                 ),
             ]
             for tool_name, fn in mutating_calls:
@@ -3167,6 +3224,610 @@ def test_remote_ssh_host_mcp_tools_end_to_end_and_trace_logging(tmp_path: Path) 
         assert by_tool[exec_tool][0].idempotency_key is not None
 
     run_cell_trace_resp = by_tool["remote_host_run_cell"][0].response
+    assert isinstance(run_cell_trace_resp, list)
+    assert run_cell_trace_resp[0]["type"] == "image"
+    assert run_cell_trace_resp[0]["omitted_base64_chars"] == len(expected_png_b64)
+
+
+def test_lightning_studio_mcp_tools_end_to_end_and_trace_logging(tmp_path: Path) -> None:
+    env = _seed_populated_env(tmp_path)
+    base_cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+    exp_cand_id: str = env["exp_cand_id"]
+    active_run_id: str = env["active_run_id"]
+
+    fake_cli = tmp_path / "lightning"
+    fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    ssh_cfg = tmp_path / ".ssh" / "config"
+    ssh_cfg.parent.mkdir(parents=True, exist_ok=True)
+    ssh_cfg.write_text("Host keep-lightning-existing\n    HostName 10.0.0.9\n", encoding="utf-8")
+
+    cfg = base_cfg.model_copy(
+        update={
+            "connectors": base_cfg.connectors.model_copy(
+                update={
+                    "lightning": base_cfg.connectors.lightning.model_copy(
+                        update={
+                            "cli_binary": str(fake_cli),
+                            "default_machine": "L4",
+                            "ssh_config_path": str(ssh_cfg),
+                        }
+                    )
+                }
+            )
+        }
+    )
+
+    store = LocalArtifactStore(tmp_path / "lightning_artifacts")
+    write_db = DatabaseManager.from_config(cfg, role=DatabaseRole.MCP_OPERATOR, base_dir=base_dir)
+    parquet_root = (base_dir / cfg.analytics_db.local_parquet_root).resolve()
+    ttl_reader = DuckDBTelemetryReader(parquet_root=parquet_root, refresh_ttl_sec=60.0)
+    trace_logger = McpTraceLogger(cfg, base_dir=base_dir, session_id="sess_lightning_mcp_e2e")
+
+    expected_png_b64 = base64.b64encode(_TINY_COLAB_PNG).decode("ascii")
+    state: dict[str, Any] = {"machine": "L4", "interruptible": True}
+    recorded_cmds: list[list[str]] = []
+
+    def mock_runner(
+        cmd: list[str],
+        *,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float = 60.0,
+        env: dict[str, str] | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (capture_output, text, timeout, env, check)
+        recorded_cmds.append(list(cmd))
+        args = cmd[1:]
+        if args == ["--version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="lightning 2026.12.24\n", stderr="")
+        if args[:2] == ["auth", "status"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "username": "lightning-agent",
+                        "email": "lightning-agent@osailabs.org",
+                        "user_id": "usr_ln_01",
+                        "source": "keychain",
+                        "teamspace": "osailabs/pretrain",
+                    }
+                ),
+                stderr="",
+            )
+        if args[:2] == ["studio", "create"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"id": "st_mcp_01", "name": "exp-l4"}),
+                stderr="",
+            )
+        if args[:2] == ["studio", "start"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "id": "st_mcp_01",
+                        "name": "exp-l4",
+                        "machine": state["machine"],
+                        "status": "running",
+                        "public_ip": "34.55.66.77",
+                    }
+                ),
+                stderr="",
+            )
+        if args[:2] == ["ssh", "generate"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Host exp-l4\n"
+                    "    HostName ssh.lightning.ai\n"
+                    "    User s_st_mcp_01\n"
+                    "    IdentityFile ~/.ssh/lightning_ed25519\n"
+                ),
+                stderr="",
+            )
+        if args[:2] == ["studio", "list"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    [
+                        {
+                            "id": "st_mcp_01",
+                            "name": "exp-l4",
+                            "machine": state["machine"],
+                            "status": "running",
+                            "interruptible": state["interruptible"],
+                            "teamspace": "osailabs/pretrain",
+                        }
+                    ]
+                ),
+                stderr="",
+            )
+        if args[:2] == ["studio", "switch-machine"]:
+            state["machine"] = args[3]
+            if "--interruptible" in args:
+                idx = args.index("--interruptible") + 1
+                state["interruptible"] = args[idx].lower() == "true"
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {"id": "st_mcp_01", "name": "exp-l4", "machine": state["machine"]}
+                ),
+                stderr="",
+            )
+        if args[:2] == ["studio", "stop"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"status": "stopped"}), stderr=""
+            )
+        if args[:2] == ["studio", "files"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="lightning file sync ok\n", stderr="")
+        if args[:2] == ["studio", "run-with-exit-code"]:
+            remote = args[-1]
+            if _LK_START_MARKER in remote:
+                marker_idx = remote.find("printf %s ", remote.find(_LK_START_MARKER) + 1)
+                b64_token = remote[marker_idx + len("printf %s ") :].split(" |", 1)[0].strip("'\"")
+                req = json.loads(base64.b64decode(b64_token).decode("utf-8"))
+                act = req.get("action")
+                payload: dict[str, Any]
+                if act == "ping":
+                    payload = {"ok": True, "pong": True, "pid": 888}
+                elif act == "shutdown":
+                    payload = {"ok": True, "shutdown": True}
+                else:
+                    code = str(req.get("code") or "")
+                    if "REISHI_LIGHTNING_BRIDGE_READY" in code:
+                        payload = {
+                            "ok": True,
+                            "stdout": (
+                                "Device: NVIDIA L4 (24.0GB)\n"
+                                "REISHI_LIGHTNING_BRIDGE_READY studio=exp-l4 machine=L4 run_id=ln_mcp_run_1\n"
+                            ),
+                            "stderr": "",
+                            "returncode": 0,
+                            "elapsed_ms": 12.0,
+                            "image_png_base64": None,
+                        }
+                    else:
+                        img_val = expected_png_b64 if req.get("capture_image", True) else None
+                        payload = {
+                            "ok": True,
+                            "stdout": (
+                                "step=10 | loss=2.40 | val_bpb=1.18 | lr=0.0003 | tokens=262144 | flops=7.5e13 | mfu=0.43 | step_ms=95.0\n"
+                                "step=20 | loss=2.08 | val_bpb=1.04 | lr=0.0003 | tokens=524288 | flops=1.5e14 | mfu=0.45 | step_ms=92.0\n"
+                            ),
+                            "stderr": "",
+                            "returncode": 0,
+                            "elapsed_ms": 38.4,
+                            "image_png_base64": img_val,
+                        }
+                wrapped = f"{_LK_START_MARKER}{json.dumps(payload)}{_LK_END_MARKER}"
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"output": wrapped, "exit_code": 0}),
+                    stderr="",
+                )
+            if 'base64 -d > "$KDIR/kernel.py"' in remote:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"output": "", "exit_code": 0}), stderr=""
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "output": (
+                            "2x H100 80GB ok\n"
+                            "step=30 | loss=1.91 | val_bpb=0.97 | lr=0.0003 | tokens=786432 | flops=2.25e14 | mfu=0.51 | step_ms=78.0\n"
+                        ),
+                        "exit_code": 0,
+                    }
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"unexpected cmd: {cmd}")
+
+    mgr = LightningCliManager(
+        cfg,
+        base_dir=base_dir,
+        db=write_db,
+        artifact_store=store,
+        subprocess_runner=mock_runner,
+    )
+
+    try:
+        with ReishiMcpService(
+            cfg,
+            base_dir=base_dir,
+            write_db=write_db,
+            telemetry=ttl_reader,
+            lightning_manager=mgr,
+        ) as svc:
+            server = create_mcp_server(
+                cfg,
+                base_dir=base_dir,
+                service=svc,
+                trace_logger=trace_logger,
+            )
+
+            def _call(
+                name: str, args: dict[str, Any]
+            ) -> tuple[dict[str, Any], list[types.ImageContent]]:
+                res = asyncio.run(server.call_tool(name, args))
+                blocks = res.content if hasattr(res, "content") else res
+                txt = [b for b in blocks if isinstance(b, types.TextContent)]
+                imgs = [b for b in blocks if isinstance(b, types.ImageContent)]
+                assert len(txt) == 1
+                parsed = json.loads(txt[0].text)
+                assert isinstance(parsed, dict)
+                return parsed, imgs
+
+            # 1. lightning_auth_status
+            auth_data, _ = _call("lightning_auth_status", {})
+            assert auth_data["cli_installed"] is True
+            assert auth_data["authenticated"] is True
+            assert auth_data["username"] == "lightning-agent"
+            assert auth_data["email"] == "lightning-agent@osailabs.org"
+            assert auth_data["keychain_backed"] is True
+            assert auth_data["teamspace"] == "osailabs/pretrain"
+
+            # 2. lightning_start_studio -> SSH config + kernel + .ipynb + ClusterNode + Journal
+            started, _ = _call(
+                "lightning_start_studio",
+                {
+                    "idempotency_key": "ln-start-1",
+                    "studio_name": "exp-l4",
+                    "machine": "L4",
+                    "teamspace": "osailabs/pretrain",
+                    "interruptible": True,
+                    "experiment_id": exp_cand_id,
+                    "run_id": active_run_id,
+                    "configure_ssh": True,
+                    "bootstrap_export_cell": True,
+                    "create_notebook": True,
+                    "session_id": "mcp-lightning-test",
+                },
+            )
+            assert started["studio_name"] == "exp-l4"
+            assert started["machine"] == "L4"
+            assert started["interruptible"] is True
+            assert started["ssh_host_alias"] == "reishi-lightning-exp-l4"
+            assert started["ssh_command"] == "ssh reishi-lightning-exp-l4"
+            assert started["bootstrap_ok"] is True
+            nb_id = started["notebook_id"]
+            assert isinstance(nb_id, str) and nb_id
+
+            # Idempotent replay must not invoke subprocess_runner again
+            cmds_after_start = len(recorded_cmds)
+            started_replay, _ = _call(
+                "lightning_start_studio",
+                {
+                    "idempotency_key": "ln-start-1",
+                    "studio_name": "exp-l4",
+                    "machine": "L4",
+                },
+            )
+            assert started_replay == started
+            assert len(recorded_cmds) == cmds_after_start
+
+            # Verify ~/.ssh/config entry written while preserving unrelated Host
+            ssh_text = ssh_cfg.read_text(encoding="utf-8")
+            assert "Host keep-lightning-existing" in ssh_text
+            assert "# >>> reishi-lightning-exp-l4 >>>" in ssh_text
+            assert "Host reishi-lightning-exp-l4" in ssh_text
+
+            # Verify ClusterNode, Notebook (.ipynb), and OperatorJournal entry
+            with orch_db.session() as sess:
+                node = sess.get(ClusterNode, "lightning-exp-l4")
+                assert node is not None
+                assert node.hardware_sku == "Lightning-L4"
+                assert node.total_gpus == 1
+                assert node.health_status == "healthy"
+
+                nb = sess.get(Notebook, nb_id)
+                assert nb is not None
+                assert nb.kernel_target == "lightning:exp-l4"
+                nb_doc = json.loads(store.get_bytes(nb.notebook_uri).decode("utf-8"))
+                assert len(nb_doc["cells"]) == 2
+                assert "reishi_log_step" in "".join(nb_doc["cells"][1]["source"])
+                assert "REISHI_LIGHTNING_BRIDGE_READY" in "".join(
+                    nb_doc["cells"][1]["outputs"][0]["text"]
+                )
+
+                journals = list(
+                    sess.execute(
+                        sa.select(OperatorJournal).where(
+                            OperatorJournal.session_id == "mcp-lightning-test"
+                        )
+                    ).scalars()
+                )
+                assert len(journals) == 1
+                assert journals[0].action_type == "handoff_note"
+                assert "exp-l4" in journals[0].summary
+
+            # 3. lightning_list_studios
+            listed, _ = _call("lightning_list_studios", {"teamspace": "osailabs/pretrain"})
+            assert listed["cli_installed"] is True
+            assert listed["authenticated"] is True
+            assert len(listed["studios"]) == 1
+            assert listed["studios"][0]["studio_name"] == "exp-l4"
+            assert listed["studios"][0]["notebook_id"] == nb_id
+            assert listed["studios"][0]["ssh_host_alias"] == "reishi-lightning-exp-l4"
+
+            # 4. lightning_run_cell -> ImageContent PNG + redacted text + TTL refresh + .ipynb cell
+            prev_refresh = svc.telemetry.get_lifecycle_stats()["refresh_count"]
+            cell_res, cell_imgs = _call(
+                "lightning_run_cell",
+                {
+                    "idempotency_key": "ln-cell-1",
+                    "studio_name": "exp-l4",
+                    "code": "reishi_log_step(10, 2.40, val_bpb=1.18)\nreishi_log_step(20, 2.08, val_bpb=1.04)",
+                    "run_id": "ln_mcp_run_1",
+                    "env": {"REISHI_RUN_ID": "ln_mcp_run_1"},
+                    "capture_image": True,
+                },
+            )
+            assert cell_res["mode"] == "kernel_exec"
+            assert cell_res["returncode"] == 0
+            assert cell_res["ingested_steps"] == 2
+            assert cell_res["ingested_evals"] >= 1
+            assert cell_res["notebook_id"] == nb_id
+            assert cell_res["cell_index"] == 2
+            assert cell_res["image_png_base64"] == (
+                f"<image_content:{len(expected_png_b64)}_base64_chars>"
+            )
+            assert len(cell_imgs) == 1
+            assert cell_imgs[0].mime_type == "image/png"
+            assert base64.b64decode(cell_imgs[0].data) == _TINY_COLAB_PNG
+
+            # Idempotent replay still returns ImageContent without mutating cached dict or re-running CLI
+            cmds_after_cell = len(recorded_cmds)
+            cell_replay, cell_replay_imgs = _call(
+                "lightning_run_cell",
+                {
+                    "idempotency_key": "ln-cell-1",
+                    "studio_name": "exp-l4",
+                    "code": "reishi_log_step(10, 2.40, val_bpb=1.18)\nreishi_log_step(20, 2.08, val_bpb=1.04)",
+                },
+            )
+            assert cell_replay == cell_res
+            assert len(cell_replay_imgs) == 1
+            assert base64.b64decode(cell_replay_imgs[0].data) == _TINY_COLAB_PNG
+            assert len(recorded_cmds) == cmds_after_cell
+
+            # DuckDB telemetry cache invalidated & refreshed immediately despite 60s TTL
+            assert svc.telemetry.get_lifecycle_stats()["refresh_count"] > prev_refresh
+            q_steps = svc.query_metrics_sql(
+                "SELECT step, train_loss FROM step_metrics "
+                "WHERE run_id = 'ln_mcp_run_1' ORDER BY step"
+            )
+            assert [int(r[0]) for r in q_steps["rows"]] == [10, 20]
+
+            # 5. lightning_switch_machine -> L4 -> H100_X_2 + ClusterNode update + Journal + idempotency
+            switched, _ = _call(
+                "lightning_switch_machine",
+                {
+                    "idempotency_key": "ln-switch-1",
+                    "studio_name": "exp-l4",
+                    "machine": "H100_X_2",
+                    "interruptible": False,
+                    "session_id": "mcp-lightning-test",
+                },
+            )
+            assert switched["studio_name"] == "exp-l4"
+            assert switched["machine"] == "H100_X_2"
+            assert switched["interruptible"] is False
+
+            cmds_after_switch = len(recorded_cmds)
+            switched_replay, _ = _call(
+                "lightning_switch_machine",
+                {
+                    "idempotency_key": "ln-switch-1",
+                    "studio_name": "exp-l4",
+                    "machine": "H100_X_2",
+                    "interruptible": False,
+                },
+            )
+            assert switched_replay == switched
+            assert len(recorded_cmds) == cmds_after_switch
+
+            with orch_db.session() as sess:
+                node_switched = sess.get(ClusterNode, "lightning-exp-l4")
+                assert node_switched is not None
+                assert node_switched.hardware_sku == "Lightning-H100_X_2"
+                assert node_switched.total_gpus == 2
+
+            # 6. lightning_exec -> shell command + ingests step 30 + refreshes DuckDB + appends cell 3
+            prev_refresh_exec = svc.telemetry.get_lifecycle_stats()["refresh_count"]
+            exec_res, _ = _call(
+                "lightning_exec",
+                {
+                    "idempotency_key": "ln-exec-1",
+                    "studio_name": "exp-l4",
+                    "command": "python train_lightning.py --step 30",
+                    "run_id": "ln_mcp_run_1",
+                },
+            )
+            assert exec_res["mode"] == "studio_run"
+            assert exec_res["returncode"] == 0
+            assert exec_res["ingested_steps"] == 1
+            assert exec_res["notebook_id"] == nb_id
+            assert exec_res["cell_index"] == 3
+            assert svc.telemetry.get_lifecycle_stats()["refresh_count"] > prev_refresh_exec
+
+            cmds_after_exec = len(recorded_cmds)
+            exec_replay, _ = _call(
+                "lightning_exec",
+                {
+                    "idempotency_key": "ln-exec-1",
+                    "studio_name": "exp-l4",
+                    "command": "python train_lightning.py --step 30",
+                },
+            )
+            assert exec_replay == exec_res
+            assert len(recorded_cmds) == cmds_after_exec
+
+            q_steps_after_exec = svc.query_metrics_sql(
+                "SELECT step FROM step_metrics WHERE run_id = 'ln_mcp_run_1' ORDER BY step"
+            )
+            assert [int(r[0]) for r in q_steps_after_exec["rows"]] == [10, 20, 30]
+
+            # Verify .ipynb now has 4 cells (header, bridge, cell with display_data PNG, shell cell)
+            with orch_db.session() as sess:
+                nb_updated = sess.get(Notebook, nb_id)
+                assert nb_updated is not None
+                nb_doc2 = json.loads(store.get_bytes(nb_updated.notebook_uri).decode("utf-8"))
+                assert len(nb_doc2["cells"]) == 4
+                assert any(
+                    o.get("output_type") == "display_data" for o in nb_doc2["cells"][2]["outputs"]
+                )
+                assert "".join(nb_doc2["cells"][3]["source"]).startswith("# %% [lightning:exp-l4]")
+
+            # 7. lightning_sync_files (upload + idempotency + download)
+            local_script = tmp_path / "train_lightning.py"
+            local_script.write_text("print('lightning')\n", encoding="utf-8")
+            up_res, _ = _call(
+                "lightning_sync_files",
+                {
+                    "idempotency_key": "ln-up-1",
+                    "studio_name": "exp-l4",
+                    "direction": "upload",
+                    "local_path": str(local_script),
+                    "remote_path": "train_lightning.py",
+                    "teamspace": "osailabs/pretrain",
+                },
+            )
+            assert up_res["ok"] is True
+            assert up_res["direction"] == "upload"
+            assert up_res["studio_name"] == "exp-l4"
+
+            cmds_after_up = len(recorded_cmds)
+            up_replay, _ = _call(
+                "lightning_sync_files",
+                {
+                    "idempotency_key": "ln-up-1",
+                    "studio_name": "exp-l4",
+                    "direction": "upload",
+                    "local_path": str(local_script),
+                    "remote_path": "train_lightning.py",
+                },
+            )
+            assert up_replay == up_res
+            assert len(recorded_cmds) == cmds_after_up
+
+            local_ckpt = tmp_path / "ln_model.pt"
+            down_res, _ = _call(
+                "lightning_sync_files",
+                {
+                    "idempotency_key": "ln-down-1",
+                    "studio_name": "exp-l4",
+                    "direction": "download",
+                    "local_path": str(local_ckpt),
+                    "remote_path": "checkpoints/model.pt",
+                },
+            )
+            assert down_res["ok"] is True
+            assert down_res["direction"] == "download"
+
+            # 8. lightning_stop_studio (restart_only=True, then full stop + idempotency)
+            restart_res, _ = _call(
+                "lightning_stop_studio",
+                {
+                    "idempotency_key": "ln-restart-1",
+                    "studio_name": "exp-l4",
+                    "restart_only": True,
+                    "session_id": "mcp-lightning-test",
+                },
+            )
+            assert restart_res["restarted"] is True
+
+            stop_res, _ = _call(
+                "lightning_stop_studio",
+                {
+                    "idempotency_key": "ln-stop-1",
+                    "studio_name": "exp-l4",
+                    "restart_only": False,
+                    "remove_ssh_config": True,
+                    "session_id": "mcp-lightning-test",
+                },
+            )
+            assert stop_res["stopped"] is True
+            assert stop_res["ssh_config_removed"] is True
+            assert stop_res["cluster_node_offline"] is True
+
+            cmds_after_stop = len(recorded_cmds)
+            stop_replay, _ = _call(
+                "lightning_stop_studio",
+                {
+                    "idempotency_key": "ln-stop-1",
+                    "studio_name": "exp-l4",
+                    "restart_only": False,
+                },
+            )
+            assert stop_replay == stop_res
+            assert len(recorded_cmds) == cmds_after_stop
+
+            # Verify ~/.ssh/config block removed while keeping unrelated Host
+            ssh_after = ssh_cfg.read_text(encoding="utf-8")
+            assert "reishi-lightning-exp-l4" not in ssh_after
+            assert "Host keep-lightning-existing" in ssh_after
+
+            # Verify ClusterNode marked offline and all 4 OperatorJournal entries recorded
+            with orch_db.session() as sess:
+                node_after = sess.get(ClusterNode, "lightning-exp-l4")
+                assert node_after is not None
+                assert node_after.health_status == "offline"
+                assert node_after.free_gpus == 0
+
+                journals_after = list(
+                    sess.execute(
+                        sa.select(OperatorJournal).where(
+                            OperatorJournal.session_id == "mcp-lightning-test"
+                        )
+                    ).scalars()
+                )
+                assert len(journals_after) == 4
+                assert any("Started Lightning.ai Studio" in j.summary for j in journals_after)
+                assert any("Switched Lightning.ai Studio" in j.summary for j in journals_after)
+                assert any(
+                    "Restarted kernel for Lightning.ai Studio" in j.summary for j in journals_after
+                )
+                assert any("Stopped Lightning.ai Studio" in j.summary for j in journals_after)
+    finally:
+        trace_logger.close()
+        ttl_reader.close()
+        write_db.dispose()
+        orch_db.dispose()
+
+    # Verify all 8 lightning_* MCP tools were trace-logged with exact categories & stripped PNG
+    traces = read_mcp_traces(cfg, base_dir=base_dir, include_remote=False)
+    by_tool: dict[str, list[Any]] = {}
+    for rec in traces:
+        by_tool.setdefault(rec.tool_name, []).append(rec)
+
+    assert by_tool["lightning_auth_status"][0].tool_category == "observe"
+    assert by_tool["lightning_list_studios"][0].tool_category == "observe"
+    for exec_tool in (
+        "lightning_start_studio",
+        "lightning_switch_machine",
+        "lightning_run_cell",
+        "lightning_exec",
+        "lightning_sync_files",
+        "lightning_stop_studio",
+    ):
+        assert by_tool[exec_tool][0].tool_category == "execution"
+        assert by_tool[exec_tool][0].status == "ok"
+        assert by_tool[exec_tool][0].idempotency_key is not None
+
+    run_cell_trace_resp = by_tool["lightning_run_cell"][0].response
     assert isinstance(run_cell_trace_resp, list)
     assert run_cell_trace_resp[0]["type"] == "image"
     assert run_cell_trace_resp[0]["omitted_base64_chars"] == len(expected_png_b64)

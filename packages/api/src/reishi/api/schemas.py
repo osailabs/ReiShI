@@ -1075,3 +1075,119 @@ class RemoteStopResponse(_ApiModel):
     action: str
     ok: bool
     detail: str
+
+
+# ---------------------------------------------------------------------------
+# Lightning.ai CLI OAuth & Studios Orchestration (/api/lightning/*)
+# ---------------------------------------------------------------------------
+
+
+class LightningAuthStatusResponse(_ApiModel):
+    cli_installed: bool
+    cli_path: str | None = None
+    cli_version: str | None = None
+    authenticated: bool = False
+    auth_source: str = "none"
+    username: str | None = None
+    email: str | None = None
+    user_id: str | None = None
+    teamspace: str | None = None
+    keychain_backed: bool = False
+    expires_at: str | None = None
+    oauth_flow_state: str = "idle"
+    oauth_auth_url: str | None = None
+    detail: str = ""
+
+
+class LightningOAuthStartResponse(_ApiModel):
+    started: bool
+    already_authenticated: bool = False
+    auth_url: str | None = None
+    username: str | None = None
+    email: str | None = None
+    state: str
+    detail: str
+
+
+class LightningStudioItem(_ApiModel):
+    studio_name: str
+    studio_id: str | None = None
+    teamspace: str | None = None
+    machine: str = "CPU"
+    interruptible: bool = False
+    status: str = "running"
+    public_ip: str | None = None
+    ssh_host_alias: str | None = None
+    ssh_command: str | None = None
+    studio_url: str | None = None
+    notebook_id: str | None = None
+    linked_experiment_id: str | None = None
+    linked_run_id: str | None = None
+    bootstrap_ok: bool | None = None
+    raw_status: str = ""
+
+
+class LightningStudioListResponse(_ApiModel):
+    cli_installed: bool
+    authenticated: bool = False
+    username: str | None = None
+    email: str | None = None
+    teamspace: str | None = None
+    studios: list[LightningStudioItem] = Field(default_factory=list)
+
+
+class LightningStudioStartRequest(_ApiModel):
+    studio_name: str = Field(min_length=1)
+    machine: str | None = None
+    teamspace: str | None = None
+    interruptible: bool | None = None
+    experiment_id: str | None = None
+    run_id: str | None = None
+    configure_ssh: bool | None = None
+    bootstrap_export_cell: bool = True
+    create_notebook: bool = True
+
+
+class LightningSwitchMachineRequest(_ApiModel):
+    machine: str = Field(min_length=1)
+    interruptible: bool = False
+
+
+class LightningExecRequest(_ApiModel):
+    mode: Literal["kernel", "shell"] = "kernel"
+    code_or_command: str
+    notebook_id: str | None = None
+    run_id: str | None = None
+    eval_suite_id: str | None = None
+    timeout_sec: float = Field(default=300.0, gt=0.0)
+    ingest_logs: bool | None = None
+    append_to_notebook: bool = True
+    capture_image: bool = True
+
+
+class LightningExecResponse(_ApiModel):
+    studio_name: str
+    mode: str
+    source: str
+    stdout: str
+    stderr: str
+    returncode: int
+    elapsed_ms: float
+    image_png_base64: str | None = None
+    ingested_steps: int = 0
+    ingested_evals: int = 0
+    ingested_incidents: int = 0
+    notebook_id: str | None = None
+    cell_index: int | None = None
+
+
+class LightningStopRequest(_ApiModel):
+    restart_only: bool = False
+    remove_ssh_config: bool = True
+
+
+class LightningStopResponse(_ApiModel):
+    studio_name: str
+    action: str
+    ok: bool
+    detail: str

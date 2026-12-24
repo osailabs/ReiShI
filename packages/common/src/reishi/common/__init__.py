@@ -17,6 +17,7 @@ from reishi.common.auth import (
 from reishi.common.config import (
     AuthConfig,
     AutoIngestConfig,
+    LightningConnectorConfig,
     ReishiConfig,
     RemoteSshHostConfig,
     default_config_path,
@@ -95,6 +96,7 @@ __all__ = [
     "IncidentCategory",
     "IncidentStatus",
     "InterventionKind",
+    "LightningConnectorConfig",
     "LocalSecretStore",
     "ModelFlopSpec",
     "MultiplierEstimate",

@@ -43,6 +43,7 @@ from reishi.common.paths import classify_code_zone, resolve_path
 from reishi.common.provenance import compute_config_hash
 from reishi.connectors.auto_ingest import IngestArtifactInput, UniversalAutoIngester
 from reishi.connectors.colab_cli import ColabCliManager
+from reishi.connectors.lightning_cli import LightningCliManager
 from reishi.connectors.literature_feed import (
     ExternalLiteratureIngester,
     LiteratureIngestBatch,
@@ -264,6 +265,7 @@ class ReishiMcpService:
         telemetry: DuckDBTelemetryReader | None = None,
         colab_manager: ColabCliManager | None = None,
         ssh_host_manager: RemoteSshHostManager | None = None,
+        lightning_manager: LightningCliManager | None = None,
     ) -> None:
         self.cfg = cfg
         self.base_dir = base_dir
@@ -274,6 +276,8 @@ class ReishiMcpService:
         self._colab_lock = threading.Lock()
         self._ssh_host_manager: RemoteSshHostManager | None = ssh_host_manager
         self._ssh_host_lock = threading.Lock()
+        self._lightning_manager: LightningCliManager | None = lightning_manager
+        self._lightning_lock = threading.Lock()
 
         if read_db is not None and read_db.role not in _ALLOWED_READ_ROLES:
             raise RolePermissionError(
@@ -335,6 +339,18 @@ class ReishiMcpService:
                         artifact_store=create_artifact_store(self.cfg, base_dir=self.base_dir),
                     )
         return self._ssh_host_manager
+
+    def _get_lightning_manager(self) -> LightningCliManager:
+        if self._lightning_manager is None:
+            with self._lightning_lock:
+                if self._lightning_manager is None:
+                    self._lightning_manager = LightningCliManager(
+                        self.cfg,
+                        base_dir=self.base_dir,
+                        db=self.write_db,
+                        artifact_store=create_artifact_store(self.cfg, base_dir=self.base_dir),
+                    )
+        return self._lightning_manager
 
     def _get_cached_idem(self, op: str, key: str) -> dict[str, Any] | None:
         with self._idem_lock:
@@ -3564,6 +3580,256 @@ class ReishiMcpService:
                 )
             )
         return self._store_idem("remote_host_stop_session", idem_key, out)
+
+    # ------------------------------------------------------------------
+    # Lightning.ai Studio CLI, OpenSSH & Persistent Notebook Kernel Control
+    # ------------------------------------------------------------------
+
+    def lightning_auth_status(self) -> dict[str, Any]:
+        status = self._get_lightning_manager().get_auth_status()
+        return status.model_dump(mode="json")
+
+    def lightning_list_studios(self, *, teamspace: str | None = None) -> dict[str, Any]:
+        return self._get_lightning_manager().list_studios(teamspace=teamspace)
+
+    def lightning_start_studio(
+        self,
+        *,
+        idempotency_key: str,
+        studio_name: str,
+        machine: str | None = None,
+        teamspace: str | None = None,
+        interruptible: bool | None = None,
+        experiment_id: str | None = None,
+        run_id: str | None = None,
+        configure_ssh: bool | None = None,
+        bootstrap_export_cell: bool = True,
+        create_notebook: bool = True,
+        session_id: str = "mcp-lightning",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("lightning_start_studio", idem_key)
+        if cached is not None:
+            return cached
+
+        mgr = self._get_lightning_manager()
+        info = mgr.start_studio(
+            studio_name,
+            machine=machine,
+            teamspace=teamspace,
+            interruptible=interruptible,
+            experiment_id=experiment_id,
+            run_id=run_id,
+            configure_ssh=configure_ssh,
+            bootstrap_export_cell=bootstrap_export_cell,
+            create_notebook=create_notebook,
+            created_by="operator",
+        )
+        hw_label = f"{info.machine}, interruptible" if info.interruptible else info.machine
+        rationale_parts = ["Provisioned Lightning.ai Studio via MCP"]
+        if info.teamspace:
+            rationale_parts.append(f"teamspace={info.teamspace}")
+        if info.notebook_id:
+            rationale_parts.append(f"notebook_id={info.notebook_id}")
+        if info.ssh_command:
+            rationale_parts.append(f"ssh={info.ssh_command}")
+        if info.bootstrap_ok is not None:
+            rationale_parts.append(f"bootstrap_ok={info.bootstrap_ok}")
+        self.archive_write.record_journal_entry(
+            JournalEntryCreate(
+                session_id=session_id.strip() or "mcp-lightning",
+                action_type="handoff_note",
+                summary=f"Started Lightning.ai Studio '{info.studio_name}' ({hw_label}).",
+                rationale="; ".join(rationale_parts) + ".",
+                related_experiment_ids=[experiment_id] if experiment_id else [],
+                related_run_ids=[run_id] if run_id else [],
+            )
+        )
+        return self._store_idem(
+            "lightning_start_studio", idem_key, info.model_dump(mode="json")
+        )
+
+    def lightning_switch_machine(
+        self,
+        *,
+        idempotency_key: str,
+        studio_name: str,
+        machine: str,
+        interruptible: bool = False,
+        session_id: str = "mcp-lightning",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("lightning_switch_machine", idem_key)
+        if cached is not None:
+            return cached
+
+        mgr = self._get_lightning_manager()
+        info = mgr.switch_machine(
+            studio_name,
+            machine,
+            interruptible=interruptible,
+        )
+        hw_label = f"{info.machine}, interruptible" if info.interruptible else info.machine
+        self.archive_write.record_journal_entry(
+            JournalEntryCreate(
+                session_id=session_id.strip() or "mcp-lightning",
+                action_type="handoff_note",
+                summary=f"Switched Lightning.ai Studio '{info.studio_name}' to {hw_label}.",
+                rationale=(
+                    f"Hot-switched Lightning.ai Studio machine via MCP "
+                    f"(machine={info.machine}, interruptible={info.interruptible})."
+                ),
+                related_experiment_ids=(
+                    [info.linked_experiment_id] if info.linked_experiment_id else []
+                ),
+                related_run_ids=[info.linked_run_id] if info.linked_run_id else [],
+            )
+        )
+        return self._store_idem(
+            "lightning_switch_machine", idem_key, info.model_dump(mode="json")
+        )
+
+    def lightning_run_cell(
+        self,
+        *,
+        idempotency_key: str,
+        studio_name: str,
+        code: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 300.0,
+        env: dict[str, str] | None = None,
+        capture_image: bool = True,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("lightning_run_cell", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_lightning_manager().exec_kernel(
+            studio_name,
+            code,
+            timeout_sec=timeout_sec,
+            env=env,
+            capture_image=capture_image,
+            notebook_id=notebook_id,
+            append_to_notebook=append_to_notebook,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            ingest_logs=ingest_logs,
+        )
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            self.telemetry.invalidate()
+            self.telemetry.refresh(force=True)
+        return self._store_idem(
+            "lightning_run_cell", idem_key, result.model_dump(mode="json")
+        )
+
+    def lightning_exec(
+        self,
+        *,
+        idempotency_key: str,
+        studio_name: str,
+        command: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 300.0,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("lightning_exec", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_lightning_manager().exec_shell(
+            studio_name,
+            command,
+            timeout_sec=timeout_sec,
+            notebook_id=notebook_id,
+            append_to_notebook=append_to_notebook,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            ingest_logs=ingest_logs,
+        )
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            self.telemetry.invalidate()
+            self.telemetry.refresh(force=True)
+        return self._store_idem("lightning_exec", idem_key, result.model_dump(mode="json"))
+
+    def lightning_sync_files(
+        self,
+        *,
+        idempotency_key: str,
+        studio_name: str,
+        direction: Literal["upload", "download"],
+        local_path: str,
+        remote_path: str,
+        teamspace: str | None = None,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("lightning_sync_files", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_lightning_manager().sync_files(
+            studio_name,
+            direction,
+            local_path,
+            remote_path,
+            teamspace=teamspace,
+        )
+        return self._store_idem(
+            "lightning_sync_files", idem_key, result.model_dump(mode="json")
+        )
+
+    def lightning_stop_studio(
+        self,
+        *,
+        idempotency_key: str,
+        studio_name: str,
+        restart_only: bool = False,
+        remove_ssh_config: bool = True,
+        session_id: str = "mcp-lightning",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("lightning_stop_studio", idem_key)
+        if cached is not None:
+            return cached
+
+        mgr = self._get_lightning_manager()
+        if restart_only:
+            out = mgr.restart_kernel(studio_name)
+            self.archive_write.record_journal_entry(
+                JournalEntryCreate(
+                    session_id=session_id.strip() or "mcp-lightning",
+                    action_type="handoff_note",
+                    summary=f"Restarted kernel for Lightning.ai Studio '{out['studio_name']}'.",
+                    rationale=(
+                        "Restarted persistent Lightning Studio Python kernel via MCP "
+                        "lightning_stop_studio(restart_only=True)."
+                    ),
+                )
+            )
+        else:
+            out = mgr.stop_studio(studio_name, remove_ssh_config=remove_ssh_config)
+            self.archive_write.record_journal_entry(
+                JournalEntryCreate(
+                    session_id=session_id.strip() or "mcp-lightning",
+                    action_type="handoff_note",
+                    summary=f"Stopped Lightning.ai Studio '{out['studio_name']}'.",
+                    rationale=(
+                        f"Stopped Lightning.ai Studio via MCP "
+                        f"(ssh_config_removed={out['ssh_config_removed']}, "
+                        f"cluster_node_offline={out['cluster_node_offline']})."
+                    ),
+                )
+            )
+        return self._store_idem("lightning_stop_studio", idem_key, out)
 
 
 __all__ = ["ReishiMcpService"]

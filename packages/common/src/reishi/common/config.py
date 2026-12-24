@@ -101,6 +101,31 @@ class KaggleConnectorConfig(_StrictModel):
     checkpoint_interval_sec: int = Field(default=600, gt=0)
 
 
+class LightningConnectorConfig(_StrictModel):
+    """Official Lightning AI CLI / Studios integration with OAuth keychain, SSH, and live notebooks."""
+
+    enabled: bool = True
+    cli_binary: str = "lightning"
+    default_teamspace: str = ""
+    default_machine: str = "T4"
+    default_interruptible: bool = False
+    use_keychain: bool = True
+    auto_configure_ssh: bool = True
+    auto_ingest_logs: bool = True
+    ssh_config_path: str = "~/.ssh/config"
+    api_key_env: str = "LIGHTNING_API_KEY"
+    allowed_tiers: list[RunTier] = Field(
+        default_factory=lambda: [
+            RunTier.T0_KERNEL_BENCH,
+            RunTier.T0_PROBE,
+            RunTier.OPT_LR_SWEEP,
+            RunTier.T1_PROXY,
+            RunTier.T2_SWEEP,
+            RunTier.WEIGHT_META_TRAIN,
+        ]
+    )
+
+
 class RemoteSshHostConfig(_StrictModel):
     """Colab-style persistent notebook & training host accessed over Tailscale/OpenSSH."""
 
@@ -138,6 +163,7 @@ class ConnectorsConfig(_StrictModel):
     ephemeral_relay: EphemeralRelayConfig = Field(default_factory=EphemeralRelayConfig)
     colab: ColabConnectorConfig = Field(default_factory=ColabConnectorConfig)
     kaggle: KaggleConnectorConfig = Field(default_factory=KaggleConnectorConfig)
+    lightning: LightningConnectorConfig = Field(default_factory=LightningConnectorConfig)
     ssh_hosts: dict[str, RemoteSshHostConfig] = Field(default_factory=dict)
 
 

@@ -26,6 +26,11 @@ from reishi.api.schemas import (
 )
 from reishi.common.config import ReishiConfig
 from reishi.connectors.colab_cli import ColabCliError, ColabCliManager
+from reishi.connectors.lightning_cli import (
+    LightningCliError,
+    LightningCliManager,
+    parse_lightning_kernel_target,
+)
 from reishi.connectors.ssh_host import (
     RemoteSshHostError,
     RemoteSshHostManager,
@@ -218,6 +223,7 @@ class NotebookWorkbenchService:
         config_path: Path | None = None,
         colab_manager: ColabCliManager | None = None,
         ssh_host_manager: RemoteSshHostManager | None = None,
+        lightning_manager: LightningCliManager | None = None,
         on_telemetry_ingested: Callable[[], None] | None = None,
     ) -> None:
         self._db = db
@@ -226,6 +232,7 @@ class NotebookWorkbenchService:
         self._config_path = config_path.resolve() if config_path is not None else None
         self._colab_manager = colab_manager
         self._ssh_host_manager = ssh_host_manager
+        self._lightning_manager = lightning_manager
         self._on_telemetry_ingested = on_telemetry_ingested
         self._artifact_store: ArtifactStore = (
             artifact_store
@@ -383,7 +390,7 @@ class NotebookWorkbenchService:
         source: str | None = None,
         timeout_sec: float = 15.0,
     ) -> NotebookExecuteResult:
-        """Execute a code cell on a live Colab (`colab:<session>`), remote SSH (`ssh:<host>:<session>`), or local Python subprocess."""
+        """Execute a code cell on Colab (`colab:<session>`), SSH (`ssh:<host>:<session>`), Lightning (`lightning:<studio>`), or local Python."""
         canonical_id = _canonical_notebook_uuid(notebook_id)
         if canonical_id is None:
             raise NotebookNotFoundError(f"Notebook '{notebook_id}' not found.")
@@ -481,6 +488,42 @@ class NotebookWorkbenchService:
                 ):
                     self._on_telemetry_ingested()
             except (RemoteSshHostError, ValueError) as exc:
+                stdout = ""
+                stderr = str(exc)
+                returncode = 1
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+        elif kernel_target.startswith("lightning:"):
+            studio_name = parse_lightning_kernel_target(kernel_target)
+            if studio_name is None:
+                raise NotebookValidationError(
+                    f"Lightning Studio notebook '{notebook_id}' has an invalid kernel_target "
+                    f"{kernel_target!r}; expected 'lightning:<studio_name>'."
+                )
+            if self._lightning_manager is None:
+                raise NotebookValidationError(
+                    "Lightning CLI manager is not configured for this notebook."
+                )
+            start = time.perf_counter()
+            try:
+                lk_res = self._lightning_manager.exec_kernel(
+                    studio_name,
+                    eff_source,
+                    timeout_sec=float(timeout_sec),
+                    notebook_id=canonical_id,
+                    append_to_notebook=False,
+                    run_id=linked_run_id,
+                )
+                stdout = lk_res.stdout
+                stderr = lk_res.stderr
+                returncode = lk_res.returncode
+                elapsed_ms = lk_res.elapsed_ms
+                image_png_base64 = lk_res.image_png_base64
+                if (
+                    (lk_res.ingested_steps > 0 or lk_res.ingested_evals > 0)
+                    and self._on_telemetry_ingested is not None
+                ):
+                    self._on_telemetry_ingested()
+            except (LightningCliError, ValueError) as exc:
                 stdout = ""
                 stderr = str(exc)
                 returncode = 1

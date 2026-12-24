@@ -933,3 +933,117 @@ export interface RemoteStopSessionResponse {
   ok: boolean;
   detail: string;
 }
+
+export type LightningOAuthFlowState = 'idle' | 'pending_consent' | 'authenticated' | 'error';
+export type LightningAuthSource = 'keychain' | 'api_key' | 'file' | 'none';
+
+export interface LightningAuthStatus {
+  cli_installed: boolean;
+  cli_path: string | null;
+  cli_version: string | null;
+  authenticated: boolean;
+  auth_source: LightningAuthSource | string;
+  username: string | null;
+  email: string | null;
+  user_id: string | null;
+  teamspace: string | null;
+  keychain_backed: boolean;
+  expires_at: string | null;
+  oauth_flow_state: LightningOAuthFlowState;
+  oauth_auth_url: string | null;
+  detail: string;
+}
+
+export interface LightningOAuthStartResult {
+  started: boolean;
+  already_authenticated: boolean;
+  auth_url: string | null;
+  username: string | null;
+  email: string | null;
+  state: 'pending_consent' | 'authenticated' | 'error';
+  detail: string;
+}
+
+export interface LightningStudioItem {
+  studio_name: string;
+  studio_id?: string | null;
+  teamspace?: string | null;
+  machine: string;
+  interruptible?: boolean;
+  status: string;
+  public_ip?: string | null;
+  ssh_host_alias?: string | null;
+  ssh_command?: string | null;
+  studio_url?: string | null;
+  notebook_id?: string | null;
+  linked_experiment_id?: string | null;
+  linked_run_id?: string | null;
+  bootstrap_ok?: boolean | null;
+  raw_status?: string;
+}
+
+export interface LightningStudioListResponse {
+  cli_installed: boolean;
+  authenticated: boolean;
+  username: string | null;
+  email: string | null;
+  teamspace: string | null;
+  studios: LightningStudioItem[];
+}
+
+export interface StartLightningStudioRequest {
+  studio_name: string;
+  machine?: string;
+  teamspace?: string | null;
+  interruptible?: boolean;
+  experiment_id?: string | null;
+  run_id?: string | null;
+  configure_ssh?: boolean;
+  bootstrap_export_cell?: boolean;
+  create_notebook?: boolean;
+}
+
+export interface SwitchLightningMachineRequest {
+  machine: string;
+  interruptible?: boolean | null;
+}
+
+export interface ExecLightningStudioRequest {
+  mode?: 'kernel_exec' | 'studio_run' | 'ssh_exec' | 'kernel' | 'ssh';
+  code_or_command: string;
+  notebook_id?: string | null;
+  run_id?: string | null;
+  eval_suite_id?: string | null;
+  timeout_sec?: number;
+  ingest_logs?: boolean | null;
+  append_to_notebook?: boolean;
+  capture_image?: boolean;
+}
+
+export interface LightningExecResponse {
+  studio_name: string;
+  mode: string;
+  source: string;
+  stdout: string;
+  stderr: string;
+  returncode: number;
+  elapsed_ms: number;
+  image_png_base64?: string | null;
+  ingested_steps: number;
+  ingested_evals: number;
+  ingested_incidents: number;
+  notebook_id?: string | null;
+  cell_index?: number | null;
+}
+
+export interface StopLightningStudioRequest {
+  restart_only?: boolean;
+  remove_ssh_config?: boolean;
+}
+
+export interface LightningStopStudioResponse {
+  studio_name: string;
+  action: string;
+  ok: boolean;
+  detail: string;
+}

@@ -79,6 +79,8 @@ _OBSERVE_TOOLS: frozenset[str] = frozenset(
         "colab_list_sessions",
         "remote_host_probe",
         "remote_host_list_sessions",
+        "lightning_auth_status",
+        "lightning_list_studios",
     }
 )
 _ARCHIVE_TOOLS: frozenset[str] = frozenset(
@@ -125,6 +127,12 @@ _EXECUTION_TOOLS: frozenset[str] = frozenset(
         "remote_host_ssh_exec",
         "remote_host_sync_files",
         "remote_host_stop_session",
+        "lightning_start_studio",
+        "lightning_switch_machine",
+        "lightning_run_cell",
+        "lightning_exec",
+        "lightning_sync_files",
+        "lightning_stop_studio",
     }
 )
 _SWEEP_TOOLS: frozenset[str] = frozenset({"plan_sweep", "list_sweeps", "advance_sweep"})

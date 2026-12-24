@@ -79,6 +79,19 @@ allowed_tiers = ["T0_probe", "opt_lr_sweep", "weight_meta_train"]
 default_weekly_gpu_quota_hours = 30.0
 checkpoint_interval_sec = 600
 
+[connectors.lightning]
+enabled = true
+cli_binary = "lightning" # official CLI: curl -LsSf https://lightning.ai/cli/install.sh | sh
+default_teamspace = "" # optional "owner/teamspace" slug; defaults to CLI active teamspace
+default_machine = "T4" # CPU | T4 | L4 | L40S | A100 | H100 | H200 | B200 | RTXP_6000 (and _X_2/_X_4/_X_8)
+default_interruptible = false # true for cheaper spot/interruptible Studios
+use_keychain = true # `lightning login` stores OAuth session in OS keychain
+auto_configure_ssh = true # manage Host reishi-lightning-<studio> in ~/.ssh/config via `lightning ssh generate`
+auto_ingest_logs = true # tee Studio kernel & shell output through UniversalAutoIngester
+ssh_config_path = "~/.ssh/config"
+api_key_env = "LIGHTNING_API_KEY" # optional service-account key fallback for headless/CI
+allowed_tiers = ["T0_kernel_bench", "T0_probe", "opt_lr_sweep", "T1_proxy", "T2_sweep", "weight_meta_train"]
+
 # ---------------------------------------------------------------------------
 # Tailscale / OpenSSH Colab-Style Remote Notebook & Accelerator Hosts
 # Uncomment and customize to drive remote devboxes, GPU workstations, or

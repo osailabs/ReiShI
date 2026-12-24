@@ -22,6 +22,7 @@ import type {
   DatasetExportFormat,
   DatasetExportSummaryResponse,
   ExecColabSessionRequest,
+  ExecLightningStudioRequest,
   ExecRemoteSessionRequest,
   ExperimentItem,
   ExperimentsResponse,
@@ -33,6 +34,12 @@ import type {
   IdeaItem,
   IncidentItem,
   IncidentsResponse,
+  LightningAuthStatus,
+  LightningExecResponse,
+  LightningOAuthStartResult,
+  LightningStopStudioResponse,
+  LightningStudioItem,
+  LightningStudioListResponse,
   MonorepoViewResponse,
   NotebookDetail,
   NotebookExecuteResult,
@@ -55,9 +62,12 @@ import type {
   SealedAuditAlertsResponse,
   SealedAuditResultsResponse,
   StartColabSessionRequest,
+  StartLightningStudioRequest,
   StartRemoteSessionRequest,
   StopColabSessionRequest,
+  StopLightningStudioRequest,
   StopRemoteSessionRequest,
+  SwitchLightningMachineRequest,
 } from './types';
 
 export class ApiError extends Error {
@@ -276,6 +286,51 @@ export const reishiApi = {
   stopColabSession: (sessionName: string, body: StopColabSessionRequest = {}) =>
     requestJson<ColabStopSessionResponse>(
       `/api/colab/sessions/${encodeURIComponent(sessionName)}/stop`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  getLightningAuthStatus: () => requestJson<LightningAuthStatus>('/api/lightning/auth/status'),
+
+  startLightningOAuth: () =>
+    requestJson<LightningOAuthStartResult>('/api/lightning/auth/oauth/start', {
+      method: 'POST',
+    }),
+
+  getLightningStudios: (teamspace?: string) =>
+    requestJson<LightningStudioListResponse>(
+      `/api/lightning/studios${buildQuery({ teamspace })}`,
+    ),
+
+  startLightningStudio: (body: StartLightningStudioRequest) =>
+    requestJson<LightningStudioItem>('/api/lightning/studios', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  switchLightningMachine: (studioName: string, body: SwitchLightningMachineRequest) =>
+    requestJson<LightningStudioItem>(
+      `/api/lightning/studios/${encodeURIComponent(studioName)}/switch-machine`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  execLightningStudio: (studioName: string, body: ExecLightningStudioRequest) =>
+    requestJson<LightningExecResponse>(
+      `/api/lightning/studios/${encodeURIComponent(studioName)}/exec`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  stopLightningStudio: (studioName: string, body: StopLightningStudioRequest = {}) =>
+    requestJson<LightningStopStudioResponse>(
+      `/api/lightning/studios/${encodeURIComponent(studioName)}/stop`,
       {
         method: 'POST',
         body: JSON.stringify(body),

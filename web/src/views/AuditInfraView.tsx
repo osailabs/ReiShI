@@ -12,6 +12,7 @@ import {
   Server,
   ShieldCheck,
   Terminal,
+  Zap,
 } from 'lucide-react';
 import { ApiError, reishiApi } from '../api/client';
 import type {
@@ -19,6 +20,7 @@ import type {
   ColabAuthStatus,
   ConnectorsResponse,
   DivergenceAlertItem,
+  LightningAuthStatus,
   ProvidersResponse,
   RelayBootstrapResponse,
   RemoteHostListResponse,
@@ -84,6 +86,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   const [providers, setProviders] = useState<ProvidersResponse | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [colabAuth, setColabAuth] = useState<ColabAuthStatus | null>(null);
+  const [lightningAuth, setLightningAuth] = useState<LightningAuthStatus | null>(null);
   const [remoteHostsData, setRemoteHostsData] = useState<RemoteHostListResponse | null>(null);
   const [probingHostId, setProbingHostId] = useState<string | null>(null);
   const [probeResults, setProbeResults] = useState<Record<string, RemoteHostProbeResponse>>({});
@@ -92,6 +95,10 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   const [colabOAuthPolling, setColabOAuthPolling] = useState(false);
   const [colabOAuthUrl, setColabOAuthUrl] = useState<string | null>(null);
   const [colabOAuthError, setColabOAuthError] = useState<string | null>(null);
+  const [lightningOAuthStarting, setLightningOAuthStarting] = useState(false);
+  const [lightningOAuthPolling, setLightningOAuthPolling] = useState(false);
+  const [lightningOAuthUrl, setLightningOAuthUrl] = useState<string | null>(null);
+  const [lightningOAuthError, setLightningOAuthError] = useState<string | null>(null);
   const [infraLoading, setInfraLoading] = useState(true);
   const [infraError, setInfraError] = useState<string | null>(null);
 
@@ -132,17 +139,19 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
     setInfraLoading(true);
     setInfraError(null);
     try {
-      const [connRes, provRes, authRes, colabRes, remoteHostsRes] = await Promise.all([
+      const [connRes, provRes, authRes, colabRes, lightningRes, remoteHostsRes] = await Promise.all([
         reishiApi.getConnectors(),
         reishiApi.getProviders(),
         reishiApi.getAuthStatus().catch(() => null),
         reishiApi.getColabAuthStatus().catch(() => null),
+        reishiApi.getLightningAuthStatus().catch(() => null),
         reishiApi.getRemoteHosts().catch(() => null),
       ]);
       setConnectors(connRes);
       setProviders(provRes);
       setAuthStatus(authRes);
       setColabAuth(colabRes);
+      setLightningAuth(lightningRes);
       setRemoteHostsData(remoteHostsRes);
       if (colabRes?.authenticated) {
         setColabOAuthPolling(false);
@@ -153,6 +162,16 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
           setColabOAuthUrl(colabRes.oauth_auth_url);
         }
         setColabOAuthPolling(true);
+      }
+      if (lightningRes?.authenticated) {
+        setLightningOAuthPolling(false);
+        setLightningOAuthUrl(null);
+        setLightningOAuthError(null);
+      } else if (lightningRes?.oauth_flow_state === 'pending_consent') {
+        if (lightningRes.oauth_auth_url) {
+          setLightningOAuthUrl(lightningRes.oauth_auth_url);
+        }
+        setLightningOAuthPolling(true);
       }
     } catch (err) {
       setInfraError(err instanceof Error ? err.message : String(err));
@@ -262,6 +281,90 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       window.clearInterval(timer);
     };
   }, [colabOAuthPolling]);
+
+  const handleStartLightningOAuth = async () => {
+    setLightningOAuthStarting(true);
+    setLightningOAuthError(null);
+    try {
+      const res = await reishiApi.startLightningOAuth();
+      if (res.already_authenticated || res.state === 'authenticated') {
+        setLightningOAuthPolling(false);
+        setLightningOAuthUrl(null);
+        const refreshed = await reishiApi.getLightningAuthStatus().catch(() => null);
+        if (refreshed) {
+          setLightningAuth(refreshed);
+        } else {
+          setLightningAuth((prev) => ({
+            cli_installed: prev?.cli_installed ?? true,
+            cli_path: prev?.cli_path ?? null,
+            cli_version: prev?.cli_version ?? null,
+            authenticated: true,
+            auth_source: prev?.auth_source ?? 'keychain',
+            username: res.username ?? prev?.username ?? null,
+            email: res.email ?? prev?.email ?? null,
+            user_id: prev?.user_id ?? null,
+            teamspace: prev?.teamspace ?? null,
+            keychain_backed: prev?.keychain_backed ?? true,
+            expires_at: prev?.expires_at ?? null,
+            oauth_flow_state: 'authenticated',
+            oauth_auth_url: null,
+            detail: res.detail,
+          }));
+        }
+      } else if (res.state === 'pending_consent') {
+        setLightningOAuthUrl(res.auth_url);
+        setLightningOAuthPolling(true);
+      } else {
+        setLightningOAuthPolling(false);
+        setLightningOAuthError(res.detail || 'Failed to start Lightning.ai OAuth flow.');
+      }
+    } catch (err) {
+      setLightningOAuthPolling(false);
+      setLightningOAuthError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLightningOAuthStarting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!lightningOAuthPolling) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const status = await reishiApi.getLightningAuthStatus();
+        if (cancelled) return;
+        setLightningAuth(status);
+        if (status.oauth_auth_url) {
+          setLightningOAuthUrl(status.oauth_auth_url);
+        }
+        if (status.authenticated || status.oauth_flow_state === 'authenticated') {
+          setLightningOAuthPolling(false);
+          setLightningOAuthUrl(null);
+          setLightningOAuthError(null);
+        } else if (status.oauth_flow_state === 'error') {
+          setLightningOAuthPolling(false);
+          setLightningOAuthError(status.detail || 'Lightning.ai OAuth flow failed.');
+        }
+      } catch {
+        // Keep polling gracefully on transient errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollOnce();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [lightningOAuthPolling]);
 
   const handleMintWorkerLease = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -511,7 +614,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       {infraError && <ErrorBanner message={infraError} onRetry={fetchInfra} />}
 
       {/* Zero-Export OAuth & Credential Discovery */}
-      {(authStatus || colabAuth) && (
+      {(authStatus || colabAuth || lightningAuth) && (
         <div className="telemetry-panel p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -521,7 +624,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
                   Authentication &amp; OAuth Credential Discovery
                 </h2>
                 <p className="text-[11px] text-slate-400">
-                  Auto-discovers GitHub CLI OAuth (`gh`), Hugging Face CLI tokens, Google Colab OS keychain OAuth, and local 0600 secrets (values never leave the host).
+                  Auto-discovers GitHub CLI OAuth (`gh`), Hugging Face CLI tokens, Google Colab &amp; Lightning.ai OS keychain OAuth, and local 0600 secrets (values never leave the host).
                 </p>
               </div>
             </div>
@@ -639,6 +742,150 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
 
             {colabOAuthError && (
               <div className="mt-2 font-mono text-[11px] text-rose-300">{colabOAuthError}</div>
+            )}
+          </div>
+
+          {/* Lightning.ai OAuth (OS Keychain) Card */}
+          <div
+            data-testid="lightning-oauth-card"
+            className="mt-3 rounded-lg border border-white/[0.08] bg-[#040507] p-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <Zap className="h-4 w-4 shrink-0 text-amber-400" />
+                <span className="truncate font-mono font-semibold text-slate-100">
+                  Lightning.ai OAuth (OS Keychain)
+                </span>
+                {lightningAuth?.authenticated ? (
+                  <Badge tone="emerald" className="max-w-full overflow-hidden">
+                    <span
+                      className="truncate"
+                      title={`Connected: ${lightningAuth.email ?? lightningAuth.username ?? 'Lightning account'}${
+                        lightningAuth.auth_source === 'api_key'
+                          ? ' (API Key)'
+                          : lightningAuth.keychain_backed ||
+                              lightningAuth.auth_source === 'keychain'
+                            ? ' (OS keychain)'
+                            : ''
+                      }`}
+                    >
+                      ✓ Connected:{' '}
+                      {lightningAuth.email ?? lightningAuth.username ?? 'Lightning account'}
+                      {lightningAuth.auth_source === 'api_key'
+                        ? ' (API Key)'
+                        : lightningAuth.keychain_backed ||
+                            lightningAuth.auth_source === 'keychain'
+                          ? ' (OS keychain)'
+                          : ''}
+                    </span>
+                  </Badge>
+                ) : lightningOAuthPolling ||
+                  lightningAuth?.oauth_flow_state === 'pending_consent' ? (
+                  <Badge tone="cyan" className="max-w-full overflow-hidden">
+                    <span className="truncate">Pending OAuth consent…</span>
+                  </Badge>
+                ) : lightningAuth && !lightningAuth.cli_installed ? (
+                  <Badge tone="amber" className="max-w-full overflow-hidden">
+                    <span className="truncate">CLI missing</span>
+                  </Badge>
+                ) : lightningAuth ? (
+                  <Badge tone="slate" className="max-w-full overflow-hidden">
+                    <span className="truncate">Not connected</span>
+                  </Badge>
+                ) : (
+                  <Badge tone="slate" className="max-w-full overflow-hidden">
+                    <span className="truncate">Status unavailable</span>
+                  </Badge>
+                )}
+                {lightningAuth?.teamspace && (
+                  <Badge tone="violet" className="max-w-full overflow-hidden">
+                    <span className="truncate" title={`teamspace: ${lightningAuth.teamspace}`}>
+                      teamspace: {lightningAuth.teamspace}
+                    </span>
+                  </Badge>
+                )}
+                {lightningAuth?.cli_version && (
+                  <span
+                    title={`lightning ${lightningAuth.cli_version}`}
+                    className="inline-flex min-w-0 max-w-full items-center truncate rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 font-mono text-[10.5px] text-slate-400"
+                  >
+                    <span className="truncate">v{lightningAuth.cli_version}</span>
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleStartLightningOAuth()}
+                disabled={
+                  lightningOAuthStarting ||
+                  (lightningAuth !== null && !lightningAuth.cli_installed)
+                }
+                className="telemetry-btn-subtle shrink-0"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                {lightningOAuthStarting
+                  ? 'Starting OAuth…'
+                  : lightningOAuthPolling
+                    ? 'Waiting for OAuth…'
+                    : lightningAuth?.authenticated
+                      ? 'Reconnect Lightning.ai (OAuth)'
+                      : 'Connect Lightning.ai (OAuth)'}
+              </button>
+            </div>
+
+            {lightningAuth?.detail && (
+              <div
+                className="mt-1.5 min-w-0 truncate font-mono text-[10.5px] text-slate-400"
+                title={lightningAuth.detail}
+              >
+                {lightningAuth.detail}
+              </div>
+            )}
+
+            {lightningAuth && !lightningAuth.cli_installed && (
+              <div
+                data-testid="audit-lightning-install-hint"
+                className="mt-2.5 flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-amber-400/25 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-200"
+              >
+                <span className="shrink-0 font-medium">Install Lightning CLI:</span>
+                <code className="min-w-0 truncate rounded bg-black/50 px-2 py-0.5 font-mono text-[10.5px] text-amber-100">
+                  curl -LsSf https://lightning.ai/cli/install.sh | sh
+                </code>
+              </div>
+            )}
+
+            {(lightningOAuthUrl || lightningAuth?.oauth_auth_url) &&
+              !lightningAuth?.authenticated && (
+                <div
+                  data-testid="audit-lightning-oauth-consent"
+                  className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/[0.07] px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] font-medium text-amber-200">
+                      Authorize Lightning.ai CLI in your browser — credentials save directly to OS keychain:
+                    </div>
+                    <a
+                      href={lightningOAuthUrl ?? lightningAuth?.oauth_auth_url ?? '#'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-0.5 inline-flex max-w-full items-center gap-1 break-all font-mono text-[11px] text-amber-300 underline decoration-amber-400/40 hover:text-white"
+                    >
+                      {lightningOAuthUrl ?? lightningAuth?.oauth_auth_url}
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                    </a>
+                  </div>
+                  {lightningOAuthPolling && <Badge tone="cyan">Polling OS keychain…</Badge>}
+                </div>
+              )}
+
+            {lightningOAuthError && (
+              <div
+                className="mt-2 min-w-0 truncate font-mono text-[11px] text-rose-300"
+                title={lightningOAuthError}
+              >
+                {lightningOAuthError}
+              </div>
             )}
           </div>
         </div>

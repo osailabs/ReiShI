@@ -86,6 +86,16 @@ from reishi.api.schemas import (
     IncidentMatchRequest,
     IncidentMatchResponse,
     IncidentResolveRequest,
+    LightningAuthStatusResponse,
+    LightningExecRequest,
+    LightningExecResponse,
+    LightningOAuthStartResponse,
+    LightningStopRequest,
+    LightningStopResponse,
+    LightningStudioItem,
+    LightningStudioListResponse,
+    LightningStudioStartRequest,
+    LightningSwitchMachineRequest,
     LocalHostStats,
     MetaEfficiencyItem,
     MonorepoPointItem,
@@ -147,6 +157,7 @@ from reishi.connectors.auto_ingest import (
     UniversalAutoIngester,
 )
 from reishi.connectors.colab_cli import ColabCliError, ColabCliManager
+from reishi.connectors.lightning_cli import LightningCliError, LightningCliManager
 from reishi.connectors.ssh_host import RemoteSshHostError, RemoteSshHostManager
 from reishi.corpus.dataset_export import (
     DatasetExportOptions,
@@ -476,6 +487,7 @@ def create_app(
     trusted_proxy_hosts: frozenset[str] = frozenset({"127.0.0.1", "::1"}),
     colab_manager: ColabCliManager | None = None,
     ssh_host_manager: RemoteSshHostManager | None = None,
+    lightning_manager: LightningCliManager | None = None,
 ) -> FastAPI:
     """Build and configure the Layer 3 FastAPI backend for ReiShI."""
     db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=base_dir)
@@ -520,6 +532,16 @@ def create_app(
             artifact_store=artifact_store,
         )
     )
+    lightning_mgr = (
+        lightning_manager
+        if lightning_manager is not None
+        else LightningCliManager(
+            cfg,
+            base_dir=base_dir,
+            db=db,
+            artifact_store=artifact_store,
+        )
+    )
 
     def _invalidate_and_refresh_reader() -> None:
         with reader_lock:
@@ -533,6 +555,7 @@ def create_app(
         base_dir=base_dir,
         colab_manager=colab_mgr,
         ssh_host_manager=ssh_mgr,
+        lightning_manager=lightning_mgr,
         on_telemetry_ingested=_invalidate_and_refresh_reader,
     )
 
@@ -561,6 +584,7 @@ def create_app(
     app.state.notebooks = notebook_service
     app.state.colab_manager = colab_mgr
     app.state.ssh_host_manager = ssh_mgr
+    app.state.lightning_manager = lightning_mgr
 
     app.add_middleware(
         CORSMiddleware,
@@ -2620,6 +2644,183 @@ def create_app(
                 detail=str(exc),
             ) from exc
         except RemoteSshHostError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+    # -----------------------------------------------------------------------
+    # 16. Lightning.ai CLI OAuth & Studios Orchestration (/api/lightning/*)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/lightning/auth/status", response_model=LightningAuthStatusResponse)
+    def get_lightning_auth_status() -> LightningAuthStatusResponse:
+        st = lightning_mgr.get_auth_status()
+        return LightningAuthStatusResponse(**st.model_dump())
+
+    @app.post("/api/lightning/auth/oauth/start", response_model=LightningOAuthStartResponse)
+    def start_lightning_oauth() -> LightningOAuthStartResponse:
+        res = lightning_mgr.start_oauth_login()
+        return LightningOAuthStartResponse(**res.model_dump())
+
+    @app.get("/api/lightning/studios", response_model=LightningStudioListResponse)
+    def list_lightning_studios(
+        teamspace: Annotated[str | None, Query()] = None,
+    ) -> LightningStudioListResponse:
+        try:
+            data = lightning_mgr.list_studios(teamspace=teamspace)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        return LightningStudioListResponse(
+            cli_installed=bool(data["cli_installed"]),
+            authenticated=bool(data["authenticated"]),
+            username=data.get("username"),
+            email=data.get("email"),
+            teamspace=data.get("teamspace"),
+            studios=[LightningStudioItem(**item) for item in data.get("studios", [])],
+        )
+
+    @app.post(
+        "/api/lightning/studios",
+        response_model=LightningStudioItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def start_lightning_studio(payload: LightningStudioStartRequest) -> LightningStudioItem:
+        try:
+            info = lightning_mgr.start_studio(
+                payload.studio_name,
+                machine=payload.machine,
+                teamspace=payload.teamspace,
+                interruptible=payload.interruptible,
+                experiment_id=payload.experiment_id,
+                run_id=payload.run_id,
+                configure_ssh=payload.configure_ssh,
+                bootstrap_export_cell=payload.bootstrap_export_cell,
+                create_notebook=payload.create_notebook,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except LightningCliError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        return LightningStudioItem(**info.model_dump())
+
+    @app.post(
+        "/api/lightning/studios/{studio_name}/switch-machine",
+        response_model=LightningStudioItem,
+    )
+    def switch_lightning_studio_machine(
+        studio_name: str,
+        payload: LightningSwitchMachineRequest,
+    ) -> LightningStudioItem:
+        try:
+            info = lightning_mgr.switch_machine(
+                studio_name,
+                payload.machine,
+                interruptible=payload.interruptible,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except LightningCliError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        return LightningStudioItem(**info.model_dump())
+
+    @app.post(
+        "/api/lightning/studios/{studio_name}/exec",
+        response_model=LightningExecResponse,
+    )
+    def exec_lightning_studio(
+        studio_name: str,
+        payload: LightningExecRequest,
+    ) -> LightningExecResponse:
+        try:
+            if payload.mode == "shell":
+                result = lightning_mgr.exec_shell(
+                    studio_name,
+                    payload.code_or_command,
+                    timeout_sec=payload.timeout_sec,
+                    notebook_id=payload.notebook_id,
+                    append_to_notebook=payload.append_to_notebook,
+                    run_id=payload.run_id,
+                    eval_suite_id=payload.eval_suite_id,
+                    ingest_logs=payload.ingest_logs,
+                )
+            else:
+                result = lightning_mgr.exec_kernel(
+                    studio_name,
+                    payload.code_or_command,
+                    timeout_sec=payload.timeout_sec,
+                    capture_image=payload.capture_image,
+                    notebook_id=payload.notebook_id,
+                    append_to_notebook=payload.append_to_notebook,
+                    run_id=payload.run_id,
+                    eval_suite_id=payload.eval_suite_id,
+                    ingest_logs=payload.ingest_logs,
+                )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except LightningCliError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            _invalidate_and_refresh_reader()
+
+        return LightningExecResponse(**result.model_dump())
+
+    @app.post(
+        "/api/lightning/studios/{studio_name}/stop",
+        response_model=LightningStopResponse,
+    )
+    def stop_lightning_studio(
+        studio_name: str,
+        payload: LightningStopRequest | None = None,
+    ) -> LightningStopResponse:
+        opts = payload if payload is not None else LightningStopRequest()
+        try:
+            if opts.restart_only:
+                res = lightning_mgr.restart_kernel(studio_name)
+                return LightningStopResponse(
+                    studio_name=str(res.get("studio_name", studio_name)),
+                    action="restart_kernel",
+                    ok=bool(res.get("restarted", True)),
+                    detail=str(res.get("detail", "Kernel restarted.")),
+                )
+            res = lightning_mgr.stop_studio(
+                studio_name,
+                remove_ssh_config=opts.remove_ssh_config,
+            )
+            return LightningStopResponse(
+                studio_name=str(res.get("studio_name", studio_name)),
+                action="stop",
+                ok=bool(res.get("stopped", True)),
+                detail=str(res.get("detail", "Studio stopped.")),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except LightningCliError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=str(exc),

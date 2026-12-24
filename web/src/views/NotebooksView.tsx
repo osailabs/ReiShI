@@ -14,11 +14,14 @@ import {
   Server,
   Square,
   Terminal,
+  Zap,
 } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import type {
   ColabAuthStatus,
   ColabSessionItem,
+  LightningAuthStatus,
+  LightningStudioItem,
   NotebookCell,
   NotebookDetail,
   NotebookExecuteResult,
@@ -55,6 +58,35 @@ const COLAB_ACCELERATORS: readonly ColabAcceleratorOption[] = [
   'H100',
   'TPU v5e1',
   'TPU v6e1',
+] as const;
+
+type LightningMachineOption =
+  | 'CPU'
+  | 'T4'
+  | 'L4'
+  | 'L40S'
+  | 'A100'
+  | 'H100'
+  | 'H200'
+  | 'B200'
+  | 'RTXP_6000'
+  | 'L4_X_4'
+  | 'A100_X_4'
+  | 'H100_X_8';
+
+const LIGHTNING_MACHINES: readonly LightningMachineOption[] = [
+  'CPU',
+  'T4',
+  'L4',
+  'L40S',
+  'A100',
+  'H100',
+  'H200',
+  'B200',
+  'RTXP_6000',
+  'L4_X_4',
+  'A100_X_4',
+  'H100_X_8',
 ] as const;
 
 function parseAcceleratorSelection(value: ColabAcceleratorOption): {
@@ -136,6 +168,23 @@ function mergeRemoteSession(
   return next;
 }
 
+function mergeLightningStudio(
+  existing: LightningStudioItem[],
+  item: LightningStudioItem,
+): LightningStudioItem[] {
+  const idx = existing.findIndex((s) => s.studio_name === item.studio_name);
+  if (idx === -1) return [item, ...existing];
+  const next = [...existing];
+  next[idx] = { ...existing[idx], ...item };
+  return next;
+}
+
+function parseLightningKernelTarget(kernelTarget: string | undefined): string | null {
+  if (!kernelTarget || !kernelTarget.startsWith('lightning:')) return null;
+  const studioName = kernelTarget.slice('lightning:'.length).trim();
+  return studioName || null;
+}
+
 function parseSshKernelTarget(
   kernelTarget: string | undefined,
 ): { hostId: string; sessionName: string } | null {
@@ -205,6 +254,31 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const [launchingColab, setLaunchingColab] = useState(false);
   const [colabLaunchError, setColabLaunchError] = useState<string | null>(null);
 
+  // Lightning.ai Studios OAuth & Runtime state
+  const [lightningAuth, setLightningAuth] = useState<LightningAuthStatus | null>(null);
+  const [lightningStudios, setLightningStudios] = useState<LightningStudioItem[]>([]);
+  const [lightningOAuthStarting, setLightningOAuthStarting] = useState(false);
+  const [lightningOAuthPolling, setLightningOAuthPolling] = useState(false);
+  const [lightningOAuthUrl, setLightningOAuthUrl] = useState<string | null>(null);
+  const [lightningOAuthError, setLightningOAuthError] = useState<string | null>(null);
+
+  // Launch Lightning Studio inline panel
+  const [showLaunchLightning, setShowLaunchLightning] = useState(false);
+  const [lightningStudioName, setLightningStudioName] = useState('reishi-lightning-1');
+  const [lightningMachine, setLightningMachine] = useState<string>('L4');
+  const [lightningTeamspace, setLightningTeamspace] = useState('');
+  const [lightningInterruptible, setLightningInterruptible] = useState(false);
+  const [lightningConfigureSsh, setLightningConfigureSsh] = useState(true);
+  const [launchingLightning, setLaunchingLightning] = useState(false);
+  const [lightningLaunchError, setLightningLaunchError] = useState<string | null>(null);
+
+  // Active Lightning Studio strip actions
+  const [switchMachineTarget, setSwitchMachineTarget] = useState<string>('H100');
+  const [switchingLightningMachine, setSwitchingLightningMachine] = useState(false);
+  const [restartingLightningKernel, setRestartingLightningKernel] = useState(false);
+  const [stoppingLightningStudio, setStoppingLightningStudio] = useState(false);
+  const [lightningActionNotice, setLightningActionNotice] = useState<string | null>(null);
+
   // Tailscale SSH / Remote Accelerator Host state
   const [remoteHosts, setRemoteHosts] = useState<RemoteHostConfigItem[]>([]);
   const [remoteSessions, setRemoteSessions] = useState<RemoteSessionItem[]>([]);
@@ -270,21 +344,44 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
     }
   }, []);
 
+  const refreshLightningStudios = useCallback(async (ensureStudio?: LightningStudioItem) => {
+    const res = await reishiApi.getLightningStudios().catch(() => null);
+    if (res) {
+      const nextStudios = ensureStudio
+        ? mergeLightningStudio(res.studios, ensureStudio)
+        : res.studios;
+      setLightningStudios(nextStudios);
+    } else if (ensureStudio) {
+      setLightningStudios((prev) => mergeLightningStudio(prev, ensureStudio));
+    }
+  }, []);
+
   const fetchListAndGateway = useCallback(
     async (
       preferredNotebookId?: string,
       ensureSession?: ColabSessionItem,
       ensureRemoteSession?: RemoteSessionItem,
+      ensureLightningStudio?: LightningStudioItem,
     ) => {
       setLoading(true);
       setError(null);
       try {
-        const [nbRes, gwRes, colabAuthRes, colabSessRes, remoteHostsRes] = await Promise.all([
+        const [
+          nbRes,
+          gwRes,
+          colabAuthRes,
+          colabSessRes,
+          remoteHostsRes,
+          lightningAuthRes,
+          lightningStudiosRes,
+        ] = await Promise.all([
           reishiApi.getNotebooks(),
           reishiApi.getNotebookGatewayStatus().catch(() => null),
           reishiApi.getColabAuthStatus().catch(() => null),
           reishiApi.getColabSessions().catch(() => null),
           reishiApi.getRemoteHosts().catch(() => null),
+          reishiApi.getLightningAuthStatus().catch(() => null),
+          reishiApi.getLightningStudios().catch(() => null),
         ]);
         setNotebooks(nbRes.items);
         if (gwRes) setGateway(gwRes);
@@ -327,6 +424,28 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
         } else if (ensureRemoteSession) {
           setRemoteSessions((prev) => mergeRemoteSession(prev, ensureRemoteSession));
         }
+        if (lightningAuthRes) {
+          setLightningAuth(lightningAuthRes);
+          if (lightningAuthRes.authenticated) {
+            setLightningOAuthPolling(false);
+            setLightningOAuthUrl(null);
+            setLightningOAuthError(null);
+          } else if (lightningAuthRes.oauth_flow_state === 'pending_consent') {
+            if (lightningAuthRes.oauth_auth_url) {
+              setLightningOAuthUrl(lightningAuthRes.oauth_auth_url);
+            }
+            setLightningOAuthPolling(true);
+          }
+        }
+        if (lightningStudiosRes) {
+          setLightningStudios(
+            ensureLightningStudio
+              ? mergeLightningStudio(lightningStudiosRes.studios, ensureLightningStudio)
+              : lightningStudiosRes.studios,
+          );
+        } else if (ensureLightningStudio) {
+          setLightningStudios((prev) => mergeLightningStudio(prev, ensureLightningStudio));
+        }
         setSelectedId((prev) => {
           if (
             preferredNotebookId &&
@@ -356,6 +475,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
     setError(null);
     setColabActionNotice(null);
     setSshActionNotice(null);
+    setLightningActionNotice(null);
     dirtyCellsRef.current.clear();
     focusedCellRef.current = null;
     try {
@@ -364,7 +484,11 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       setCellSources(res.cells.map((c) => c.source));
       setCellResults({});
       setLiveFollow(
-        Boolean(res.kernel_target?.startsWith('colab:') || res.kernel_target?.startsWith('ssh:')),
+        Boolean(
+          res.kernel_target?.startsWith('colab:') ||
+            res.kernel_target?.startsWith('ssh:') ||
+            res.kernel_target?.startsWith('lightning:'),
+        ),
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -426,6 +550,48 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       window.clearInterval(timer);
     };
   }, [colabOAuthPolling, refreshColabSessions]);
+
+  // Poll Lightning.ai OAuth status until saved to OS keychain
+  useEffect(() => {
+    if (!lightningOAuthPolling) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const status = await reishiApi.getLightningAuthStatus();
+        if (cancelled) return;
+        setLightningAuth(status);
+        if (status.oauth_auth_url) {
+          setLightningOAuthUrl(status.oauth_auth_url);
+        }
+        if (status.authenticated || status.oauth_flow_state === 'authenticated') {
+          setLightningOAuthPolling(false);
+          setLightningOAuthUrl(null);
+          setLightningOAuthError(null);
+          void refreshLightningStudios();
+        } else if (status.oauth_flow_state === 'error') {
+          setLightningOAuthPolling(false);
+          setLightningOAuthError(status.detail || 'Lightning.ai OAuth flow failed.');
+        }
+      } catch {
+        // Keep polling gracefully on transient errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollOnce();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [lightningOAuthPolling, refreshLightningStudios]);
 
   // Live Follow polling (every 2.5s) — appends new agent cells & outputs while preserving unsaved user edits
   useEffect(() => {
@@ -704,6 +870,146 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
     }
   };
 
+  const handleStartLightningOAuth = async () => {
+    setLightningOAuthStarting(true);
+    setLightningOAuthError(null);
+    try {
+      const res = await reishiApi.startLightningOAuth();
+      if (res.already_authenticated || res.state === 'authenticated') {
+        setLightningOAuthPolling(false);
+        setLightningOAuthUrl(null);
+        const refreshed = await reishiApi.getLightningAuthStatus().catch(() => null);
+        if (refreshed) {
+          setLightningAuth(refreshed);
+        } else {
+          setLightningAuth((prev) => ({
+            cli_installed: prev?.cli_installed ?? true,
+            cli_path: prev?.cli_path ?? null,
+            cli_version: prev?.cli_version ?? null,
+            authenticated: true,
+            auth_source: prev?.auth_source ?? 'keychain',
+            username: res.username ?? prev?.username ?? null,
+            email: res.email ?? prev?.email ?? null,
+            user_id: prev?.user_id ?? null,
+            teamspace: prev?.teamspace ?? null,
+            keychain_backed: prev?.keychain_backed ?? true,
+            expires_at: prev?.expires_at ?? null,
+            oauth_flow_state: 'authenticated',
+            oauth_auth_url: null,
+            detail: res.detail,
+          }));
+        }
+        void refreshLightningStudios();
+      } else if (res.state === 'pending_consent') {
+        setLightningOAuthUrl(res.auth_url);
+        setLightningOAuthPolling(true);
+      } else {
+        setLightningOAuthPolling(false);
+        setLightningOAuthError(res.detail || 'Failed to start Lightning.ai OAuth flow.');
+      }
+    } catch (err) {
+      setLightningOAuthPolling(false);
+      setLightningOAuthError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLightningOAuthStarting(false);
+    }
+  };
+
+  const handleLaunchLightningStudio = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedName = lightningStudioName.trim();
+    if (!cleanedName) return;
+    setLaunchingLightning(true);
+    setLightningLaunchError(null);
+    setError(null);
+    try {
+      const cleanedTeamspace = lightningTeamspace.trim();
+      const created = await reishiApi.startLightningStudio({
+        studio_name: cleanedName,
+        machine: lightningMachine,
+        teamspace: cleanedTeamspace || null,
+        interruptible: lightningInterruptible,
+        configure_ssh: lightningConfigureSsh,
+        bootstrap_export_cell: true,
+        create_notebook: true,
+      });
+      setShowLaunchLightning(false);
+      const targetNotebookId = created.notebook_id ?? undefined;
+      await fetchListAndGateway(targetNotebookId, undefined, undefined, created);
+      if (targetNotebookId) {
+        if (targetNotebookId === selectedId) {
+          await fetchDetail(targetNotebookId);
+        } else {
+          setSelectedId(targetNotebookId);
+        }
+        setLiveFollow(true);
+      }
+    } catch (err) {
+      setLightningLaunchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLaunchingLightning(false);
+    }
+  };
+
+  const handleSwitchLightningMachine = async (studioName: string) => {
+    if (!switchMachineTarget) return;
+    setSwitchingLightningMachine(true);
+    setLightningActionNotice(null);
+    setError(null);
+    try {
+      const updated = await reishiApi.switchLightningMachine(studioName, {
+        machine: switchMachineTarget,
+      });
+      setLightningStudios((prev) => mergeLightningStudio(prev, updated));
+      setLightningActionNotice(
+        `Switched ${studioName} to ${updated.machine}${updated.interruptible ? ' (Spot)' : ''}.`,
+      );
+      await refreshLightningStudios(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingLightningMachine(false);
+    }
+  };
+
+  const handleRestartLightningKernel = async (studioName: string) => {
+    setRestartingLightningKernel(true);
+    setLightningActionNotice(null);
+    setError(null);
+    try {
+      const res = await reishiApi.stopLightningStudio(studioName, {
+        restart_only: true,
+        remove_ssh_config: false,
+      });
+      setLightningActionNotice(res.detail || `Kernel restarted for ${studioName}.`);
+      await refreshLightningStudios();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRestartingLightningKernel(false);
+    }
+  };
+
+  const handleStopLightningStudio = async (studioName: string) => {
+    setStoppingLightningStudio(true);
+    setLightningActionNotice(null);
+    setError(null);
+    try {
+      const res = await reishiApi.stopLightningStudio(studioName, {
+        restart_only: false,
+        remove_ssh_config: true,
+      });
+      setLiveFollow(false);
+      setLightningActionNotice(res.detail || `Studio ${studioName} stopped.`);
+      setLightningStudios((prev) => prev.filter((s) => s.studio_name !== studioName));
+      await refreshLightningStudios();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStoppingLightningStudio(false);
+    }
+  };
+
   const handleCreateNotebook = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
@@ -813,6 +1119,34 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const effectiveOAuthUrl = colabOAuthUrl ?? colabAuth?.oauth_auth_url ?? null;
   const colabUsageSummary = colabAuth?.usage_summary ?? colabSessionsUsage ?? null;
 
+  const activeLightningStudioName = parseLightningKernelTarget(detail?.kernel_target);
+  const activeLightningStudio = activeLightningStudioName
+    ? lightningStudios.find(
+        (s) =>
+          s.studio_name === activeLightningStudioName ||
+          (detail?.notebook_id && s.notebook_id === detail.notebook_id),
+      ) ?? null
+    : null;
+  const activeLightningSshCommand = activeLightningStudioName
+    ? activeLightningStudio?.ssh_command ||
+      `ssh ${activeLightningStudio?.ssh_host_alias || `reishi-lightning-${activeLightningStudioName}`}`
+    : null;
+  const effectiveLightningOAuthUrl =
+    lightningOAuthUrl ?? lightningAuth?.oauth_auth_url ?? null;
+  const switchMachineOptions: readonly string[] =
+    activeLightningStudio?.machine &&
+    !(LIGHTNING_MACHINES as readonly string[]).includes(activeLightningStudio.machine)
+      ? [activeLightningStudio.machine, ...LIGHTNING_MACHINES]
+      : LIGHTNING_MACHINES;
+
+  useEffect(() => {
+    if (activeLightningStudio?.machine) {
+      setSwitchMachineTarget(activeLightningStudio.machine);
+    } else if (activeLightningStudioName) {
+      setSwitchMachineTarget('L4');
+    }
+  }, [activeLightningStudioName, activeLightningStudio?.machine]);
+
   return (
     <div className="space-y-5">
       {/* Top Gateway & Google Colab Runtime / OAuth Bar */}
@@ -859,8 +1193,22 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
             <button
               type="button"
               onClick={() => {
+                setShowLaunchLightning((v) => !v);
+                setShowLaunchColab(false);
+                setShowLaunchSsh(false);
+                setShowCreate(false);
+              }}
+              className="telemetry-btn-subtle"
+            >
+              <Zap className="h-3.5 w-3.5 text-amber-400" />
+              Launch Lightning Studio
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setShowLaunchSsh((v) => !v);
                 setShowLaunchColab(false);
+                setShowLaunchLightning(false);
                 setShowCreate(false);
               }}
               className="telemetry-btn-subtle"
@@ -873,6 +1221,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
               onClick={() => {
                 setShowLaunchColab((v) => !v);
                 setShowLaunchSsh(false);
+                setShowLaunchLightning(false);
                 setShowCreate(false);
               }}
               className="telemetry-btn-subtle"
@@ -886,6 +1235,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                 setShowCreate((v) => !v);
                 setShowLaunchColab(false);
                 setShowLaunchSsh(false);
+                setShowLaunchLightning(false);
               }}
               className="telemetry-btn-primary"
             >
@@ -976,6 +1326,243 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
           <div className="mt-2 font-mono text-[11px] text-rose-300">{colabOAuthError}</div>
         )}
       </div>
+
+      {/* Inline Launch Lightning.ai Studio Panel */}
+      {showLaunchLightning && (
+        <form
+          onSubmit={handleLaunchLightningStudio}
+          data-testid="launch-lightning-panel"
+          className="telemetry-panel space-y-3 border-amber-400/25 p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <Zap className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <h3 className="truncate text-xs font-semibold text-white">
+                  Launch Lightning.ai Studio
+                </h3>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Provisions a Lightning Studio CPU/GPU machine, configures OpenSSH access, bootstraps the ReiShI telemetry export cell, and opens a Live Follow notebook.
+              </p>
+            </div>
+            {lightningAuth?.authenticated ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <Badge tone="emerald" className="max-w-full overflow-hidden">
+                  <span className="truncate">
+                    ✓ Connected:{' '}
+                    {lightningAuth.email ?? lightningAuth.username ?? 'Lightning account'}
+                    {lightningAuth.auth_source === 'api_key'
+                      ? ' (API Key)'
+                      : lightningAuth.keychain_backed ||
+                          lightningAuth.auth_source === 'keychain'
+                        ? ' (OS keychain)'
+                        : ''}
+                  </span>
+                </Badge>
+                {lightningStudios.length > 0 && (
+                  <Badge tone="amber">
+                    {lightningStudios.length} active studio
+                    {lightningStudios.length === 1 ? '' : 's'}
+                  </Badge>
+                )}
+              </div>
+            ) : lightningAuth && !lightningAuth.cli_installed ? (
+              <Badge tone="amber">CLI missing</Badge>
+            ) : (
+              <Badge tone="amber">OAuth recommended before launch</Badge>
+            )}
+          </div>
+
+          {!lightningAuth?.authenticated && (
+            <div
+              data-testid="launch-lightning-auth-banner"
+              className="space-y-2 rounded-lg border border-white/[0.08] bg-[#040507] p-3 text-xs"
+            >
+              {lightningAuth && !lightningAuth.cli_installed ? (
+                <div className="space-y-1.5">
+                  <div className="font-medium text-amber-200">
+                    Lightning.ai CLI is not installed on this host
+                  </div>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11px] text-slate-300">
+                    <span>Install with:</span>
+                    <code className="min-w-0 truncate rounded bg-white/[0.06] px-2 py-0.5 font-mono text-[10.5px] text-amber-200">
+                      curl -LsSf https://lightning.ai/cli/install.sh | sh
+                    </code>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] font-medium text-slate-200">
+                      Connect your Lightning.ai account via one-click browser OAuth (saved to OS keychain):
+                    </div>
+                    {lightningAuth?.detail && (
+                      <div
+                        className="mt-0.5 truncate font-mono text-[10.5px] text-slate-400"
+                        title={lightningAuth.detail}
+                      >
+                        {lightningAuth.detail}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartLightningOAuth()}
+                    disabled={lightningOAuthStarting}
+                    className="telemetry-btn-secondary shrink-0"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 text-amber-400" />
+                    {lightningOAuthStarting
+                      ? 'Starting OAuth…'
+                      : lightningOAuthPolling
+                        ? 'Waiting for OAuth…'
+                        : 'Connect Lightning.ai (OAuth)'}
+                  </button>
+                </div>
+              )}
+
+              {effectiveLightningOAuthUrl && !lightningAuth?.authenticated && (
+                <div
+                  data-testid="lightning-oauth-consent-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/[0.07] px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] font-medium text-amber-200">
+                      Complete Lightning.ai OAuth consent in your browser:
+                    </div>
+                    <a
+                      href={effectiveLightningOAuthUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-0.5 inline-flex max-w-full items-center gap-1 break-all font-mono text-[11px] text-amber-300 underline decoration-amber-400/40 hover:text-white"
+                    >
+                      {effectiveLightningOAuthUrl}
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                    </a>
+                  </div>
+                  {lightningOAuthPolling && <Badge tone="cyan">Polling OS keychain…</Badge>}
+                </div>
+              )}
+
+              {lightningOAuthError && (
+                <div className="font-mono text-[11px] text-rose-300">{lightningOAuthError}</div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="min-w-[190px] flex-1">
+              <label
+                htmlFor="lightning-studio-name"
+                className="mb-1 block font-mono text-[10px] uppercase text-slate-400"
+              >
+                Studio Name
+              </label>
+              <input
+                id="lightning-studio-name"
+                type="text"
+                required
+                value={lightningStudioName}
+                onChange={(e) => setLightningStudioName(e.target.value)}
+                placeholder="reishi-lightning-1"
+                className="telemetry-input w-full font-mono text-xs"
+              />
+            </div>
+
+            <div className="min-w-[150px]">
+              <label
+                htmlFor="lightning-machine"
+                className="mb-1 block font-mono text-[10px] uppercase text-slate-400"
+              >
+                Machine
+              </label>
+              <select
+                id="lightning-machine"
+                value={lightningMachine}
+                onChange={(e) => setLightningMachine(e.target.value)}
+                className="telemetry-input w-full font-mono text-xs"
+              >
+                {LIGHTNING_MACHINES.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="min-w-[200px] flex-1">
+              <label
+                htmlFor="lightning-teamspace"
+                className="mb-1 block font-mono text-[10px] uppercase text-slate-400"
+              >
+                Teamspace (optional)
+              </label>
+              <input
+                id="lightning-teamspace"
+                type="text"
+                value={lightningTeamspace}
+                onChange={(e) => setLightningTeamspace(e.target.value)}
+                placeholder="default teamspace or owner/name"
+                className="telemetry-input w-full font-mono text-xs"
+              />
+            </div>
+
+            <label
+              htmlFor="lightning-interruptible"
+              className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/[0.08] bg-[#040507] px-3 py-2 text-xs text-slate-200"
+            >
+              <input
+                id="lightning-interruptible"
+                type="checkbox"
+                checked={lightningInterruptible}
+                onChange={(e) => setLightningInterruptible(e.target.checked)}
+                className="h-3.5 w-3.5 accent-amber-400"
+              />
+              <span>Interruptible (Spot)</span>
+            </label>
+
+            <label
+              htmlFor="lightning-auto-ssh"
+              className="flex cursor-pointer items-center gap-2 rounded-lg border border-white/[0.08] bg-[#040507] px-3 py-2 text-xs text-slate-200"
+            >
+              <input
+                id="lightning-auto-ssh"
+                type="checkbox"
+                checked={lightningConfigureSsh}
+                onChange={(e) => setLightningConfigureSsh(e.target.checked)}
+                className="h-3.5 w-3.5 accent-amber-400"
+              />
+              <span className="font-mono text-[11px]">Auto-configure SSH</span>
+            </label>
+          </div>
+
+          {lightningLaunchError && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 font-mono text-[11px] text-rose-200">
+              {lightningLaunchError}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="submit" disabled={launchingLightning} className="telemetry-btn-primary">
+              <Zap className="h-3.5 w-3.5" />
+              {launchingLightning
+                ? 'Starting Studio…'
+                : 'Start Studio & Auto-Attach Notebook'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowLaunchLightning(false);
+                setLightningLaunchError(null);
+              }}
+              className="telemetry-btn-secondary"
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Inline Launch Tailscale SSH Runtime Panel */}
       {showLaunchSsh && (
@@ -1349,6 +1936,15 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
               {notebooks.map((nb) => {
                 const active = nb.notebook_id === selectedId;
                 const isColab = Boolean(nb.kernel_target?.startsWith('colab:'));
+                const lightningStudioForNb = parseLightningKernelTarget(nb.kernel_target);
+                const isLightning = Boolean(lightningStudioForNb);
+                const matchedLightningStudio = lightningStudioForNb
+                  ? lightningStudios.find(
+                      (s) =>
+                        s.studio_name === lightningStudioForNb ||
+                        s.notebook_id === nb.notebook_id,
+                    )
+                  : null;
                 const sshTarget = parseSshKernelTarget(nb.kernel_target);
                 const isSsh = Boolean(sshTarget);
                 const matchedSshSession = sshTarget
@@ -1377,6 +1973,19 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                     <div className="truncate text-xs font-semibold text-slate-100">{nb.title}</div>
                     <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
                       {isColab && <Badge tone="blue">Colab</Badge>}
+                      {isLightning && (
+                        <Badge tone="amber">
+                          <Zap className="h-3 w-3 shrink-0" />
+                          Lightning
+                        </Badge>
+                      )}
+                      {isLightning && matchedLightningStudio?.machine && (
+                        <Badge tone="violet" className="max-w-full overflow-hidden">
+                          <span className="truncate" title={matchedLightningStudio.machine}>
+                            {matchedLightningStudio.machine}
+                          </span>
+                        </Badge>
+                      )}
                       {isSsh && <Badge tone="violet">SSH</Badge>}
                       {isSsh && sshHardware && (
                         <Badge tone="emerald" className="max-w-full overflow-hidden">
@@ -1387,7 +1996,15 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                       )}
                       {nb.kernel_target && (
                         <Badge
-                          tone={isColab ? 'emerald' : isSsh ? 'cyan' : 'blue'}
+                          tone={
+                            isColab
+                              ? 'emerald'
+                              : isLightning
+                                ? 'amber'
+                                : isSsh
+                                  ? 'cyan'
+                                  : 'blue'
+                          }
                           className="max-w-full overflow-hidden"
                         >
                           <span className="truncate" title={nb.kernel_target}>
@@ -1553,6 +2170,199 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                         className="rounded-md border border-[#34d399]/25 bg-[#34d399]/[0.07] px-3 py-1.5 font-mono text-[11px] text-[#34d399]"
                       >
                         {colabActionNotice}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Active Lightning.ai Studio Session Strip */}
+                {activeLightningStudioName && (
+                  <div
+                    data-testid="active-lightning-strip"
+                    className="telemetry-panel space-y-2.5 border-amber-400/25 bg-[#070a10] px-4 py-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <Badge tone="amber" className="max-w-full overflow-hidden">
+                          <Zap className="h-3 w-3 shrink-0" />
+                          <span className="truncate">lightning:{activeLightningStudioName}</span>
+                        </Badge>
+                        {activeLightningStudio?.machine && (
+                          <Badge tone="violet" className="max-w-full overflow-hidden">
+                            <Cpu className="h-3 w-3 shrink-0" />
+                            <span
+                              data-testid="lightning-machine-badge"
+                              className="truncate"
+                              title={activeLightningStudio.machine}
+                            >
+                              {activeLightningStudio.machine}
+                            </span>
+                          </Badge>
+                        )}
+                        {activeLightningStudio?.interruptible && <Badge tone="amber">Spot</Badge>}
+                        {activeLightningStudio?.status ? (
+                          <Badge
+                            tone={
+                              activeLightningStudio.status === 'running' ||
+                              activeLightningStudio.status === 'ready'
+                                ? 'emerald'
+                                : 'amber'
+                            }
+                          >
+                            {activeLightningStudio.status}
+                          </Badge>
+                        ) : (
+                          <Badge tone="slate">detached</Badge>
+                        )}
+                        {activeLightningStudio?.teamspace && (
+                          <Badge tone="slate" className="max-w-full overflow-hidden">
+                            <span className="truncate" title={activeLightningStudio.teamspace}>
+                              {activeLightningStudio.teamspace}
+                            </span>
+                          </Badge>
+                        )}
+                        {activeLightningSshCommand && (
+                          <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#040507] px-2.5 py-1 font-mono text-[11px] text-slate-200">
+                            <Terminal className="h-3 w-3 shrink-0 text-amber-400" />
+                            <code
+                              data-testid="lightning-ssh-command"
+                              className="truncate"
+                              title={activeLightningSshCommand}
+                            >
+                              {activeLightningSshCommand}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySshCommand(activeLightningSshCommand)}
+                              aria-label="Copy SSH command"
+                              className="ml-1 inline-flex shrink-0 items-center gap-1 text-[10px] text-slate-400 transition hover:text-white"
+                            >
+                              {copiedSsh ? (
+                                <>
+                                  <Check className="h-3 w-3 text-[#34d399]" />
+                                  <span className="text-[#34d399]">Copied</span>
+                                </>
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                            </button>
+                          </div>
+                        )}
+                        {activeLightningStudio?.studio_url && (
+                          <a
+                            href={activeLightningStudio.studio_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="telemetry-btn-subtle py-1 text-[11px]"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open Studio
+                          </a>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#040507] px-2 py-1">
+                          <label
+                            htmlFor="lightning-switch-machine"
+                            className="font-mono text-[10px] uppercase text-slate-400"
+                          >
+                            Switch Machine
+                          </label>
+                          <select
+                            id="lightning-switch-machine"
+                            aria-label="Switch Machine"
+                            value={switchMachineTarget}
+                            onChange={(e) => setSwitchMachineTarget(e.target.value)}
+                            disabled={
+                              switchingLightningMachine ||
+                              stoppingLightningStudio ||
+                              restartingLightningKernel
+                            }
+                            className="rounded border border-white/10 bg-[#090b0f] px-2 py-0.5 font-mono text-[11px] text-slate-100 focus:border-amber-400/60 focus:outline-none"
+                          >
+                            {switchMachineOptions.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={
+                              switchingLightningMachine ||
+                              stoppingLightningStudio ||
+                              restartingLightningKernel ||
+                              !switchMachineTarget
+                            }
+                            onClick={() =>
+                              void handleSwitchLightningMachine(activeLightningStudioName)
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-400/35 bg-amber-500/15 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-200 transition hover:border-amber-400/55 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <Zap className="h-3 w-3" />
+                            {switchingLightningMachine ? 'Switching…' : 'Switch'}
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          aria-pressed={liveFollow}
+                          onClick={() => setLiveFollow((v) => !v)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                            liveFollow
+                              ? 'border-[#34d399]/40 bg-[#34d399]/10 text-[#34d399] hover:bg-[#34d399]/15'
+                              : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/20 hover:text-white'
+                          }`}
+                        >
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              liveFollow ? 'animate-pulse bg-[#34d399]' : 'bg-slate-500'
+                            }`}
+                          />
+                          Live Follow
+                        </button>
+                        <button
+                          type="button"
+                          disabled={
+                            restartingLightningKernel ||
+                            stoppingLightningStudio ||
+                            switchingLightningMachine
+                          }
+                          onClick={() =>
+                            void handleRestartLightningKernel(activeLightningStudioName)
+                          }
+                          className="telemetry-btn-secondary"
+                        >
+                          <RotateCw
+                            className={`h-3.5 w-3.5 ${restartingLightningKernel ? 'animate-spin' : ''}`}
+                          />
+                          {restartingLightningKernel ? 'Restarting…' : 'Restart Kernel'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={
+                            stoppingLightningStudio ||
+                            restartingLightningKernel ||
+                            switchingLightningMachine
+                          }
+                          onClick={() =>
+                            void handleStopLightningStudio(activeLightningStudioName)
+                          }
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:border-rose-400/50 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <Square className="h-3 w-3" />
+                          {stoppingLightningStudio ? 'Stopping…' : 'Stop Studio'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {lightningActionNotice && (
+                      <div
+                        data-testid="lightning-action-notice"
+                        className="rounded-md border border-[#34d399]/25 bg-[#34d399]/[0.07] px-3 py-1.5 font-mono text-[11px] text-[#34d399]"
+                      >
+                        {lightningActionNotice}
                       </div>
                     )}
                   </div>
@@ -1850,9 +2660,12 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                                     ? `Out [${cell.execution_count}]`
                                     : 'Cell Output'}
                                 </span>
-                                {liveFollow && (activeColabSessionName || activeSshTarget) && (
-                                  <span className="text-[#34d399]">live synced</span>
-                                )}
+                                {liveFollow &&
+                                  (activeColabSessionName ||
+                                    activeSshTarget ||
+                                    activeLightningStudioName) && (
+                                    <span className="text-[#34d399]">live synced</span>
+                                  )}
                               </div>
                               <div className="space-y-2">
                                 {persistedOutputs.map((out, outIdx) =>
