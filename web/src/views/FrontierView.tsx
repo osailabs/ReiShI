@@ -66,13 +66,35 @@ function seriesIdentity(run: FrontierInternalSeries): string {
   return `${run.run_id}::${run.eval_suite_id ?? ''}::${run.domain ?? 'overall'}`;
 }
 
+const DEFAULT_FRONTIER_CACHE_KEY = '/api/views/frontier?x_axis=direct_flops';
+
+function buildFrontierCacheKey(params: {
+  evalSuiteId?: string;
+  domain?: string;
+  xAxis: FrontierXAxis;
+}): string {
+  const sp = new URLSearchParams();
+  if (params.evalSuiteId && params.evalSuiteId.trim() !== '') {
+    sp.set('eval_suite_id', params.evalSuiteId);
+  }
+  if (params.domain && params.domain.trim() !== '') {
+    sp.set('domain', params.domain);
+  }
+  sp.set('x_axis', params.xAxis);
+  return `/api/views/frontier?${sp.toString()}`;
+}
+
 export function FrontierView({ refreshToken }: FrontierViewProps) {
   const [xAxis, setXAxis] = useState<FrontierXAxis>('direct_flops');
   const [suiteInput, setSuiteInput] = useState('');
   const [evalSuiteId, setEvalSuiteId] = useState('');
   const [domainFilter, setDomainFilter] = useState('');
-  const [data, setData] = useState<FrontierViewResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<FrontierViewResponse | null>(() =>
+    reishiApi.peekCache<FrontierViewResponse>(DEFAULT_FRONTIER_CACHE_KEY),
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => reishiApi.peekCache<FrontierViewResponse>(DEFAULT_FRONTIER_CACHE_KEY) === null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [isoLossBpb, setIsoLossBpb] = useState<number | null>(null);
   const [waterfallMode, setWaterfallMode] = useState<'both' | 'flop' | 'wallclock'>('both');
@@ -116,7 +138,17 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
   }, []);
 
   const fetchData = useCallback(async () => {
-    setLoading(true);
+    const cacheKey = buildFrontierCacheKey({
+      evalSuiteId: evalSuiteId || undefined,
+      domain: domainFilter || undefined,
+      xAxis,
+    });
+    const cached = reishiApi.peekCache<FrontierViewResponse>(cacheKey);
+    if (cached) {
+      setData(cached);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await reishiApi.getFrontierView({
@@ -1130,7 +1162,6 @@ export function FrontierView({ refreshToken }: FrontierViewProps) {
   }, [sortedWaterfall, waterfallMode, waterfallScale]);
 
   const isEmpty =
-    !loading &&
     data !== null &&
     data.internal_series.length === 0 &&
     data.external_models.length === 0;

@@ -1,3 +1,17 @@
+import {
+  armBackendBypass,
+  clearApiCache,
+  clearInFlight,
+  consumeForceNetwork,
+  getCachedEntry,
+  getInFlight,
+  isCacheablePath,
+  isCacheablePayload,
+  peekCachedJson,
+  setCachedJson,
+  setInFlight,
+  shouldAttachNoCacheHeader,
+} from './cache';
 import type {
   AnomalyForensicsResponse,
   AuthStatusResponse,
@@ -102,10 +116,22 @@ function buildQuery(params: Record<string, string | number | undefined | null>):
   return qs ? `?${qs}` : '';
 }
 
-async function requestJson<T>(
+export interface RequestCacheOptions {
+  bypassCache?: boolean;
+  ttlMs?: number;
+}
+
+const READ_ONLY_POST_PATHS = new Set<string>([
+  '/api/experiments/prior-art',
+  '/api/incidents/match-symptoms',
+  '/api/telemetry/refresh',
+]);
+
+async function executeJsonFetch<T>(
   path: string,
-  options: RequestInit = {},
-  adminToken?: string,
+  options: RequestInit,
+  adminToken: string | undefined,
+  attachNoCache: boolean,
 ): Promise<T> {
   const headers = new Headers(options.headers);
   if (options.body && !headers.has('Content-Type')) {
@@ -113,6 +139,9 @@ async function requestJson<T>(
   }
   if (adminToken && adminToken.trim() !== '') {
     headers.set('X-Reishi-Admin-Token', adminToken.trim());
+  }
+  if (attachNoCache) {
+    headers.set('X-Reishi-No-Cache', '1');
   }
 
   const res = await fetch(path, { ...options, headers });
@@ -138,8 +167,107 @@ async function requestJson<T>(
   return (await res.json()) as T;
 }
 
+async function requestJson<T>(
+  path: string,
+  options: RequestInit = {},
+  adminToken?: string,
+  cacheOpts?: RequestCacheOptions,
+): Promise<T> {
+  const method = (options.method ?? 'GET').toUpperCase();
+
+  if (method !== 'GET') {
+    const result = await executeJsonFetch<T>(
+      path,
+      options,
+      adminToken,
+      Boolean(cacheOpts?.bypassCache),
+    );
+    const basePath = path.split('?')[0];
+    if (!READ_ONLY_POST_PATHS.has(basePath)) {
+      clearApiCache();
+    }
+    return result;
+  }
+
+  const hasAdminToken = Boolean(adminToken && adminToken.trim() !== '');
+  const forceOnce = consumeForceNetwork();
+  const bypassCache = Boolean(cacheOpts?.bypassCache) || forceOnce;
+  const cacheable = !hasAdminToken && isCacheablePath(path);
+
+  if (!bypassCache && cacheable) {
+    const cached = getCachedEntry<T>(path, cacheOpts?.ttlMs);
+    if (cached) {
+      if (cached.isFresh) {
+        return cached.data;
+      }
+      // Stale-While-Revalidate: return cached payload immediately and refresh silently in background.
+      if (!getInFlight<T>(path)) {
+        const bgPromise = (async (): Promise<T> => {
+          try {
+            const freshData = await executeJsonFetch<T>(path, options, adminToken, false);
+            if (isCacheablePayload(freshData)) {
+              setCachedJson(path, freshData, cacheOpts?.ttlMs);
+            }
+            return freshData;
+          } catch {
+            return cached.data;
+          } finally {
+            clearInFlight(path);
+          }
+        })();
+        setInFlight(path, bgPromise);
+      }
+      return cached.data;
+    }
+
+    const existing = getInFlight<T>(path);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const attachNoCache = bypassCache || shouldAttachNoCacheHeader();
+
+  if (!cacheable || bypassCache) {
+    const json = await executeJsonFetch<T>(path, options, adminToken, attachNoCache);
+    if (cacheable && isCacheablePayload(json)) {
+      setCachedJson(path, json, cacheOpts?.ttlMs);
+    }
+    return json;
+  }
+
+  const networkPromise = (async (): Promise<T> => {
+    try {
+      const json = await executeJsonFetch<T>(path, options, adminToken, attachNoCache);
+      if (isCacheablePayload(json)) {
+        setCachedJson(path, json, cacheOpts?.ttlMs);
+      }
+      return json;
+    } finally {
+      clearInFlight(path);
+    }
+  })();
+  setInFlight(path, networkPromise);
+  return networkPromise;
+}
+
 export const reishiApi = {
-  getHealth: () => requestJson<HealthResponse>('/api/health'),
+  clearCache: () => clearApiCache(),
+
+  peekCache: peekCachedJson,
+
+  forceRefreshTelemetry: () => {
+    clearApiCache();
+    armBackendBypass();
+    return requestJson<Record<string, unknown>>('/api/telemetry/refresh', {
+      method: 'POST',
+    });
+  },
+
+  getHealth: (opts?: { fresh?: boolean }) =>
+    requestJson<HealthResponse>('/api/health', {}, undefined, {
+      bypassCache: opts?.fresh,
+    }),
 
   getFrontierView: (
     params: { evalSuiteId?: string; domain?: string; xAxis?: FrontierXAxis } = {},
@@ -250,8 +378,13 @@ export const reishiApi = {
       body: JSON.stringify(body),
     }),
 
-  getNotebook: (notebookId: string) =>
-    requestJson<NotebookDetail>(`/api/notebooks/${encodeURIComponent(notebookId)}`),
+  getNotebook: (notebookId: string, opts?: { fresh?: boolean }) =>
+    requestJson<NotebookDetail>(
+      `/api/notebooks/${encodeURIComponent(notebookId)}`,
+      {},
+      undefined,
+      { bypassCache: opts?.fresh },
+    ),
 
   executeNotebookCell: (
     notebookId: string,
@@ -268,14 +401,20 @@ export const reishiApi = {
   getNotebookGatewayStatus: () =>
     requestJson<NotebookGatewayStatus>('/api/notebooks/gateway-status'),
 
-  getColabAuthStatus: () => requestJson<ColabAuthStatus>('/api/colab/auth/status'),
+  getColabAuthStatus: (opts?: { fresh?: boolean }) =>
+    requestJson<ColabAuthStatus>('/api/colab/auth/status', {}, undefined, {
+      bypassCache: opts?.fresh,
+    }),
 
   startColabOAuth: () =>
     requestJson<ColabOAuthStartResult>('/api/colab/auth/oauth/start', {
       method: 'POST',
     }),
 
-  getColabSessions: () => requestJson<ColabSessionListResponse>('/api/colab/sessions'),
+  getColabSessions: (opts?: { fresh?: boolean }) =>
+    requestJson<ColabSessionListResponse>('/api/colab/sessions', {}, undefined, {
+      bypassCache: opts?.fresh,
+    }),
 
   startColabSession: (body: StartColabSessionRequest) =>
     requestJson<ColabSessionItem>('/api/colab/sessions', {
@@ -301,16 +440,22 @@ export const reishiApi = {
       },
     ),
 
-  getLightningAuthStatus: () => requestJson<LightningAuthStatus>('/api/lightning/auth/status'),
+  getLightningAuthStatus: (opts?: { fresh?: boolean }) =>
+    requestJson<LightningAuthStatus>('/api/lightning/auth/status', {}, undefined, {
+      bypassCache: opts?.fresh,
+    }),
 
   startLightningOAuth: () =>
     requestJson<LightningOAuthStartResult>('/api/lightning/auth/oauth/start', {
       method: 'POST',
     }),
 
-  getLightningStudios: (teamspace?: string) =>
+  getLightningStudios: (teamspace?: string, opts?: { fresh?: boolean }) =>
     requestJson<LightningStudioListResponse>(
       `/api/lightning/studios${buildQuery({ teamspace })}`,
+      {},
+      undefined,
+      { bypassCache: opts?.fresh },
     ),
 
   startLightningStudio: (body: StartLightningStudioRequest) =>
@@ -498,7 +643,10 @@ export const reishiApi = {
     return { blob, filename, recordCount, pairCount, sha256 };
   },
 
-  getIntegrityReport: (params: IntegrityReportQueryParams = {}) =>
+  getIntegrityReport: (
+    params: IntegrityReportQueryParams = {},
+    opts?: { fresh?: boolean },
+  ) =>
     requestJson<IntegrityReportResponse>(
       `/api/integrity/report${buildQuery({
         include_info:
@@ -508,6 +656,9 @@ export const reishiApi = {
         learn: params.learn !== undefined ? String(params.learn) : undefined,
         limit: params.limit,
       })}`,
+      {},
+      undefined,
+      { bypassCache: opts?.fresh },
     ),
 
   scanIntegrity: (body: IntegrityScanRequest = {}) =>

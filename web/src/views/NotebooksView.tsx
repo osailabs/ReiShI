@@ -20,14 +20,18 @@ import { reishiApi } from '../api/client';
 import type {
   ColabAuthStatus,
   ColabSessionItem,
+  ColabSessionListResponse,
   LightningAuthStatus,
   LightningStudioItem,
+  LightningStudioListResponse,
   NotebookCell,
   NotebookDetail,
   NotebookExecuteResult,
   NotebookGatewayStatus,
   NotebookItem,
+  NotebooksResponse,
   RemoteHostConfigItem,
+  RemoteHostListResponse,
   RemoteRuntimeModeOption,
   RemoteSessionItem,
 } from '../api/types';
@@ -218,15 +222,36 @@ function formatRemoteRuntimePill(
 }
 
 export function NotebooksView({ refreshToken }: NotebooksViewProps) {
-  const [notebooks, setNotebooks] = useState<NotebookItem[]>([]);
-  const [gateway, setGateway] = useState<NotebookGatewayStatus | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<NotebookDetail | null>(null);
-  const [cellSources, setCellSources] = useState<string[]>([]);
+  const [notebooks, setNotebooks] = useState<NotebookItem[]>(
+    () => reishiApi.peekCache<NotebooksResponse>('/api/notebooks')?.items ?? [],
+  );
+  const [gateway, setGateway] = useState<NotebookGatewayStatus | null>(() =>
+    reishiApi.peekCache<NotebookGatewayStatus>('/api/notebooks/gateway-status'),
+  );
+  const [selectedId, setSelectedId] = useState<string | null>(
+    () => reishiApi.peekCache<NotebooksResponse>('/api/notebooks')?.items[0]?.notebook_id ?? null,
+  );
+  const [detail, setDetail] = useState<NotebookDetail | null>(() => {
+    const firstId =
+      reishiApi.peekCache<NotebooksResponse>('/api/notebooks')?.items[0]?.notebook_id;
+    if (!firstId) return null;
+    return reishiApi.peekCache<NotebookDetail>(`/api/notebooks/${encodeURIComponent(firstId)}`);
+  });
+  const [cellSources, setCellSources] = useState<string[]>(() => {
+    const firstId =
+      reishiApi.peekCache<NotebooksResponse>('/api/notebooks')?.items[0]?.notebook_id;
+    if (!firstId) return [];
+    const cachedDetail = reishiApi.peekCache<NotebookDetail>(
+      `/api/notebooks/${encodeURIComponent(firstId)}`,
+    );
+    return cachedDetail ? cachedDetail.cells.map((c) => c.source) : [];
+  });
   const [cellResults, setCellResults] = useState<Record<number, NotebookExecuteResult>>({});
   const [runningCell, setRunningCell] = useState<number | null>(null);
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<boolean>(
+    () => reishiApi.peekCache<NotebooksResponse>('/api/notebooks') === null,
+  );
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -237,9 +262,15 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const [creating, setCreating] = useState(false);
 
   // Google Colab OAuth & Runtime state
-  const [colabAuth, setColabAuth] = useState<ColabAuthStatus | null>(null);
-  const [colabSessions, setColabSessions] = useState<ColabSessionItem[]>([]);
-  const [colabSessionsUsage, setColabSessionsUsage] = useState<string | null>(null);
+  const [colabAuth, setColabAuth] = useState<ColabAuthStatus | null>(() =>
+    reishiApi.peekCache<ColabAuthStatus>('/api/colab/auth/status'),
+  );
+  const [colabSessions, setColabSessions] = useState<ColabSessionItem[]>(
+    () => reishiApi.peekCache<ColabSessionListResponse>('/api/colab/sessions')?.sessions ?? [],
+  );
+  const [colabSessionsUsage, setColabSessionsUsage] = useState<string | null>(
+    () => reishiApi.peekCache<ColabSessionListResponse>('/api/colab/sessions')?.usage_summary ?? null,
+  );
   const [colabOAuthStarting, setColabOAuthStarting] = useState(false);
   const [colabOAuthPolling, setColabOAuthPolling] = useState(false);
   const [colabOAuthUrl, setColabOAuthUrl] = useState<string | null>(null);
@@ -255,8 +286,12 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const [colabLaunchError, setColabLaunchError] = useState<string | null>(null);
 
   // Lightning.ai Studios OAuth & Runtime state
-  const [lightningAuth, setLightningAuth] = useState<LightningAuthStatus | null>(null);
-  const [lightningStudios, setLightningStudios] = useState<LightningStudioItem[]>([]);
+  const [lightningAuth, setLightningAuth] = useState<LightningAuthStatus | null>(() =>
+    reishiApi.peekCache<LightningAuthStatus>('/api/lightning/auth/status'),
+  );
+  const [lightningStudios, setLightningStudios] = useState<LightningStudioItem[]>(
+    () => reishiApi.peekCache<LightningStudioListResponse>('/api/lightning/studios')?.studios ?? [],
+  );
   const [lightningOAuthStarting, setLightningOAuthStarting] = useState(false);
   const [lightningOAuthPolling, setLightningOAuthPolling] = useState(false);
   const [lightningOAuthUrl, setLightningOAuthUrl] = useState<string | null>(null);
@@ -280,10 +315,18 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const [lightningActionNotice, setLightningActionNotice] = useState<string | null>(null);
 
   // Tailscale SSH / Remote Accelerator Host state
-  const [remoteHosts, setRemoteHosts] = useState<RemoteHostConfigItem[]>([]);
-  const [remoteSessions, setRemoteSessions] = useState<RemoteSessionItem[]>([]);
+  const [remoteHosts, setRemoteHosts] = useState<RemoteHostConfigItem[]>(
+    () => reishiApi.peekCache<RemoteHostListResponse>('/api/remote-hosts')?.configured_hosts ?? [],
+  );
+  const [remoteSessions, setRemoteSessions] = useState<RemoteSessionItem[]>(
+    () => reishiApi.peekCache<RemoteHostListResponse>('/api/remote-hosts')?.sessions ?? [],
+  );
   const [showLaunchSsh, setShowLaunchSsh] = useState(false);
-  const [sshHostId, setSshHostId] = useState('');
+  const [sshHostId, setSshHostId] = useState<string>(
+    () =>
+      reishiApi.peekCache<RemoteHostListResponse>('/api/remote-hosts')?.configured_hosts[0]
+        ?.host_id ?? '',
+  );
   const [sshSessionName, setSshSessionName] = useState('tt-research-1');
   const [sshRuntimeMode, setSshRuntimeMode] = useState<RemoteRuntimeModeOption>('auto');
   const [launchingSsh, setLaunchingSsh] = useState(false);
@@ -313,7 +356,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   }, []);
 
   const refreshColabSessions = useCallback(async (ensureSession?: ColabSessionItem) => {
-    const sessRes = await reishiApi.getColabSessions().catch(() => null);
+    const sessRes = await reishiApi.getColabSessions({ fresh: true }).catch(() => null);
     if (sessRes) {
       setColabSessionsUsage(sessRes.usage_summary);
       let nextSessions = sessRes.sessions;
@@ -345,7 +388,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   }, []);
 
   const refreshLightningStudios = useCallback(async (ensureStudio?: LightningStudioItem) => {
-    const res = await reishiApi.getLightningStudios().catch(() => null);
+    const res = await reishiApi.getLightningStudios(undefined, { fresh: true }).catch(() => null);
     if (res) {
       const nextStudios = ensureStudio
         ? mergeLightningStudio(res.studios, ensureStudio)
@@ -363,7 +406,9 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       ensureRemoteSession?: RemoteSessionItem,
       ensureLightningStudio?: LightningStudioItem,
     ) => {
-      setLoading(true);
+      if (reishiApi.peekCache<NotebooksResponse>('/api/notebooks') === null) {
+        setLoading(true);
+      }
       setError(null);
       try {
         const [
@@ -471,7 +516,14 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   }, [fetchListAndGateway, refreshToken]);
 
   const fetchDetail = useCallback(async (notebookId: string) => {
-    setDetailLoading(true);
+    const cacheKey = `/api/notebooks/${encodeURIComponent(notebookId)}`;
+    const cachedDetail = reishiApi.peekCache<NotebookDetail>(cacheKey);
+    if (cachedDetail) {
+      setDetail(cachedDetail);
+      setCellSources(cachedDetail.cells.map((c) => c.source));
+    } else {
+      setDetailLoading(true);
+    }
     setError(null);
     setColabActionNotice(null);
     setSshActionNotice(null);
@@ -519,7 +571,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       if (cancelled || inFlight) return;
       inFlight = true;
       try {
-        const status = await reishiApi.getColabAuthStatus();
+        const status = await reishiApi.getColabAuthStatus({ fresh: true });
         if (cancelled) return;
         setColabAuth(status);
         if (status.oauth_auth_url) {
@@ -561,7 +613,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       if (cancelled || inFlight) return;
       inFlight = true;
       try {
-        const status = await reishiApi.getLightningAuthStatus();
+        const status = await reishiApi.getLightningAuthStatus({ fresh: true });
         if (cancelled) return;
         setLightningAuth(status);
         if (status.oauth_auth_url) {
@@ -603,7 +655,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       if (cancelled || inFlight) return;
       inFlight = true;
       try {
-        const polled = await reishiApi.getNotebook(selectedId);
+        const polled = await reishiApi.getNotebook(selectedId, { fresh: true });
         if (cancelled) return;
 
         setDetail((prevDetail) => {
@@ -674,7 +726,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       if (res.already_authenticated || res.state === 'authenticated') {
         setColabOAuthPolling(false);
         setColabOAuthUrl(null);
-        const refreshed = await reishiApi.getColabAuthStatus().catch(() => null);
+        const refreshed = await reishiApi.getColabAuthStatus({ fresh: true }).catch(() => null);
         if (refreshed) {
           setColabAuth(refreshed);
         } else {
@@ -878,7 +930,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       if (res.already_authenticated || res.state === 'authenticated') {
         setLightningOAuthPolling(false);
         setLightningOAuthUrl(null);
-        const refreshed = await reishiApi.getLightningAuthStatus().catch(() => null);
+        const refreshed = await reishiApi.getLightningAuthStatus({ fresh: true }).catch(() => null);
         if (refreshed) {
           setLightningAuth(refreshed);
         } else {
@@ -2026,7 +2078,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
 
           {/* Active Notebook Cells */}
           <div className="min-w-0 space-y-4 xl:col-span-9">
-            {detailLoading ? (
+            {detailLoading && !detail ? (
               <div className="telemetry-panel flex h-48 items-center justify-center font-mono text-xs text-slate-400">
                 Loading notebook cells…
               </div>

@@ -39,8 +39,12 @@ function compactRunTick(pt: MonorepoPoint, idx: number): string {
 }
 
 export function MonorepoView({ refreshToken }: MonorepoViewProps) {
-  const [data, setData] = useState<MonorepoViewResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<MonorepoViewResponse | null>(() =>
+    reishiApi.peekCache<MonorepoViewResponse>('/api/views/monorepo'),
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => reishiApi.peekCache<MonorepoViewResponse>('/api/views/monorepo') === null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [yScale, setYScale] = useState<'focused' | 'full' | 'log'>('focused');
   const [xMode, setXMode] = useState<'sequence' | 'time'>('sequence');
@@ -48,7 +52,9 @@ export function MonorepoView({ refreshToken }: MonorepoViewProps) {
   const [showSliders, setShowSliders] = useState(false);
 
   const fetchData = useCallback(async () => {
-    setLoading(true);
+    if (reishiApi.peekCache<MonorepoViewResponse>('/api/views/monorepo') === null) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await reishiApi.getMonorepoView();

@@ -82,12 +82,24 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   const [auditError, setAuditError] = useState<string | null>(null);
 
   // Infra & Auth state
-  const [connectors, setConnectors] = useState<ConnectorsResponse | null>(null);
-  const [providers, setProviders] = useState<ProvidersResponse | null>(null);
-  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
-  const [colabAuth, setColabAuth] = useState<ColabAuthStatus | null>(null);
-  const [lightningAuth, setLightningAuth] = useState<LightningAuthStatus | null>(null);
-  const [remoteHostsData, setRemoteHostsData] = useState<RemoteHostListResponse | null>(null);
+  const [connectors, setConnectors] = useState<ConnectorsResponse | null>(() =>
+    reishiApi.peekCache<ConnectorsResponse>('/api/connectors'),
+  );
+  const [providers, setProviders] = useState<ProvidersResponse | null>(() =>
+    reishiApi.peekCache<ProvidersResponse>('/api/providers'),
+  );
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(() =>
+    reishiApi.peekCache<AuthStatusResponse>('/api/auth/status'),
+  );
+  const [colabAuth, setColabAuth] = useState<ColabAuthStatus | null>(() =>
+    reishiApi.peekCache<ColabAuthStatus>('/api/colab/auth/status'),
+  );
+  const [lightningAuth, setLightningAuth] = useState<LightningAuthStatus | null>(() =>
+    reishiApi.peekCache<LightningAuthStatus>('/api/lightning/auth/status'),
+  );
+  const [remoteHostsData, setRemoteHostsData] = useState<RemoteHostListResponse | null>(() =>
+    reishiApi.peekCache<RemoteHostListResponse>('/api/remote-hosts'),
+  );
   const [probingHostId, setProbingHostId] = useState<string | null>(null);
   const [probeResults, setProbeResults] = useState<Record<string, RemoteHostProbeResponse>>({});
   const [probeErrors, setProbeErrors] = useState<Record<string, string>>({});
@@ -99,7 +111,9 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   const [lightningOAuthPolling, setLightningOAuthPolling] = useState(false);
   const [lightningOAuthUrl, setLightningOAuthUrl] = useState<string | null>(null);
   const [lightningOAuthError, setLightningOAuthError] = useState<string | null>(null);
-  const [infraLoading, setInfraLoading] = useState(true);
+  const [infraLoading, setInfraLoading] = useState<boolean>(
+    () => reishiApi.peekCache<ConnectorsResponse>('/api/connectors') === null,
+  );
   const [infraError, setInfraError] = useState<string | null>(null);
 
   // Scoped worker lease bootstrapper (available once human admin is unlocked)
@@ -136,7 +150,9 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   }, []);
 
   const fetchInfra = useCallback(async () => {
-    setInfraLoading(true);
+    if (reishiApi.peekCache<ConnectorsResponse>('/api/connectors') === null) {
+      setInfraLoading(true);
+    }
     setInfraError(null);
     try {
       const [connRes, provRes, authRes, colabRes, lightningRes, remoteHostsRes] = await Promise.all([
@@ -208,7 +224,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       if (res.already_authenticated || res.state === 'authenticated') {
         setColabOAuthPolling(false);
         setColabOAuthUrl(null);
-        const refreshed = await reishiApi.getColabAuthStatus().catch(() => null);
+        const refreshed = await reishiApi.getColabAuthStatus({ fresh: true }).catch(() => null);
         if (refreshed) {
           setColabAuth(refreshed);
         } else {
@@ -251,7 +267,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       if (cancelled || inFlight) return;
       inFlight = true;
       try {
-        const status = await reishiApi.getColabAuthStatus();
+        const status = await reishiApi.getColabAuthStatus({ fresh: true });
         if (cancelled) return;
         setColabAuth(status);
         if (status.oauth_auth_url) {
@@ -290,7 +306,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       if (res.already_authenticated || res.state === 'authenticated') {
         setLightningOAuthPolling(false);
         setLightningOAuthUrl(null);
-        const refreshed = await reishiApi.getLightningAuthStatus().catch(() => null);
+        const refreshed = await reishiApi.getLightningAuthStatus({ fresh: true }).catch(() => null);
         if (refreshed) {
           setLightningAuth(refreshed);
         } else {
@@ -335,7 +351,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       if (cancelled || inFlight) return;
       inFlight = true;
       try {
-        const status = await reishiApi.getLightningAuthStatus();
+        const status = await reishiApi.getLightningAuthStatus({ fresh: true });
         if (cancelled) return;
         setLightningAuth(status);
         if (status.oauth_auth_url) {

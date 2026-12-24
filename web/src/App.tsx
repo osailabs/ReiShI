@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   TrendingDown,
 } from 'lucide-react';
+import { ACTIVE_TAB_STORAGE_KEY, syncFetchIdentity } from './api/cache';
 import { reishiApi } from './api/client';
 import type { HealthResponse, IntegrityReportResponse } from './api/types';
 import { AutoIngestModal } from './components/AutoIngestModal';
@@ -51,16 +52,47 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'audit', label: 'Sealed Audit & Infra', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
 ];
 
+const VALID_TAB_IDS = new Set<TabId>(NAV_ITEMS.map((item) => item.id));
+
+function readInitialTab(): TabId {
+  syncFetchIdentity();
+  try {
+    const saved = window.sessionStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
+    if (saved && VALID_TAB_IDS.has(saved as TabId)) {
+      return saved as TabId;
+    }
+  } catch {
+    // Ignore storage access errors in private mode / sandboxed iframes
+  }
+  return 'frontier';
+}
+
 export function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('frontier');
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [connected, setConnected] = useState(false);
-  const [healthLoading, setHealthLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<TabId>(readInitialTab);
+  const [health, setHealth] = useState<HealthResponse | null>(() =>
+    reishiApi.peekCache<HealthResponse>('/api/health'),
+  );
+  const [connected, setConnected] = useState<boolean>(
+    () => reishiApi.peekCache<HealthResponse>('/api/health')?.status === 'ok',
+  );
+  const [healthLoading, setHealthLoading] = useState<boolean>(
+    () => reishiApi.peekCache<HealthResponse>('/api/health') === null,
+  );
   const [healthError, setHealthError] = useState<string | null>(null);
-  const [integritySummary, setIntegritySummary] = useState<IntegrityReportResponse | null>(null);
+  const [integritySummary, setIntegritySummary] = useState<IntegrityReportResponse | null>(() =>
+    reishiApi.peekCache<IntegrityReportResponse>('/api/integrity/report'),
+  );
   const [refreshToken, setRefreshToken] = useState(0);
   const [autoIngestOpen, setAutoIngestOpen] = useState(false);
   const [datasetExportOpen, setDatasetExportOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(ACTIVE_TAB_STORAGE_KEY, activeTab);
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [activeTab]);
 
   const fetchIntegritySummary = useCallback(async () => {
     const res = await reishiApi.getIntegrityReport().catch(() => null);
@@ -68,7 +100,9 @@ export function App() {
   }, []);
 
   const fetchHealth = useCallback(async () => {
-    setHealthLoading(true);
+    if (reishiApi.peekCache<HealthResponse>('/api/health') === null) {
+      setHealthLoading(true);
+    }
     setHealthError(null);
     try {
       const res = await reishiApi.getHealth();
@@ -88,6 +122,8 @@ export function App() {
   }, [fetchHealth, fetchIntegritySummary]);
 
   const handleGlobalRefresh = useCallback(() => {
+    reishiApi.clearCache();
+    void reishiApi.forceRefreshTelemetry().catch(() => null);
     void fetchHealth();
     void fetchIntegritySummary();
     setRefreshToken((prev) => prev + 1);

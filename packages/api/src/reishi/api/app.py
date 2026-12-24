@@ -10,7 +10,7 @@ import math
 import os
 import shutil
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +23,11 @@ from fastapi import Path as FastAPIPath
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
+from reishi.api.cache import (
+    ResponseTtlCache,
+    is_readonly_post,
+    resolve_cache_ttl,
+)
 from reishi.api.notebooks import (
     NotebookNotFoundError,
     NotebookValidationError,
@@ -212,6 +217,24 @@ from reishi.storage.models import (
 from reishi.storage.telemetry_query import DuckDBTelemetryReader, QueryResult
 
 _BYTES_PER_GB = float(1024**3)
+_MUTATING_SQL_PREFIXES: frozenset[str] = frozenset(
+    {
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "REPLACE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "MERGE",
+        "TRUNCATE",
+        "UPSERT",
+    }
+)
+_PENDING_OAUTH_MARKERS: tuple[bytes, ...] = (
+    b'"oauth_flow_state":"pending_consent"',
+    b'"oauth_flow_state": "pending_consent"',
+)
 _COMPARE_X_COLUMN: dict[CompareXAxisType, str] = {
     "step": "step",
     "tokens": "tokens_seen",
@@ -489,6 +512,39 @@ def _build_health_snapshot(
     )
 
 
+def _file_stat_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _forensics_db_stamp(
+    base_dir: Path | None,
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    forensics_db = (base_dir or Path.cwd()) / "data" / "forensics" / "batch_forensics.db"
+    wal_path = forensics_db.with_name(f"{forensics_db.name}-wal")
+    return (_file_stat_stamp(forensics_db), _file_stat_stamp(wal_path))
+
+
+async def _read_response_body(response: Response) -> bytes:
+    body_iterator = getattr(response, "body_iterator", None)
+    if body_iterator is not None:
+        chunks: list[bytes] = []
+        async for chunk in body_iterator:
+            if isinstance(chunk, bytes):
+                chunks.append(chunk)
+            elif isinstance(chunk, bytearray):
+                chunks.append(bytes(chunk))
+            elif isinstance(chunk, memoryview):
+                chunks.append(chunk.tobytes())
+            else:
+                chunks.append(str(chunk).encode("utf-8"))
+        return b"".join(chunks)
+    return response.body if isinstance(response.body, bytes) else bytes(response.body)
+
+
 def create_app(
     cfg: ReishiConfig,
     *,
@@ -501,6 +557,8 @@ def create_app(
     colab_manager: ColabCliManager | None = None,
     ssh_host_manager: RemoteSshHostManager | None = None,
     lightning_manager: LightningCliManager | None = None,
+    enable_response_cache: bool = True,
+    response_cache_ttl_sec: float = 15.0,
 ) -> FastAPI:
     """Build and configure the Layer 3 FastAPI backend for ReiShI."""
     db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=base_dir)
@@ -512,6 +570,27 @@ def create_app(
         admin_db = DatabaseManager.from_config(cfg, role=DatabaseRole.HUMAN_ADMIN, base_dir=base_dir)
         if cfg.profile.mode == StorageMode.LOCAL:
             admin_db.create_schema()
+
+    api_cache = ResponseTtlCache(default_ttl_sec=response_cache_ttl_sec)
+    cache_active = bool(enable_response_cache and response_cache_ttl_sec > 0.0)
+
+    def _invalidate_cache_on_db_write(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        head = statement.lstrip()
+        if not head:
+            return
+        first_word = head.split(None, 1)[0].upper()
+        if first_word in _MUTATING_SQL_PREFIXES:
+            api_cache.invalidate_all()
+
+    if cache_active:
+        sa.event.listen(db.engine, "after_cursor_execute", _invalidate_cache_on_db_write)
 
     reader = DuckDBTelemetryReader.from_config(cfg, base_dir=base_dir)
     reader_lock = threading.Lock()
@@ -560,6 +639,7 @@ def create_app(
         with reader_lock:
             reader.invalidate()
             reader.refresh(force=True)
+        api_cache.invalidate_all()
 
     notebook_service = NotebookWorkbenchService(
         db,
@@ -584,6 +664,12 @@ def create_app(
         try:
             yield
         finally:
+            if sa.event.contains(
+                db.engine, "after_cursor_execute", _invalidate_cache_on_db_write
+            ):
+                sa.event.remove(
+                    db.engine, "after_cursor_execute", _invalidate_cache_on_db_write
+                )
             with reader_lock:
                 reader.close()
             db.dispose()
@@ -606,6 +692,103 @@ def create_app(
     app.state.ssh_host_manager = ssh_mgr
     app.state.lightning_manager = lightning_mgr
     app.state.integrity_auditor = integrity_auditor
+    app.state.response_cache = api_cache
+
+    if cache_active:
+        forensics_stamp_lock = threading.Lock()
+        last_forensics_stamp = _forensics_db_stamp(base_dir)
+
+        @app.middleware("http")
+        async def response_ttl_cache_middleware(
+            request: Request,
+            call_next: Callable[[Request], Awaitable[Response]],
+        ) -> Response:
+            nonlocal last_forensics_stamp
+            method = request.method
+            path = request.url.path
+
+            if method in ("POST", "PUT", "PATCH", "DELETE"):
+                try:
+                    response = await call_next(request)
+                finally:
+                    if not (method == "POST" and is_readonly_post(path)):
+                        api_cache.invalidate_all()
+                return response
+
+            if method != "GET":
+                return await call_next(request)
+
+            ttl = resolve_cache_ttl(path, base_ttl_sec=response_cache_ttl_sec)
+            bypass = (
+                ttl is None
+                or bool(request.headers.get("x-reishi-admin-token"))
+                or bool(request.headers.get("authorization"))
+                or request.headers.get("x-reishi-no-cache") == "1"
+                or "no-cache" in request.headers.get("cache-control", "").lower()
+                or (request.query_params.get("fresh") or "").lower() in ("1", "true")
+                or (request.query_params.get("force_refresh") or "").lower() in ("1", "true")
+            )
+            if bypass:
+                response = await call_next(request)
+                response.headers["X-Reishi-Cache"] = "BYPASS"
+                return response
+
+            is_anomalies_route = "/anomalies/" in path
+            if is_anomalies_route:
+                current_stamp = _forensics_db_stamp(base_dir)
+                with forensics_stamp_lock:
+                    if current_stamp != last_forensics_stamp:
+                        last_forensics_stamp = current_stamp
+                        api_cache.invalidate_all()
+
+            cache_key = f"{path}?{request.url.query}"
+            cached = api_cache.get(cache_key)
+            if cached is not None:
+                entry, age_sec = cached
+                return Response(
+                    content=entry.body,
+                    status_code=entry.status_code,
+                    media_type=entry.media_type,
+                    headers={
+                        "X-Reishi-Cache": "HIT",
+                        "X-Reishi-Cache-Age": f"{age_sec:.2f}",
+                    },
+                )
+
+            response = await call_next(request)
+            if is_anomalies_route:
+                after_stamp = _forensics_db_stamp(base_dir)
+                with forensics_stamp_lock:
+                    last_forensics_stamp = after_stamp
+
+            content_type = response.media_type or response.headers.get("content-type", "")
+            if response.status_code == 200 and "application/json" in content_type:
+                body = await _read_response_body(response)
+                media_type = response.media_type or "application/json"
+                if not any(marker in body for marker in _PENDING_OAUTH_MARKERS):
+                    api_cache.set(
+                        cache_key,
+                        body=body,
+                        media_type=media_type,
+                        status_code=200,
+                        ttl_sec=ttl,
+                    )
+                preserved_headers = {
+                    k: v
+                    for k, v in response.headers.items()
+                    if k.lower() != "content-length"
+                }
+                preserved_headers["X-Reishi-Cache"] = "MISS"
+                return Response(
+                    content=body,
+                    status_code=response.status_code,
+                    media_type=media_type,
+                    headers=preserved_headers,
+                    background=response.background,
+                )
+
+            response.headers["X-Reishi-Cache"] = "MISS"
+            return response
 
     app.add_middleware(
         CORSMiddleware,
@@ -680,6 +863,7 @@ def create_app(
             reader.invalidate()
             refreshed = reader.refresh(force=True)
             stats = reader.get_lifecycle_stats()
+        api_cache.invalidate_all()
         return {"refreshed": refreshed, **stats}
 
     # -----------------------------------------------------------------------

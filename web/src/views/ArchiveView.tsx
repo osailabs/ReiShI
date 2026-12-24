@@ -7,7 +7,10 @@ import {
   VERDICT_OPTIONS,
   type EntityIntegritySummary,
   type ExperimentItem,
+  type ExperimentsResponse,
+  type IdeaInboxResponse,
   type IdeaItem,
+  type IntegrityReportResponse,
   type PriorArtCheckResponse,
 } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
@@ -53,20 +56,46 @@ function InlineTrustBadge({
   );
 }
 
+const DEFAULT_EXPERIMENTS_CACHE_KEY = '/api/experiments?limit=50';
+
+function buildExperimentsCacheKey(params: {
+  axis?: string;
+  verdict?: string;
+  q?: string;
+  limit: number;
+}): string {
+  const sp = new URLSearchParams();
+  if (params.axis) sp.set('axis', params.axis);
+  if (params.verdict) sp.set('verdict', params.verdict);
+  if (params.q) sp.set('q', params.q);
+  sp.set('limit', String(params.limit));
+  return `/api/experiments?${sp.toString()}`;
+}
+
 export function ArchiveView({ refreshToken }: ArchiveViewProps) {
   // Experiments state
-  const [experiments, setExperiments] = useState<ExperimentItem[]>([]);
-  const [totalExperiments, setTotalExperiments] = useState(0);
+  const [experiments, setExperiments] = useState<ExperimentItem[]>(
+    () => reishiApi.peekCache<ExperimentsResponse>(DEFAULT_EXPERIMENTS_CACHE_KEY)?.items ?? [],
+  );
+  const [totalExperiments, setTotalExperiments] = useState<number>(
+    () => reishiApi.peekCache<ExperimentsResponse>(DEFAULT_EXPERIMENTS_CACHE_KEY)?.total ?? 0,
+  );
   const [axisFilter, setAxisFilter] = useState('');
   const [verdictFilter, setVerdictFilter] = useState('');
   const [searchInput, setSearchInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [expLoading, setExpLoading] = useState(true);
+  const [expLoading, setExpLoading] = useState<boolean>(
+    () => reishiApi.peekCache<ExperimentsResponse>(DEFAULT_EXPERIMENTS_CACHE_KEY) === null,
+  );
   const [expError, setExpError] = useState<string | null>(null);
   const [expandedExpIds, setExpandedExpIds] = useState<Set<string>>(() => new Set());
   const [experimentIntegrity, setExperimentIntegrity] = useState<
     Record<string, EntityIntegritySummary>
-  >({});
+  >(
+    () =>
+      reishiApi.peekCache<IntegrityReportResponse>('/api/integrity/report')
+        ?.experiment_summaries ?? {},
+  );
 
   const toggleExpandedExp = (experimentId: string) => {
     setExpandedExpIds((prev) => {
@@ -89,9 +118,13 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
   const [paError, setPaError] = useState<string | null>(null);
 
   // Idea Inbox state
-  const [ideas, setIdeas] = useState<IdeaItem[]>([]);
+  const [ideas, setIdeas] = useState<IdeaItem[]>(
+    () => reishiApi.peekCache<IdeaInboxResponse>('/api/idea-inbox')?.items ?? [],
+  );
   const [ideaStatusFilter, setIdeaStatusFilter] = useState('');
-  const [ideaLoading, setIdeaLoading] = useState(true);
+  const [ideaLoading, setIdeaLoading] = useState<boolean>(
+    () => reishiApi.peekCache<IdeaInboxResponse>('/api/idea-inbox') === null,
+  );
   const [ideaError, setIdeaError] = useState<string | null>(null);
   const [newIdeaTitle, setNewIdeaTitle] = useState('');
   const [newIdeaDesc, setNewIdeaDesc] = useState('');
@@ -100,7 +133,19 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
   const [ideaSubmitting, setIdeaSubmitting] = useState(false);
 
   const fetchExperiments = useCallback(async () => {
-    setExpLoading(true);
+    const cacheKey = buildExperimentsCacheKey({
+      axis: axisFilter || undefined,
+      verdict: verdictFilter || undefined,
+      q: searchQuery || undefined,
+      limit: 50,
+    });
+    const cached = reishiApi.peekCache<ExperimentsResponse>(cacheKey);
+    if (cached) {
+      setExperiments(cached.items);
+      setTotalExperiments(cached.total);
+    } else {
+      setExpLoading(true);
+    }
     setExpError(null);
     try {
       const res = await reishiApi.getExperiments({
@@ -119,7 +164,15 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
   }, [axisFilter, verdictFilter, searchQuery]);
 
   const fetchIdeas = useCallback(async () => {
-    setIdeaLoading(true);
+    const cacheKey = ideaStatusFilter
+      ? `/api/idea-inbox?status=${encodeURIComponent(ideaStatusFilter)}`
+      : '/api/idea-inbox';
+    const cached = reishiApi.peekCache<IdeaInboxResponse>(cacheKey);
+    if (cached) {
+      setIdeas(cached.items);
+    } else {
+      setIdeaLoading(true);
+    }
     setIdeaError(null);
     try {
       const res = await reishiApi.getIdeaInbox(ideaStatusFilter || undefined);

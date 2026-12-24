@@ -8,7 +8,9 @@ import {
   type CompareRunsResponse,
   type CompareXAxis,
   type EntityIntegritySummary,
+  type IntegrityReportResponse,
   type RunItem,
+  type RunsResponse,
   type RunTelemetryResponse,
 } from '../api/types';
 import { EChart } from '../components/EChart';
@@ -154,17 +156,44 @@ const COMPARE_COLORS = [
   '#94a3b8',
 ];
 
+const DEFAULT_RUNS_CACHE_KEY = '/api/runs?limit=50';
+
+function buildRunsCacheKey(status?: string): string {
+  const sp = new URLSearchParams();
+  if (status) sp.set('status', status);
+  sp.set('limit', '50');
+  return `/api/runs?${sp.toString()}`;
+}
+
 export function RunsView({ refreshToken }: RunsViewProps) {
-  const [runs, setRuns] = useState<RunItem[]>([]);
-  const [totalRuns, setTotalRuns] = useState(0);
+  const [runs, setRuns] = useState<RunItem[]>(
+    () => reishiApi.peekCache<RunsResponse>(DEFAULT_RUNS_CACHE_KEY)?.items ?? [],
+  );
+  const [totalRuns, setTotalRuns] = useState<number>(
+    () => reishiApi.peekCache<RunsResponse>(DEFAULT_RUNS_CACHE_KEY)?.total ?? 0,
+  );
   const [statusFilter, setStatusFilter] = useState('');
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [telemetry, setTelemetry] = useState<RunTelemetryResponse | null>(null);
-  const [runsLoading, setRunsLoading] = useState(true);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(
+    () => reishiApi.peekCache<RunsResponse>(DEFAULT_RUNS_CACHE_KEY)?.items[0]?.run_id ?? null,
+  );
+  const [telemetry, setTelemetry] = useState<RunTelemetryResponse | null>(() => {
+    const firstRunId =
+      reishiApi.peekCache<RunsResponse>(DEFAULT_RUNS_CACHE_KEY)?.items[0]?.run_id;
+    if (!firstRunId) return null;
+    return reishiApi.peekCache<RunTelemetryResponse>(
+      `/api/runs/${encodeURIComponent(firstRunId)}/telemetry?limit=500`,
+    );
+  });
+  const [runsLoading, setRunsLoading] = useState<boolean>(
+    () => reishiApi.peekCache<RunsResponse>(DEFAULT_RUNS_CACHE_KEY) === null,
+  );
   const [telemetryLoading, setTelemetryLoading] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
-  const [runIntegrity, setRunIntegrity] = useState<Record<string, EntityIntegritySummary>>({});
+  const [runIntegrity, setRunIntegrity] = useState<Record<string, EntityIntegritySummary>>(
+    () =>
+      reishiApi.peekCache<IntegrityReportResponse>('/api/integrity/report')?.run_summaries ?? {},
+  );
 
   // Multi-run comparison state
   const [compareRunIds, setCompareRunIds] = useState<string[]>([]);
@@ -198,7 +227,15 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       setCompareError(null);
       return;
     }
-    setCompareLoading(true);
+    const compareSp = new URLSearchParams({ run_ids: runIds.join(','), x_axis: axis });
+    const cachedCompare = reishiApi.peekCache<CompareRunsResponse>(
+      `/api/views/compare?${compareSp.toString()}`,
+    );
+    if (cachedCompare) {
+      setCompareData(cachedCompare);
+    } else {
+      setCompareLoading(true);
+    }
     setCompareError(null);
     try {
       const res = await reishiApi.compareRuns(runIds, axis);
@@ -237,7 +274,14 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   }, []);
 
   const fetchRuns = useCallback(async () => {
-    setRunsLoading(true);
+    const cacheKey = buildRunsCacheKey(statusFilter || undefined);
+    const cached = reishiApi.peekCache<RunsResponse>(cacheKey);
+    if (cached) {
+      setRuns(cached.items);
+      setTotalRuns(cached.total);
+    } else {
+      setRunsLoading(true);
+    }
     setRunsError(null);
     try {
       const res = await reishiApi.getRuns({
@@ -277,7 +321,13 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   }, [refreshToken]);
 
   const fetchTelemetry = useCallback(async (runId: string) => {
-    setTelemetryLoading(true);
+    const cacheKey = `/api/runs/${encodeURIComponent(runId)}/telemetry?limit=500`;
+    const cached = reishiApi.peekCache<RunTelemetryResponse>(cacheKey);
+    if (cached) {
+      setTelemetry(cached);
+    } else {
+      setTelemetryLoading(true);
+    }
     setTelemetryError(null);
     try {
       const res = await reishiApi.getRunTelemetry(runId, 500);
@@ -1011,7 +1061,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                   />
                 )}
 
-                {compareLoading ? (
+                {compareLoading && !compareData ? (
                   <div className="flex h-56 items-center justify-center font-mono text-xs text-slate-400">
                     Loading comparison trajectories…
                   </div>
@@ -1087,7 +1137,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
               />
             )}
 
-            {telemetryLoading ? (
+            {telemetryLoading && !telemetry ? (
               <div className="telemetry-panel flex h-64 items-center justify-center font-mono text-xs text-slate-400">
                 Loading run telemetry…
               </div>

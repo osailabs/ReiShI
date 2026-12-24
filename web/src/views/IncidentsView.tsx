@@ -5,6 +5,7 @@ import {
   INCIDENT_CATEGORIES,
   INCIDENT_STATUSES,
   type IncidentItem,
+  type IncidentsResponse,
 } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -14,9 +15,26 @@ interface IncidentsViewProps {
   refreshToken: number;
 }
 
+function buildIncidentsCacheKey(params: {
+  status?: string;
+  category?: string;
+  q?: string;
+}): string {
+  const sp = new URLSearchParams();
+  if (params.status) sp.set('status', params.status);
+  if (params.category) sp.set('category', params.category);
+  if (params.q) sp.set('q', params.q);
+  const qs = sp.toString();
+  return qs ? `/api/incidents?${qs}` : '/api/incidents';
+}
+
 export function IncidentsView({ refreshToken }: IncidentsViewProps) {
-  const [incidents, setIncidents] = useState<IncidentItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [incidents, setIncidents] = useState<IncidentItem[]>(
+    () => reishiApi.peekCache<IncidentsResponse>('/api/incidents')?.items ?? [],
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => reishiApi.peekCache<IncidentsResponse>('/api/incidents') === null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [expandedIncidentIds, setExpandedIncidentIds] = useState<Set<string>>(() => new Set());
 
@@ -54,7 +72,17 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
   const [resolving, setResolving] = useState(false);
 
   const fetchIncidents = useCallback(async () => {
-    setLoading(true);
+    const cacheKey = buildIncidentsCacheKey({
+      status: statusFilter || undefined,
+      category: categoryFilter || undefined,
+      q: searchQuery || undefined,
+    });
+    const cached = reishiApi.peekCache<IncidentsResponse>(cacheKey);
+    if (cached) {
+      setIncidents(cached.items);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await reishiApi.getIncidents({

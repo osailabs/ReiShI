@@ -82,9 +82,29 @@ function parseRuleThreshold(
   return trimmed;
 }
 
+const DEFAULT_INTEGRITY_REPORT_KEY =
+  '/api/integrity/report?include_info=false&include_dismissed=false&learn=false';
+
+function buildIntegrityReportCacheKey(includeInfo: boolean, includeDismissed: boolean): string {
+  const sp = new URLSearchParams({
+    include_info: String(includeInfo),
+    include_dismissed: String(includeDismissed),
+    learn: 'false',
+  });
+  return `/api/integrity/report?${sp.toString()}`;
+}
+
 export function IntegrityView({ refreshToken, onReportUpdated }: IntegrityViewProps) {
-  const [report, setReport] = useState<IntegrityReportResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [report, setReport] = useState<IntegrityReportResponse | null>(
+    () =>
+      reishiApi.peekCache<IntegrityReportResponse>(DEFAULT_INTEGRITY_REPORT_KEY) ??
+      reishiApi.peekCache<IntegrityReportResponse>('/api/integrity/report'),
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () =>
+      reishiApi.peekCache<IntegrityReportResponse>(DEFAULT_INTEGRITY_REPORT_KEY) === null &&
+      reishiApi.peekCache<IntegrityReportResponse>('/api/integrity/report') === null,
+  );
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [actionStatus, setActionStatus] = useState<string | null>(null);
@@ -121,7 +141,13 @@ export function IntegrityView({ refreshToken, onReportUpdated }: IntegrityViewPr
   const [deletingRuleId, setDeletingRuleId] = useState<string | null>(null);
 
   const fetchReport = useCallback(async () => {
-    setLoading(true);
+    const cacheKey = buildIntegrityReportCacheKey(includeInfo, includeDismissed);
+    const cached = reishiApi.peekCache<IntegrityReportResponse>(cacheKey);
+    if (cached) {
+      setReport(cached);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await reishiApi.getIntegrityReport({
