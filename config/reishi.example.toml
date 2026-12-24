@@ -65,7 +65,13 @@ preempt_handoff_margin_sec = 600 # proactively checkpoint & release lease 10 min
 [connectors.colab]
 enabled = true
 allowed_tiers = ["T0_probe", "opt_lr_sweep", "T1_proxy", "weight_meta_train"]
-checkpoint_interval_sec = 600 # frequent atomic checkpoints for ephemeral sessions
+checkpoint_interval_sec = 600
+auth_strategy = "oauth2" # "oauth2" (browser consent + OS keychain) | "adc"
+cli_binary = "colab"
+auto_configure_ssh = true # manage Host reishi-colab-<session> in ~/.ssh/config
+auto_ingest_logs = true # tee Colab exec/SSH output through UniversalAutoIngester
+default_gpu = "T4" # "" (CPU) | "T4" | "L4" | "G4" | "A100" | "H100"
+ssh_config_path = "~/.ssh/config" # frequent atomic checkpoints for ephemeral sessions
 
 [connectors.kaggle]
 enabled = true

@@ -1,8 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Cpu, Eye, EyeOff, HardDrive, KeyRound, Lock, Server, ShieldCheck } from 'lucide-react';
+import {
+  Cloud,
+  Cpu,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  HardDrive,
+  KeyRound,
+  Lock,
+  Server,
+  ShieldCheck,
+} from 'lucide-react';
 import { ApiError, reishiApi } from '../api/client';
 import type {
   AuthStatusResponse,
+  ColabAuthStatus,
   ConnectorsResponse,
   DivergenceAlertItem,
   ProvidersResponse,
@@ -35,6 +47,11 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   const [connectors, setConnectors] = useState<ConnectorsResponse | null>(null);
   const [providers, setProviders] = useState<ProvidersResponse | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [colabAuth, setColabAuth] = useState<ColabAuthStatus | null>(null);
+  const [colabOAuthStarting, setColabOAuthStarting] = useState(false);
+  const [colabOAuthPolling, setColabOAuthPolling] = useState(false);
+  const [colabOAuthUrl, setColabOAuthUrl] = useState<string | null>(null);
+  const [colabOAuthError, setColabOAuthError] = useState<string | null>(null);
   const [infraLoading, setInfraLoading] = useState(true);
   const [infraError, setInfraError] = useState<string | null>(null);
 
@@ -75,20 +92,114 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
     setInfraLoading(true);
     setInfraError(null);
     try {
-      const [connRes, provRes, authRes] = await Promise.all([
+      const [connRes, provRes, authRes, colabRes] = await Promise.all([
         reishiApi.getConnectors(),
         reishiApi.getProviders(),
         reishiApi.getAuthStatus().catch(() => null),
+        reishiApi.getColabAuthStatus().catch(() => null),
       ]);
       setConnectors(connRes);
       setProviders(provRes);
       setAuthStatus(authRes);
+      setColabAuth(colabRes);
+      if (colabRes?.authenticated) {
+        setColabOAuthPolling(false);
+        setColabOAuthUrl(null);
+        setColabOAuthError(null);
+      } else if (colabRes?.oauth_flow_state === 'pending_consent') {
+        if (colabRes.oauth_auth_url) {
+          setColabOAuthUrl(colabRes.oauth_auth_url);
+        }
+        setColabOAuthPolling(true);
+      }
     } catch (err) {
       setInfraError(err instanceof Error ? err.message : String(err));
     } finally {
       setInfraLoading(false);
     }
   }, []);
+
+  const handleStartColabOAuth = async () => {
+    setColabOAuthStarting(true);
+    setColabOAuthError(null);
+    try {
+      const res = await reishiApi.startColabOAuth();
+      if (res.already_authenticated || res.state === 'authenticated') {
+        setColabOAuthPolling(false);
+        setColabOAuthUrl(null);
+        const refreshed = await reishiApi.getColabAuthStatus().catch(() => null);
+        if (refreshed) {
+          setColabAuth(refreshed);
+        } else {
+          setColabAuth((prev) => ({
+            cli_installed: prev?.cli_installed ?? true,
+            cli_path: prev?.cli_path ?? null,
+            cli_version: prev?.cli_version ?? null,
+            authenticated: true,
+            auth_strategy: prev?.auth_strategy ?? 'oauth2',
+            email: res.email ?? prev?.email ?? null,
+            scopes: prev?.scopes ?? [],
+            keychain_backed: prev?.keychain_backed ?? true,
+            usage_summary: prev?.usage_summary ?? null,
+            oauth_flow_state: 'authenticated',
+            oauth_auth_url: null,
+            detail: res.detail,
+          }));
+        }
+      } else if (res.state === 'pending_consent') {
+        setColabOAuthUrl(res.auth_url);
+        setColabOAuthPolling(true);
+      } else {
+        setColabOAuthPolling(false);
+        setColabOAuthError(res.detail || 'Failed to start Google Colab OAuth flow.');
+      }
+    } catch (err) {
+      setColabOAuthPolling(false);
+      setColabOAuthError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setColabOAuthStarting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!colabOAuthPolling) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const status = await reishiApi.getColabAuthStatus();
+        if (cancelled) return;
+        setColabAuth(status);
+        if (status.oauth_auth_url) {
+          setColabOAuthUrl(status.oauth_auth_url);
+        }
+        if (status.authenticated || status.oauth_flow_state === 'authenticated') {
+          setColabOAuthPolling(false);
+          setColabOAuthUrl(null);
+          setColabOAuthError(null);
+        } else if (status.oauth_flow_state === 'error') {
+          setColabOAuthPolling(false);
+          setColabOAuthError(status.detail || 'Google Colab OAuth flow failed.');
+        }
+      } catch {
+        // Keep polling gracefully on transient errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollOnce();
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [colabOAuthPolling]);
 
   const handleMintWorkerLease = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -338,7 +449,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       {infraError && <ErrorBanner message={infraError} onRetry={fetchInfra} />}
 
       {/* Zero-Export OAuth & Credential Discovery */}
-      {authStatus && (
+      {(authStatus || colabAuth) && (
         <div className="telemetry-panel p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -348,37 +459,120 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
                   Authentication &amp; OAuth Credential Discovery
                 </h2>
                 <p className="text-[11px] text-slate-400">
-                  Auto-discovers GitHub CLI OAuth (`gh`), Hugging Face CLI tokens, and local 0600 secrets (values never leave the host).
+                  Auto-discovers GitHub CLI OAuth (`gh`), Hugging Face CLI tokens, Google Colab OS keychain OAuth, and local 0600 secrets (values never leave the host).
                 </p>
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {authStatus.tailscale_login && (
-                <Badge tone="blue">Tailscale: {authStatus.tailscale_login}</Badge>
-              )}
-              <Badge tone={authStatus.tailscale_admin_enabled ? 'emerald' : 'slate'}>
-                {authStatus.tailscale_admin_enabled ? 'Tailscale Admin SSO On' : 'Token Admin Auth'}
-              </Badge>
-            </div>
+            {authStatus && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {authStatus.tailscale_login && (
+                  <Badge tone="blue">Tailscale: {authStatus.tailscale_login}</Badge>
+                )}
+                <Badge tone={authStatus.tailscale_admin_enabled ? 'emerald' : 'slate'}>
+                  {authStatus.tailscale_admin_enabled ? 'Tailscale Admin SSO On' : 'Token Admin Auth'}
+                </Badge>
+              </div>
+            )}
           </div>
 
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            {authStatus.credentials.map((cred) => (
-              <div
-                key={cred.name}
-                className="rounded-lg border border-slate-800 bg-obsidian-950 p-3 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-semibold text-slate-100">{cred.name}</span>
-                  <Badge tone={cred.configured ? 'emerald' : 'amber'}>
-                    {cred.configured ? cred.source : 'missing'}
+          {authStatus && (
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              {authStatus.credentials.map((cred) => (
+                <div
+                  key={cred.name}
+                  className="rounded-lg border border-slate-800 bg-obsidian-950 p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-100">{cred.name}</span>
+                    <Badge tone={cred.configured ? 'emerald' : 'amber'}>
+                      {cred.configured ? cred.source : 'missing'}
+                    </Badge>
+                  </div>
+                  <div className="mt-1.5 truncate font-mono text-[10px] text-slate-400" title={cred.detail}>
+                    {cred.detail}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Google Colab OAuth (OS Keychain) Row */}
+          <div
+            data-testid="audit-colab-oauth-row"
+            className="mt-3 rounded-lg border border-white/[0.08] bg-[#040507] p-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Cloud className="h-4 w-4 text-[#93b4ff]" />
+                <span className="font-mono font-semibold text-slate-100">
+                  Google Colab OAuth (OS Keychain)
+                </span>
+                {colabAuth?.authenticated ? (
+                  <Badge tone="emerald">
+                    ✓ Connected: {colabAuth.email ?? 'Google account'}
+                    {colabAuth.keychain_backed ? ' (OS keychain)' : ''}
                   </Badge>
-                </div>
-                <div className="mt-1.5 truncate font-mono text-[10px] text-slate-400" title={cred.detail}>
-                  {cred.detail}
-                </div>
+                ) : colabOAuthPolling || colabAuth?.oauth_flow_state === 'pending_consent' ? (
+                  <Badge tone="cyan">Pending OAuth consent…</Badge>
+                ) : colabAuth && !colabAuth.cli_installed ? (
+                  <Badge tone="amber">CLI not installed</Badge>
+                ) : (
+                  <Badge tone="slate">Not connected</Badge>
+                )}
+                {colabAuth?.usage_summary && (
+                  <Badge tone="blue">{colabAuth.usage_summary}</Badge>
+                )}
               </div>
-            ))}
+
+              <button
+                type="button"
+                onClick={() => void handleStartColabOAuth()}
+                disabled={colabOAuthStarting || (colabAuth !== null && !colabAuth.cli_installed)}
+                className="telemetry-btn-subtle"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                {colabOAuthStarting
+                  ? 'Starting OAuth…'
+                  : colabOAuthPolling
+                    ? 'Waiting for OAuth…'
+                    : colabAuth?.authenticated
+                      ? 'Reconnect Colab (OAuth)'
+                      : 'Connect Colab (OAuth)'}
+              </button>
+            </div>
+
+            {colabAuth?.detail && (
+              <div className="mt-1.5 font-mono text-[10.5px] text-slate-400">
+                {colabAuth.detail}
+              </div>
+            )}
+
+            {(colabOAuthUrl || colabAuth?.oauth_auth_url) && !colabAuth?.authenticated && (
+              <div
+                data-testid="audit-colab-oauth-consent"
+                className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#93b4ff]/30 bg-[#93b4ff]/[0.07] px-3 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11px] font-medium text-[#b4ccff]">
+                    Authorize Google Colab CLI in your browser — credentials save directly to OS keychain:
+                  </div>
+                  <a
+                    href={colabOAuthUrl ?? colabAuth?.oauth_auth_url ?? '#'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-0.5 inline-flex items-center gap-1 break-all font-mono text-[11px] text-[#93b4ff] underline decoration-[#93b4ff]/40 hover:text-white"
+                  >
+                    {colabOAuthUrl ?? colabAuth?.oauth_auth_url}
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                  </a>
+                </div>
+                {colabOAuthPolling && <Badge tone="cyan">Polling OS keychain…</Badge>}
+              </div>
+            )}
+
+            {colabOAuthError && (
+              <div className="mt-2 font-mono text-[11px] text-rose-300">{colabOAuthError}</div>
+            )}
           </div>
         </div>
       )}

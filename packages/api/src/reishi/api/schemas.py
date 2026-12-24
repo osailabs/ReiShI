@@ -826,3 +826,109 @@ class DatasetExportSummaryResponse(_ApiModel):
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
     generated_at: str
+
+
+# ---------------------------------------------------------------------------
+# Google Colab CLI OAuth & Session Orchestration (/api/colab/*)
+# ---------------------------------------------------------------------------
+
+
+class ColabAuthStatusResponse(_ApiModel):
+    cli_installed: bool
+    cli_path: str | None = None
+    cli_version: str | None = None
+    authenticated: bool = False
+    auth_strategy: str = "oauth2"
+    email: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    keychain_backed: bool = False
+    usage_summary: str | None = None
+    oauth_flow_state: str = "idle"
+    oauth_auth_url: str | None = None
+    detail: str = ""
+
+
+class ColabOAuthStartResponse(_ApiModel):
+    started: bool
+    already_authenticated: bool = False
+    auth_url: str | None = None
+    email: str | None = None
+    state: str
+    detail: str
+
+
+class ColabSessionItem(_ApiModel):
+    session_name: str
+    hardware: str
+    gpu: str | None = None
+    tpu: str | None = None
+    high_mem: bool = False
+    status: str
+    ssh_host_alias: str | None = None
+    ssh_command: str | None = None
+    ssh_key_available: bool = False
+    colab_url: str | None = None
+    notebook_id: str | None = None
+    linked_experiment_id: str | None = None
+    linked_run_id: str | None = None
+    bootstrap_ok: bool | None = None
+    raw_status: str = ""
+
+
+class ColabSessionListResponse(_ApiModel):
+    cli_installed: bool
+    authenticated: bool = False
+    usage_summary: str | None = None
+    sessions: list[ColabSessionItem] = Field(default_factory=list)
+
+
+class ColabSessionStartRequest(_ApiModel):
+    session_name: str = Field(min_length=1)
+    gpu: str | None = None
+    tpu: str | None = None
+    high_mem: bool = False
+    experiment_id: str | None = None
+    run_id: str | None = None
+    configure_ssh: bool | None = None
+    bootstrap_export_cell: bool = True
+    create_notebook: bool = True
+
+
+class ColabExecRequest(_ApiModel):
+    mode: Literal["kernel", "ssh"] = "kernel"
+    code_or_command: str
+    notebook_id: str | None = None
+    run_id: str | None = None
+    eval_suite_id: str | None = None
+    timeout_sec: float = Field(default=120.0, gt=0.0)
+    ingest_logs: bool | None = None
+    append_to_notebook: bool = True
+    capture_image: bool = False
+
+
+class ColabExecResponse(_ApiModel):
+    session_name: str
+    mode: str
+    source: str
+    stdout: str
+    stderr: str
+    returncode: int
+    elapsed_ms: float
+    image_png_base64: str | None = None
+    ingested_steps: int = 0
+    ingested_evals: int = 0
+    ingested_incidents: int = 0
+    notebook_id: str | None = None
+    cell_index: int | None = None
+
+
+class ColabStopRequest(_ApiModel):
+    restart_only: bool = False
+    remove_ssh_config: bool = True
+
+
+class ColabStopResponse(_ApiModel):
+    session_name: str
+    action: str
+    ok: bool
+    detail: str

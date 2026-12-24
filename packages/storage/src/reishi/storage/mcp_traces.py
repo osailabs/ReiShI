@@ -75,6 +75,8 @@ _OBSERVE_TOOLS: frozenset[str] = frozenset(
         "check_code_zone_and_preflight",
         "predict_with_surrogate",
         "refresh_telemetry_cache",
+        "colab_auth_status",
+        "colab_list_sessions",
     }
 )
 _ARCHIVE_TOOLS: frozenset[str] = frozenset(
@@ -111,6 +113,11 @@ _EXECUTION_TOOLS: frozenset[str] = frozenset(
         "register_cluster_node",
         "plan_wsd_cooldown_fork",
         "request_promotion",
+        "colab_start_session",
+        "colab_run_cell",
+        "colab_ssh_exec",
+        "colab_sync_files",
+        "colab_stop_session",
     }
 )
 _SWEEP_TOOLS: frozenset[str] = frozenset({"plan_sweep", "list_sweeps", "advance_sweep"})
@@ -196,7 +203,7 @@ def _strip_image_blobs(value: Any) -> Any:
         out: dict[str, Any] = {}
         for raw_k, raw_v in value.items():
             key = str(raw_k)
-            if key == "png_base64" and isinstance(raw_v, str):
+            if key in {"png_base64", "image_png_base64"} and isinstance(raw_v, str):
                 out[key] = f"<omitted:{len(raw_v)}_base64_chars>"
             else:
                 out[key] = _strip_image_blobs(raw_v)
@@ -297,9 +304,25 @@ def extract_linked_entity_ids(
         if isinstance(node, Mapping):
             for k, v in node.items():
                 key = str(k)
-                if key in {"experiment_id", "spawned_experiment_id", "parent_experiment_id", "related_experiment_ids"}:
+                if key in {
+                    "experiment_id",
+                    "linked_experiment_id",
+                    "spawned_experiment_id",
+                    "parent_experiment_id",
+                    "related_experiment_ids",
+                }:
                     _add(exp_ids, v)
-                elif key in {"run_id", "run_ids", "parent_run_id", "branch_run_id", "frontier_run_id", "promoted_from_run_id", "related_run_ids", "affected_run_ids"}:
+                elif key in {
+                    "run_id",
+                    "run_ids",
+                    "linked_run_id",
+                    "parent_run_id",
+                    "branch_run_id",
+                    "frontier_run_id",
+                    "promoted_from_run_id",
+                    "related_run_ids",
+                    "affected_run_ids",
+                }:
                     _add(run_ids, v)
                 elif key in {"incident_id", "incident_ids"}:
                     _add(inc_ids, v)

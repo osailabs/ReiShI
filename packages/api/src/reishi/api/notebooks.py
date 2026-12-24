@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from reishi.api.schemas import (
     NotebookItem,
 )
 from reishi.common.config import ReishiConfig
+from reishi.connectors.colab_cli import ColabCliError, ColabCliManager
 from reishi.storage.artifacts import ArtifactStore, RetentionPolicy, create_artifact_store
 from reishi.storage.database import DatabaseManager
 from reishi.storage.models import Notebook
@@ -210,11 +211,15 @@ class NotebookWorkbenchService:
         artifact_store: ArtifactStore | None = None,
         base_dir: Path | None = None,
         config_path: Path | None = None,
+        colab_manager: ColabCliManager | None = None,
+        on_telemetry_ingested: Callable[[], None] | None = None,
     ) -> None:
         self._db = db
         self._cfg = cfg
         self._base_dir = base_dir.resolve() if base_dir is not None else None
         self._config_path = config_path.resolve() if config_path is not None else None
+        self._colab_manager = colab_manager
+        self._on_telemetry_ingested = on_telemetry_ingested
         self._artifact_store: ArtifactStore = (
             artifact_store
             if artifact_store is not None
@@ -226,19 +231,41 @@ class NotebookWorkbenchService:
     def _artifact_key(self, notebook_id: str) -> str:
         return f"{self._prefix}/{notebook_id}.ipynb"
 
-    def _save_nb_doc(self, notebook_id: str, doc: dict[str, Any]) -> str:
+    def _resolve_artifact_key(self, notebook_id: str, notebook_uri: str | None = None) -> str:
+        if (
+            notebook_uri
+            and "://" not in notebook_uri
+            and not notebook_uri.startswith(("/", "\\"))
+        ):
+            return notebook_uri
+        return self._artifact_key(notebook_id)
+
+    def _save_nb_doc(
+        self,
+        notebook_id: str,
+        doc: dict[str, Any],
+        *,
+        notebook_uri: str | None = None,
+    ) -> str:
         payload = json.dumps(doc, indent=2, ensure_ascii=False).encode("utf-8")
+        key = self._resolve_artifact_key(notebook_id, notebook_uri)
         record = self._artifact_store.put_bytes(
-            self._artifact_key(notebook_id),
+            key,
             payload,
             retention_policy=RetentionPolicy.MILESTONE,
             kind="notebook",
             metadata={"nbformat": "4.5"},
         )
-        return record.uri
+        return record.key
 
-    def _load_nb_doc(self, notebook_id: str) -> dict[str, Any]:
-        raw = self._artifact_store.get_bytes(self._artifact_key(notebook_id))
+    def _load_nb_doc(
+        self,
+        notebook_id: str,
+        *,
+        notebook_uri: str | None = None,
+    ) -> dict[str, Any]:
+        key = self._resolve_artifact_key(notebook_id, notebook_uri)
+        raw = self._artifact_store.get_bytes(key)
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise NotebookValidationError(f"Notebook '{notebook_id}' JSON root must be an object.")
@@ -331,8 +358,9 @@ class NotebookWorkbenchService:
             if row is None:
                 raise NotebookNotFoundError(f"Notebook '{notebook_id}' not found.")
             item = _notebook_to_item(row)
+            row_uri = row.notebook_uri
 
-        doc = self._load_nb_doc(canonical_id)
+        doc = self._load_nb_doc(canonical_id, notebook_uri=row_uri)
         return NotebookDetail(
             **item.model_dump(),
             nbformat=int(doc.get("nbformat", 4)),
@@ -348,7 +376,7 @@ class NotebookWorkbenchService:
         source: str | None = None,
         timeout_sec: float = 15.0,
     ) -> NotebookExecuteResult:
-        """Execute a code cell in a bounded, secret-stripped child Python subprocess."""
+        """Execute a code cell on a live Colab kernel (`colab:<session>`) or bounded local Python subprocess."""
         canonical_id = _canonical_notebook_uuid(notebook_id)
         if canonical_id is None:
             raise NotebookNotFoundError(f"Notebook '{notebook_id}' not found.")
@@ -356,8 +384,11 @@ class NotebookWorkbenchService:
             row = sess.get(Notebook, canonical_id)
             if row is None:
                 raise NotebookNotFoundError(f"Notebook '{notebook_id}' not found.")
+            kernel_target = row.kernel_target
+            linked_run_id = row.linked_run_id
+            row_uri = row.notebook_uri
 
-        doc = self._load_nb_doc(canonical_id)
+        doc = self._load_nb_doc(canonical_id, notebook_uri=row_uri)
         raw_cells = doc.get("cells")
         if not isinstance(raw_cells, list) or cell_index < 0 or cell_index >= len(raw_cells):
             raise NotebookValidationError(
@@ -371,49 +402,100 @@ class NotebookWorkbenchService:
 
         if source is not None:
             cell["source"] = _to_nb_source(source)
-        code = _from_nb_source(cell.get("source", ""))
+        eff_source = _from_nb_source(cell.get("source", ""))
 
-        env = self._build_sandboxed_env()
-        cwd = str(self._base_dir) if self._base_dir is not None and self._base_dir.is_dir() else None
-        start = time.perf_counter()
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", code],
-                timeout=timeout_sec,
-                capture_output=True,
-                text=True,
-                env=env,
-                cwd=cwd,
-                check=False,
+        image_png_base64: str | None = None
+        if kernel_target.startswith("colab:"):
+            session_name = kernel_target.removeprefix("colab:").strip()
+            if not session_name:
+                raise NotebookValidationError(
+                    f"Colab notebook '{notebook_id}' has an empty session name in kernel_target."
+                )
+            if self._colab_manager is None:
+                raise NotebookValidationError(
+                    "Colab CLI manager is not configured for this notebook."
+                )
+            start = time.perf_counter()
+            try:
+                colab_res = self._colab_manager.exec_kernel(
+                    session_name,
+                    eff_source,
+                    timeout_sec=float(timeout_sec),
+                    notebook_id=canonical_id,
+                    append_to_notebook=False,
+                    run_id=linked_run_id,
+                )
+                stdout = colab_res.stdout
+                stderr = colab_res.stderr
+                returncode = colab_res.returncode
+                elapsed_ms = colab_res.elapsed_ms
+                image_png_base64 = colab_res.image_png_base64
+                if (
+                    (colab_res.ingested_steps > 0 or colab_res.ingested_evals > 0)
+                    and self._on_telemetry_ingested is not None
+                ):
+                    self._on_telemetry_ingested()
+            except (ColabCliError, ValueError) as exc:
+                stdout = ""
+                stderr = str(exc)
+                returncode = 1
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+        else:
+            env = self._build_sandboxed_env()
+            cwd = (
+                str(self._base_dir)
+                if self._base_dir is not None and self._base_dir.is_dir()
+                else None
             )
-            stdout = proc.stdout
-            stderr = proc.stderr
-            returncode = proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            stdout = (
-                exc.stdout.decode("utf-8", errors="replace")
-                if isinstance(exc.stdout, bytes)
-                else (exc.stdout or "")
-            )
-            stderr_prefix = (
-                exc.stderr.decode("utf-8", errors="replace")
-                if isinstance(exc.stderr, bytes)
-                else (exc.stderr or "")
-            )
-            stderr = f"{stderr_prefix}\nCell execution timed out after {timeout_sec:.1f}s.".lstrip()
-            returncode = -1
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
+            start = time.perf_counter()
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", eff_source],
+                    timeout=timeout_sec,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    cwd=cwd,
+                    check=False,
+                )
+                stdout = proc.stdout
+                stderr = proc.stderr
+                returncode = proc.returncode
+            except subprocess.TimeoutExpired as exc:
+                stdout = (
+                    exc.stdout.decode("utf-8", errors="replace")
+                    if isinstance(exc.stdout, bytes)
+                    else (exc.stdout or "")
+                )
+                stderr_prefix = (
+                    exc.stderr.decode("utf-8", errors="replace")
+                    if isinstance(exc.stderr, bytes)
+                    else (exc.stderr or "")
+                )
+                stderr = (
+                    f"{stderr_prefix}\nCell execution timed out after {timeout_sec:.1f}s.".lstrip()
+                )
+                returncode = -1
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         outputs: list[dict[str, Any]] = []
         if stdout:
             outputs.append({"output_type": "stream", "name": "stdout", "text": stdout})
         if stderr:
             outputs.append({"output_type": "stream", "name": "stderr", "text": stderr})
+        if image_png_base64:
+            outputs.append(
+                {
+                    "output_type": "display_data",
+                    "data": {"image/png": image_png_base64},
+                    "metadata": {},
+                }
+            )
 
         prev_count = cell.get("execution_count")
         cell["execution_count"] = (prev_count + 1) if isinstance(prev_count, int) else 1
         cell["outputs"] = outputs
-        uri = self._save_nb_doc(canonical_id, doc)
+        uri = self._save_nb_doc(canonical_id, doc, notebook_uri=row_uri)
 
         now = _utc_now()
         with self._db.session() as sess:

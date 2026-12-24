@@ -46,6 +46,15 @@ from reishi.api.schemas import (
     AutoIngestStatusResponse,
     AutoIngestUploadRequest,
     CapabilityThresholdItem,
+    ColabAuthStatusResponse,
+    ColabExecRequest,
+    ColabExecResponse,
+    ColabOAuthStartResponse,
+    ColabSessionItem,
+    ColabSessionListResponse,
+    ColabSessionStartRequest,
+    ColabStopRequest,
+    ColabStopResponse,
     ComparePointItem,
     CompareRunsResponse,
     CompareSeriesItem,
@@ -128,6 +137,7 @@ from reishi.connectors.auto_ingest import (
     IngestArtifactInput,
     UniversalAutoIngester,
 )
+from reishi.connectors.colab_cli import ColabCliError, ColabCliManager
 from reishi.corpus.dataset_export import (
     DatasetExportOptions,
     ExportFormat,
@@ -454,6 +464,7 @@ def create_app(
     relay_secret: str | None = None,
     static_dist_dir: Path | None = None,
     trusted_proxy_hosts: frozenset[str] = frozenset({"127.0.0.1", "::1"}),
+    colab_manager: ColabCliManager | None = None,
 ) -> FastAPI:
     """Build and configure the Layer 3 FastAPI backend for ReiShI."""
     db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=base_dir)
@@ -478,11 +489,29 @@ def create_app(
         base_dir=base_dir,
         relay_secret=relay_secret,
     )
+    colab_mgr = (
+        colab_manager
+        if colab_manager is not None
+        else ColabCliManager(
+            cfg,
+            base_dir=base_dir,
+            db=db,
+            artifact_store=artifact_store,
+        )
+    )
+
+    def _invalidate_and_refresh_reader() -> None:
+        with reader_lock:
+            reader.invalidate()
+            reader.refresh(force=True)
+
     notebook_service = NotebookWorkbenchService(
         db,
         cfg,
         artifact_store=artifact_store,
         base_dir=base_dir,
+        colab_manager=colab_mgr,
+        on_telemetry_ingested=_invalidate_and_refresh_reader,
     )
 
     @asynccontextmanager
@@ -508,6 +537,7 @@ def create_app(
     app.state.duckdb_reader = reader
     app.state.relay = relay_service
     app.state.notebooks = notebook_service
+    app.state.colab_manager = colab_mgr
 
     app.add_middleware(
         CORSMiddleware,
@@ -2263,6 +2293,143 @@ def create_app(
                 "X-Reishi-Sealed-Audit-Excluded": "true",
             },
         )
+
+    # -----------------------------------------------------------------------
+    # 14. Google Colab CLI OAuth & Session Orchestration (/api/colab/*)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/colab/auth/status", response_model=ColabAuthStatusResponse)
+    def get_colab_auth_status(
+        include_usage: Annotated[bool, Query()] = True,
+    ) -> ColabAuthStatusResponse:
+        st = colab_mgr.get_auth_status(include_usage=include_usage)
+        return ColabAuthStatusResponse(**st.model_dump())
+
+    @app.post("/api/colab/auth/oauth/start", response_model=ColabOAuthStartResponse)
+    def start_colab_oauth() -> ColabOAuthStartResponse:
+        res = colab_mgr.start_oauth_login()
+        return ColabOAuthStartResponse(**res.model_dump())
+
+    @app.get("/api/colab/sessions", response_model=ColabSessionListResponse)
+    def list_colab_sessions() -> ColabSessionListResponse:
+        data = colab_mgr.list_sessions()
+        return ColabSessionListResponse(
+            cli_installed=bool(data["cli_installed"]),
+            authenticated=bool(data["authenticated"]),
+            usage_summary=data.get("usage_summary"),
+            sessions=[ColabSessionItem(**item) for item in data.get("sessions", [])],
+        )
+
+    @app.post(
+        "/api/colab/sessions",
+        response_model=ColabSessionItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def start_colab_session(payload: ColabSessionStartRequest) -> ColabSessionItem:
+        try:
+            info = colab_mgr.start_session(
+                payload.session_name,
+                gpu=payload.gpu,
+                tpu=payload.tpu,
+                high_mem=payload.high_mem,
+                experiment_id=payload.experiment_id,
+                run_id=payload.run_id,
+                configure_ssh=payload.configure_ssh,
+                bootstrap_export_cell=payload.bootstrap_export_cell,
+                create_notebook=payload.create_notebook,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except ColabCliError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        return ColabSessionItem(**info.model_dump())
+
+    @app.post("/api/colab/sessions/{session_name}/exec", response_model=ColabExecResponse)
+    def exec_colab_session(
+        session_name: str,
+        payload: ColabExecRequest,
+    ) -> ColabExecResponse:
+        try:
+            if payload.mode == "ssh":
+                result = colab_mgr.exec_ssh(
+                    session_name,
+                    payload.code_or_command,
+                    timeout_sec=payload.timeout_sec,
+                    notebook_id=payload.notebook_id,
+                    append_to_notebook=payload.append_to_notebook,
+                    run_id=payload.run_id,
+                    eval_suite_id=payload.eval_suite_id,
+                    ingest_logs=payload.ingest_logs,
+                )
+            else:
+                result = colab_mgr.exec_kernel(
+                    session_name,
+                    payload.code_or_command,
+                    timeout_sec=payload.timeout_sec,
+                    capture_image=payload.capture_image,
+                    notebook_id=payload.notebook_id,
+                    append_to_notebook=payload.append_to_notebook,
+                    run_id=payload.run_id,
+                    eval_suite_id=payload.eval_suite_id,
+                    ingest_logs=payload.ingest_logs,
+                )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except ColabCliError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            _invalidate_and_refresh_reader()
+
+        return ColabExecResponse(**result.model_dump())
+
+    @app.post("/api/colab/sessions/{session_name}/stop", response_model=ColabStopResponse)
+    def stop_colab_session(
+        session_name: str,
+        payload: ColabStopRequest | None = None,
+    ) -> ColabStopResponse:
+        opts = payload if payload is not None else ColabStopRequest()
+        try:
+            if opts.restart_only:
+                res = colab_mgr.restart_kernel(session_name)
+                return ColabStopResponse(
+                    session_name=str(res["session_name"]),
+                    action="restart_kernel",
+                    ok=bool(res.get("restarted", True)),
+                    detail=str(res.get("detail", "Kernel restarted.")),
+                )
+            res = colab_mgr.stop_session(
+                session_name,
+                remove_ssh_config=opts.remove_ssh_config,
+            )
+            return ColabStopResponse(
+                session_name=str(res["session_name"]),
+                action="stop",
+                ok=bool(res.get("stopped", True)),
+                detail=str(res.get("detail", "Session stopped.")),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except ColabCliError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
 
     # -----------------------------------------------------------------------
     # Optional SPA Static Fallback (registered AFTER all /api/* routes)

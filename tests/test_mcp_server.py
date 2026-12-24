@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from reishi.common.enums import (
     Verdict,
 )
 from reishi.common.flops import ModelFlopSpec, direct_flops_per_token
+from reishi.connectors.colab_cli import ColabCliManager
 from reishi.connectors.literature_feed import ExternalLiteratureIngester
 from reishi.mcp import (
     ChartRenderResult,
@@ -47,8 +49,10 @@ from reishi.storage.archive_repo import (
     RunSummaryUpdate,
     WaterfallEntryCreate,
 )
+from reishi.storage.artifacts import LocalArtifactStore
 from reishi.storage.database import DatabaseManager, DatabaseRole, RolePermissionError
 from reishi.storage.incident_repo import IncidentRepository, IncidentResolution, IncidentUpsert
+from reishi.storage.mcp_traces import McpTraceLogger, read_mcp_traces
 from reishi.storage.models import (
     ApprovalRequest,
     CapabilityThreshold,
@@ -58,7 +62,9 @@ from reishi.storage.models import (
     MetaEfficiencySnapshot,
     ModelProvider,
     MultiplierWaterfall,
+    Notebook,
     OperatorEval,
+    OperatorJournal,
     ResearchThread,
     Run,
     TransferDriftCheck,
@@ -133,6 +139,14 @@ EXPECTED_TOOLS = {
     "check_transfer_drift",
     "evaluate_operator_metrics",
     "refresh_telemetry_cache",
+    # Google Colab CLI agent control — 7 tools
+    "colab_auth_status",
+    "colab_start_session",
+    "colab_list_sessions",
+    "colab_run_cell",
+    "colab_ssh_exec",
+    "colab_sync_files",
+    "colab_stop_session",
 }
 
 
@@ -763,7 +777,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 60
+            assert len(tools) == 67
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )
@@ -1990,6 +2004,14 @@ def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> N
 
     try:
         with ReishiMcpService(cfg, base_dir=base_dir) as svc:
+            # Verify ColabCliManager is lazily instantiated only on first use and uses MCP_OPERATOR write_db
+            assert svc._colab_manager is None
+            lazy_mgr = svc._get_colab_manager()
+            assert isinstance(lazy_mgr, ColabCliManager)
+            assert lazy_mgr._db is svc.write_db
+            assert svc.write_db.role == DatabaseRole.MCP_OPERATOR
+            assert svc._get_colab_manager() is lazy_mgr
+
             mutating_calls: list[tuple[str, Any]] = [
                 ("enqueue_idea", lambda: svc.enqueue_idea(" ", "t", "d")),
                 ("update_idea_status", lambda: svc.update_idea_status("", "id", "deferred")),
@@ -2019,6 +2041,36 @@ def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> N
                     lambda: svc.check_transfer_drift("", [0.5, 0.4, 0.3], [0.5, 0.6, 0.7]),
                 ),
                 ("evaluate_operator_metrics", lambda: svc.evaluate_operator_metrics("", "op-1")),
+                (
+                    "colab_start_session",
+                    lambda: svc.colab_start_session(idempotency_key="", session_name="s1"),
+                ),
+                (
+                    "colab_run_cell",
+                    lambda: svc.colab_run_cell(
+                        idempotency_key="", session_name="s1", code="print(1)"
+                    ),
+                ),
+                (
+                    "colab_ssh_exec",
+                    lambda: svc.colab_ssh_exec(
+                        idempotency_key="", session_name="s1", command="nvidia-smi"
+                    ),
+                ),
+                (
+                    "colab_sync_files",
+                    lambda: svc.colab_sync_files(
+                        idempotency_key="",
+                        session_name="s1",
+                        direction="upload",
+                        local_path="/tmp/a.py",
+                        remote_path="/content/a.py",
+                    ),
+                ),
+                (
+                    "colab_stop_session",
+                    lambda: svc.colab_stop_session(idempotency_key="", session_name="s1"),
+                ),
             ]
             for tool_name, fn in mutating_calls:
                 with pytest.raises(ValueError, match="idempotency_key"):
@@ -2074,3 +2126,405 @@ def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> N
             assert _call_json("list_sweeps", {})["count"] == 0
     finally:
         orch_db.dispose()
+
+
+_TINY_COLAB_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def test_colab_mcp_tools_end_to_end_and_trace_logging(tmp_path: Path) -> None:
+    env = _seed_populated_env(tmp_path)
+    cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+    exp_cand_id: str = env["exp_cand_id"]
+    active_run_id: str = env["active_run_id"]
+
+    ssh_cfg = tmp_path / ".ssh" / "config"
+    ssh_cfg.parent.mkdir(parents=True, exist_ok=True)
+    ssh_cfg.write_text("Host keep-existing\n    HostName 10.0.0.2\n", encoding="utf-8")
+    (ssh_cfg.parent / "id_ed25519.pub").write_text("ssh-ed25519 AAAAMCPTEST\n", encoding="utf-8")
+
+    store = LocalArtifactStore(tmp_path / "colab_artifacts")
+    write_db = DatabaseManager.from_config(cfg, role=DatabaseRole.MCP_OPERATOR, base_dir=base_dir)
+    parquet_root = (base_dir / cfg.analytics_db.local_parquet_root).resolve()
+    ttl_reader = DuckDBTelemetryReader(parquet_root=parquet_root, refresh_ttl_sec=60.0)
+    trace_logger = McpTraceLogger(cfg, base_dir=base_dir, session_id="sess_colab_mcp_e2e")
+
+    recorded_cmds: list[tuple[list[str], str | None]] = []
+
+    def mock_runner(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        **_kw: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append((list(cmd), input))
+        if cmd[1] == "version":
+            return subprocess.CompletedProcess(cmd, 0, stdout="google-colab-cli 0.8.5\n", stderr="")
+        sub = cmd[2]
+        if sub == "whoami":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Authenticated as colab-agent@osailabs.org\n"
+                    "Scopes: https://www.googleapis.com/auth/colaboratory\n"
+                ),
+                stderr="",
+            )
+        if sub == "usage":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="Compute units remaining: 77.5 (Pro+)\n", stderr=""
+            )
+        if sub == "new":
+            return subprocess.CompletedProcess(cmd, 0, stdout="Created session t4_mcp (T4)\n", stderr="")
+        if sub == "url":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="https://colab.research.google.com/drive/mcpSession01\n", stderr=""
+            )
+        if sub == "sessions":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="NAME    HARDWARE  STATUS\nt4_mcp  T4        running\n",
+                stderr="",
+            )
+        if sub == "exec":
+            if "--output-image" in cmd:
+                img_idx = cmd.index("--output-image") + 1
+                Path(cmd[img_idx]).write_bytes(_TINY_COLAB_PNG)
+            if input and "REISHI_COLAB_BRIDGE_READY" in input:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "Device: Tesla T4 (15.0GB)\n"
+                        "REISHI_COLAB_BRIDGE_READY session=t4_mcp gpu=Tesla T4 (15.0GB) run_id=colab_mcp_run_1\n"
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Device: Tesla T4 (15.0GB)\n"
+                    "step=10 | loss=2.50 | val_bpb=1.22 | lr=0.0003 | tokens=262144 | flops=7.5e13 | mfu=0.39 | step_ms=110.0\n"
+                    "step=20 | loss=2.18 | val_bpb=1.09 | lr=0.0003 | tokens=524288 | flops=1.5e14 | mfu=0.41 | step_ms=105.0\n"
+                ),
+                stderr="",
+            )
+        if sub == "ssh":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Tesla T4, 15360 MiB\n"
+                    "step=30 | loss=1.98 | val_bpb=1.01 | lr=0.0003 | tokens=786432 | flops=2.25e14 | mfu=0.42 | step_ms=102.0\n"
+                ),
+                stderr="",
+            )
+        if sub in {"upload", "download", "restart-kernel", "stop"}:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{sub} ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"unexpected cmd: {cmd}")
+
+    mgr = ColabCliManager(
+        cfg,
+        base_dir=base_dir,
+        db=write_db,
+        artifact_store=store,
+        binary="/usr/local/bin/colab",
+        ssh_config_path=ssh_cfg,
+        subprocess_runner=mock_runner,
+    )
+
+    try:
+        with ReishiMcpService(
+            cfg,
+            base_dir=base_dir,
+            write_db=write_db,
+            telemetry=ttl_reader,
+            colab_manager=mgr,
+        ) as svc:
+            server = create_mcp_server(
+                cfg,
+                base_dir=base_dir,
+                service=svc,
+                trace_logger=trace_logger,
+            )
+
+            def _call(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], list[types.ImageContent]]:
+                res = asyncio.run(server.call_tool(name, args))
+                blocks = res.content if hasattr(res, "content") else res
+                txt = [b for b in blocks if isinstance(b, types.TextContent)]
+                imgs = [b for b in blocks if isinstance(b, types.ImageContent)]
+                assert len(txt) == 1
+                parsed = json.loads(txt[0].text)
+                assert isinstance(parsed, dict)
+                return parsed, imgs
+
+            # 1. colab_auth_status
+            auth_data, _ = _call("colab_auth_status", {"include_usage": True})
+            assert auth_data["cli_installed"] is True
+            assert auth_data["authenticated"] is True
+            assert auth_data["email"] == "colab-agent@osailabs.org"
+            assert auth_data["keychain_backed"] is True
+            assert auth_data["usage_summary"] == "Compute units remaining: 77.5 (Pro+)"
+
+            # 2. colab_start_session -> .ipynb + ReiShI export cell + ~/.ssh/config + ClusterNode + Journal
+            started, _ = _call(
+                "colab_start_session",
+                {
+                    "idempotency_key": "colab-start-1",
+                    "session_name": "t4_mcp",
+                    "gpu": "T4",
+                    "experiment_id": exp_cand_id,
+                    "run_id": active_run_id,
+                    "configure_ssh": True,
+                    "bootstrap_export_cell": True,
+                    "create_notebook": True,
+                    "session_id": "mcp-colab-test",
+                },
+            )
+            assert started["session_name"] == "t4_mcp"
+            assert started["hardware"] == "T4"
+            assert started["gpu"] == "T4"
+            assert started["ssh_host_alias"] == "reishi-colab-t4_mcp"
+            assert started["ssh_command"] == "ssh reishi-colab-t4_mcp"
+            assert started["ssh_key_available"] is True
+            assert started["bootstrap_ok"] is True
+            nb_id = started["notebook_id"]
+            assert isinstance(nb_id, str) and nb_id
+
+            # Idempotent replay does not invoke subprocess_runner again
+            cmd_count_after_start = len(recorded_cmds)
+            started_replay, _ = _call(
+                "colab_start_session",
+                {
+                    "idempotency_key": "colab-start-1",
+                    "session_name": "t4_mcp",
+                    "gpu": "T4",
+                },
+            )
+            assert started_replay == started
+            assert len(recorded_cmds) == cmd_count_after_start
+
+            # Verify ~/.ssh/config block written while preserving existing Host
+            ssh_text = ssh_cfg.read_text(encoding="utf-8")
+            assert "Host keep-existing" in ssh_text
+            assert "# >>> reishi-colab-t4_mcp >>>" in ssh_text
+            assert "ProxyCommand /usr/local/bin/colab --auth=oauth2 ssh --proxy-mode -s t4_mcp --gpu T4" in ssh_text
+
+            # Verify ClusterNode upserted, Notebook created with ReiShI export cell, and OperatorJournal logged
+            with orch_db.session() as sess:
+                node = sess.get(ClusterNode, "colab:t4_mcp")
+                assert node is not None
+                assert node.connector_kind == "colab_pull"
+                assert node.hardware_sku == "Colab-T4"
+                assert node.health_status == "healthy"
+                assert node.free_gpus == 1
+
+                nb = sess.get(Notebook, nb_id)
+                assert nb is not None
+                assert nb.kernel_target == "colab:t4_mcp"
+                nb_doc = json.loads(store.get_bytes(nb.notebook_uri).decode("utf-8"))
+                assert len(nb_doc["cells"]) == 2
+                assert "reishi_log_step" in "".join(nb_doc["cells"][1]["source"])
+                assert "REISHI_COLAB_BRIDGE_READY" in "".join(nb_doc["cells"][1]["outputs"][0]["text"])
+
+                journals = list(
+                    sess.execute(
+                        sa.select(OperatorJournal).where(
+                            OperatorJournal.session_id == "mcp-colab-test"
+                        )
+                    ).scalars()
+                )
+                assert len(journals) == 1
+                assert journals[0].action_type == "handoff_note"
+                assert "t4_mcp" in journals[0].summary
+
+            # 3. colab_list_sessions
+            listed, _ = _call("colab_list_sessions", {})
+            assert listed["cli_installed"] is True
+            assert listed["authenticated"] is True
+            assert listed["usage_summary"] == "Compute units remaining: 77.5 (Pro+)"
+            assert len(listed["sessions"]) == 1
+            assert listed["sessions"][0]["session_name"] == "t4_mcp"
+            assert listed["sessions"][0]["notebook_id"] == nb_id
+            assert listed["sessions"][0]["ssh_host_alias"] == "reishi-colab-t4_mcp"
+
+            # 4. colab_run_cell -> Parquet telemetry ingested + TTL DuckDB refreshed + .ipynb cell appended + PNG block
+            prev_refresh_count = svc.telemetry.get_lifecycle_stats()["refresh_count"]
+            cell_res, cell_imgs = _call(
+                "colab_run_cell",
+                {
+                    "idempotency_key": "colab-cell-1",
+                    "session_name": "t4_mcp",
+                    "code": "reishi_log_step(10, 2.50, val_bpb=1.22)\nreishi_log_step(20, 2.18, val_bpb=1.09)",
+                    "run_id": "colab_mcp_run_1",
+                    "env": {"REISHI_RUN_ID": "colab_mcp_run_1"},
+                    "capture_image": True,
+                },
+            )
+            assert cell_res["mode"] == "kernel_exec"
+            assert cell_res["returncode"] == 0
+            assert cell_res["ingested_steps"] == 2
+            assert cell_res["ingested_evals"] >= 1
+            assert cell_res["notebook_id"] == nb_id
+            assert cell_res["cell_index"] == 2
+            assert len(cell_imgs) == 1
+            assert base64.b64decode(cell_imgs[0].data) == _TINY_COLAB_PNG
+
+            # DuckDB telemetry cache must be invalidated & refreshed immediately despite 60s TTL
+            assert svc.telemetry.get_lifecycle_stats()["refresh_count"] > prev_refresh_count
+            q_steps = svc.query_metrics_sql(
+                "SELECT step, train_loss FROM step_metrics "
+                "WHERE run_id = 'colab_mcp_run_1' ORDER BY step"
+            )
+            assert [int(r[0]) for r in q_steps["rows"]] == [10, 20]
+
+            # 5. colab_ssh_exec -> executes SSH command, ingests step 30, refreshes DuckDB, appends cell 3
+            ssh_res, _ = _call(
+                "colab_ssh_exec",
+                {
+                    "idempotency_key": "colab-ssh-1",
+                    "session_name": "t4_mcp",
+                    "command": "nvidia-smi && python train.py --step 30",
+                    "run_id": "colab_mcp_run_1",
+                },
+            )
+            assert ssh_res["mode"] == "ssh_exec"
+            assert ssh_res["returncode"] == 0
+            assert ssh_res["ingested_steps"] == 1
+            assert ssh_res["notebook_id"] == nb_id
+            assert ssh_res["cell_index"] == 3
+
+            q_steps_after_ssh = svc.query_metrics_sql(
+                "SELECT step FROM step_metrics WHERE run_id = 'colab_mcp_run_1' ORDER BY step"
+            )
+            assert [int(r[0]) for r in q_steps_after_ssh["rows"]] == [10, 20, 30]
+
+            # Verify .ipynb now has 4 cells (md header, export bridge, kernel cell, ssh cell)
+            with orch_db.session() as sess:
+                nb_updated = sess.get(Notebook, nb_id)
+                assert nb_updated is not None
+                nb_doc2 = json.loads(store.get_bytes(nb_updated.notebook_uri).decode("utf-8"))
+                assert len(nb_doc2["cells"]) == 4
+                assert "reishi_log_step(10" in "".join(nb_doc2["cells"][2]["source"])
+                assert any(
+                    o.get("output_type") == "display_data" for o in nb_doc2["cells"][2]["outputs"]
+                )
+                assert "".join(nb_doc2["cells"][3]["source"]).startswith("# %% [ssh] nvidia-smi")
+
+            # 6. colab_sync_files (upload + download)
+            local_script = tmp_path / "train_colab.py"
+            local_script.write_text("print('train')\n", encoding="utf-8")
+            up_res, _ = _call(
+                "colab_sync_files",
+                {
+                    "idempotency_key": "colab-up-1",
+                    "session_name": "t4_mcp",
+                    "direction": "upload",
+                    "local_path": str(local_script),
+                    "remote_path": "/content/train_colab.py",
+                },
+            )
+            assert up_res["ok"] is True
+            assert up_res["direction"] == "upload"
+
+            local_ckpt = tmp_path / "downloaded.pt"
+            down_res, _ = _call(
+                "colab_sync_files",
+                {
+                    "idempotency_key": "colab-down-1",
+                    "session_name": "t4_mcp",
+                    "direction": "download",
+                    "local_path": str(local_ckpt),
+                    "remote_path": "/content/model.pt",
+                },
+            )
+            assert down_res["ok"] is True
+            assert down_res["direction"] == "download"
+
+            # 7. colab_stop_session (restart_only=True, then full stop)
+            restart_res, _ = _call(
+                "colab_stop_session",
+                {
+                    "idempotency_key": "colab-restart-1",
+                    "session_name": "t4_mcp",
+                    "restart_only": True,
+                    "session_id": "mcp-colab-test",
+                },
+            )
+            assert restart_res["restarted"] is True
+
+            stop_res, _ = _call(
+                "colab_stop_session",
+                {
+                    "idempotency_key": "colab-stop-1",
+                    "session_name": "t4_mcp",
+                    "restart_only": False,
+                    "remove_ssh_config": True,
+                    "session_id": "mcp-colab-test",
+                },
+            )
+            assert stop_res["stopped"] is True
+            assert stop_res["ssh_config_removed"] is True
+            assert stop_res["cluster_node_offline"] is True
+
+            # Verify ~/.ssh/config entry cleaned up while keeping unrelated Host
+            ssh_after = ssh_cfg.read_text(encoding="utf-8")
+            assert "reishi-colab-t4_mcp" not in ssh_after
+            assert "Host keep-existing" in ssh_after
+
+            # Verify ClusterNode marked offline and OperatorJournal recorded stop + restart
+            with orch_db.session() as sess:
+                node_after = sess.get(ClusterNode, "colab:t4_mcp")
+                assert node_after is not None
+                assert node_after.health_status == "offline"
+                assert node_after.free_gpus == 0
+
+                journals_after = list(
+                    sess.execute(
+                        sa.select(OperatorJournal).where(
+                            OperatorJournal.session_id == "mcp-colab-test"
+                        )
+                    ).scalars()
+                )
+                assert len(journals_after) == 3
+                assert any("Stopped Google Colab session" in j.summary for j in journals_after)
+    finally:
+        trace_logger.close()
+        ttl_reader.close()
+        write_db.dispose()
+        orch_db.dispose()
+
+    # Verify all 7 Colab MCP tools were automatically trace-logged with proper categories & stripped PNG
+    traces = read_mcp_traces(cfg, base_dir=base_dir, include_remote=False)
+    by_tool: dict[str, list[Any]] = {}
+    for rec in traces:
+        by_tool.setdefault(rec.tool_name, []).append(rec)
+
+    assert by_tool["colab_auth_status"][0].tool_category == "observe"
+    assert by_tool["colab_list_sessions"][0].tool_category == "observe"
+    for exec_tool in (
+        "colab_start_session",
+        "colab_run_cell",
+        "colab_ssh_exec",
+        "colab_sync_files",
+        "colab_stop_session",
+    ):
+        assert by_tool[exec_tool][0].tool_category == "execution"
+        assert by_tool[exec_tool][0].status == "ok"
+        assert by_tool[exec_tool][0].idempotency_key is not None
+
+    # Base64 PNG blob from colab_run_cell must be stripped in trace log
+    run_cell_trace_resp = by_tool["colab_run_cell"][0].response
+    assert isinstance(run_cell_trace_resp, list)
+    assert run_cell_trace_resp[0]["type"] == "image"
+    assert run_cell_trace_resp[0]["omitted_base64_chars"] == len(
+        base64.b64encode(_TINY_COLAB_PNG).decode("ascii")
+    )

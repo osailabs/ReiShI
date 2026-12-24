@@ -6,6 +6,12 @@ import type {
   AutoIngestScanS3Request,
   AutoIngestStatusResponse,
   AutoIngestUploadRequest,
+  ColabAuthStatus,
+  ColabExecResponse,
+  ColabOAuthStartResult,
+  ColabSessionItem,
+  ColabSessionListResponse,
+  ColabStopSessionResponse,
   CompareRunsResponse,
   CompareXAxis,
   ConnectorsResponse,
@@ -15,6 +21,7 @@ import type {
   DatasetDownloadResult,
   DatasetExportFormat,
   DatasetExportSummaryResponse,
+  ExecColabSessionRequest,
   ExperimentItem,
   ExperimentsResponse,
   FrontierViewResponse,
@@ -41,6 +48,8 @@ import type {
   RunTelemetryResponse,
   SealedAuditAlertsResponse,
   SealedAuditResultsResponse,
+  StartColabSessionRequest,
+  StopColabSessionRequest,
 } from './types';
 
 export class ApiError extends Error {
@@ -231,6 +240,39 @@ export const reishiApi = {
 
   getNotebookGatewayStatus: () =>
     requestJson<NotebookGatewayStatus>('/api/notebooks/gateway-status'),
+
+  getColabAuthStatus: () => requestJson<ColabAuthStatus>('/api/colab/auth/status'),
+
+  startColabOAuth: () =>
+    requestJson<ColabOAuthStartResult>('/api/colab/auth/oauth/start', {
+      method: 'POST',
+    }),
+
+  getColabSessions: () => requestJson<ColabSessionListResponse>('/api/colab/sessions'),
+
+  startColabSession: (body: StartColabSessionRequest) =>
+    requestJson<ColabSessionItem>('/api/colab/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  execColabSession: (sessionName: string, body: ExecColabSessionRequest) =>
+    requestJson<ColabExecResponse>(
+      `/api/colab/sessions/${encodeURIComponent(sessionName)}/exec`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  stopColabSession: (sessionName: string, body: StopColabSessionRequest = {}) =>
+    requestJson<ColabStopSessionResponse>(
+      `/api/colab/sessions/${encodeURIComponent(sessionName)}/stop`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
 
   getAuthStatus: () => requestJson<AuthStatusResponse>('/api/auth/status'),
 

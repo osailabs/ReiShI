@@ -42,6 +42,7 @@ from reishi.common.flops import (
 from reishi.common.paths import classify_code_zone, resolve_path
 from reishi.common.provenance import compute_config_hash
 from reishi.connectors.auto_ingest import IngestArtifactInput, UniversalAutoIngester
+from reishi.connectors.colab_cli import ColabCliManager
 from reishi.connectors.literature_feed import (
     ExternalLiteratureIngester,
     LiteratureIngestBatch,
@@ -85,6 +86,7 @@ from reishi.storage.archive_repo import (
     RunSummaryUpdate,
     ThreadStatus,
 )
+from reishi.storage.artifacts import create_artifact_store
 from reishi.storage.database import DatabaseManager, DatabaseRole, RolePermissionError
 from reishi.storage.incident_repo import (
     ErrorEventCreate,
@@ -259,12 +261,15 @@ class ReishiMcpService:
         read_db: DatabaseManager | None = None,
         write_db: DatabaseManager | None = None,
         telemetry: DuckDBTelemetryReader | None = None,
+        colab_manager: ColabCliManager | None = None,
     ) -> None:
         self.cfg = cfg
         self.base_dir = base_dir
         self._owns_read_db = read_db is None
         self._owns_write_db = write_db is None
         self._owns_telemetry = telemetry is None
+        self._colab_manager: ColabCliManager | None = colab_manager
+        self._colab_lock = threading.Lock()
 
         if read_db is not None and read_db.role not in _ALLOWED_READ_ROLES:
             raise RolePermissionError(
@@ -302,6 +307,18 @@ class ReishiMcpService:
 
     def _refresh_telemetry(self) -> None:
         self.telemetry.refresh()
+
+    def _get_colab_manager(self) -> ColabCliManager:
+        if self._colab_manager is None:
+            with self._colab_lock:
+                if self._colab_manager is None:
+                    self._colab_manager = ColabCliManager(
+                        self.cfg,
+                        base_dir=self.base_dir,
+                        db=self.write_db,
+                        artifact_store=create_artifact_store(self.cfg, base_dir=self.base_dir),
+                    )
+        return self._colab_manager
 
     def _get_cached_idem(self, op: str, key: str) -> dict[str, Any] | None:
         with self._idem_lock:
@@ -3104,6 +3121,205 @@ class ReishiMcpService:
             "refreshed": refreshed,
             **self.telemetry.get_lifecycle_stats(),
         }
+
+    # ------------------------------------------------------------------
+    # Google Colab CLI Runtime, SSH ProxyCommand & Notebook Control
+    # ------------------------------------------------------------------
+
+    def colab_auth_status(self, *, include_usage: bool = True) -> dict[str, Any]:
+        status = self._get_colab_manager().get_auth_status(include_usage=include_usage)
+        return status.model_dump(mode="json")
+
+    def colab_start_session(
+        self,
+        *,
+        idempotency_key: str,
+        session_name: str,
+        gpu: str | None = None,
+        tpu: str | None = None,
+        high_mem: bool = False,
+        experiment_id: str | None = None,
+        run_id: str | None = None,
+        configure_ssh: bool | None = None,
+        bootstrap_export_cell: bool = True,
+        create_notebook: bool = True,
+        session_id: str = "mcp-colab",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("colab_start_session", idem_key)
+        if cached is not None:
+            return cached
+
+        mgr = self._get_colab_manager()
+        info = mgr.start_session(
+            session_name,
+            gpu=gpu,
+            tpu=tpu,
+            high_mem=high_mem,
+            experiment_id=experiment_id,
+            run_id=run_id,
+            configure_ssh=configure_ssh,
+            bootstrap_export_cell=bootstrap_export_cell,
+            create_notebook=create_notebook,
+            created_by="operator",
+        )
+        hw_label = f"{info.hardware}, high-mem" if info.high_mem else info.hardware
+        rationale_parts = ["Provisioned Google Colab runtime via MCP"]
+        if info.notebook_id:
+            rationale_parts.append(f"notebook_id={info.notebook_id}")
+        if info.ssh_command:
+            rationale_parts.append(f"ssh={info.ssh_command}")
+        if info.bootstrap_ok is not None:
+            rationale_parts.append(f"bootstrap_ok={info.bootstrap_ok}")
+        self.archive_write.record_journal_entry(
+            JournalEntryCreate(
+                session_id=session_id.strip() or "mcp-colab",
+                action_type="handoff_note",
+                summary=f"Started Google Colab session '{info.session_name}' ({hw_label}).",
+                rationale="; ".join(rationale_parts) + ".",
+                related_experiment_ids=[experiment_id] if experiment_id else [],
+                related_run_ids=[run_id] if run_id else [],
+            )
+        )
+        return self._store_idem("colab_start_session", idem_key, info.model_dump(mode="json"))
+
+    def colab_list_sessions(self) -> dict[str, Any]:
+        return self._get_colab_manager().list_sessions()
+
+    def colab_run_cell(
+        self,
+        *,
+        idempotency_key: str,
+        session_name: str,
+        code: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 120.0,
+        env: dict[str, str] | None = None,
+        capture_image: bool = False,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("colab_run_cell", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_colab_manager().exec_kernel(
+            session_name,
+            code,
+            timeout_sec=timeout_sec,
+            env=env,
+            capture_image=capture_image,
+            notebook_id=notebook_id,
+            append_to_notebook=append_to_notebook,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            ingest_logs=ingest_logs,
+        )
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            self.telemetry.invalidate()
+            self.telemetry.refresh(force=True)
+        return self._store_idem("colab_run_cell", idem_key, result.model_dump(mode="json"))
+
+    def colab_ssh_exec(
+        self,
+        *,
+        idempotency_key: str,
+        session_name: str,
+        command: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 120.0,
+        fallback_to_kernel: bool = True,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("colab_ssh_exec", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_colab_manager().exec_ssh(
+            session_name,
+            command,
+            timeout_sec=timeout_sec,
+            fallback_to_kernel=fallback_to_kernel,
+            notebook_id=notebook_id,
+            append_to_notebook=append_to_notebook,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            ingest_logs=ingest_logs,
+        )
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            self.telemetry.invalidate()
+            self.telemetry.refresh(force=True)
+        return self._store_idem("colab_ssh_exec", idem_key, result.model_dump(mode="json"))
+
+    def colab_sync_files(
+        self,
+        *,
+        idempotency_key: str,
+        session_name: str,
+        direction: Literal["upload", "download"],
+        local_path: str,
+        remote_path: str,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("colab_sync_files", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_colab_manager().sync_files(
+            session_name,
+            direction,
+            local_path,
+            remote_path,
+        )
+        return self._store_idem("colab_sync_files", idem_key, result.model_dump(mode="json"))
+
+    def colab_stop_session(
+        self,
+        *,
+        idempotency_key: str,
+        session_name: str,
+        restart_only: bool = False,
+        remove_ssh_config: bool = True,
+        session_id: str = "mcp-colab",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("colab_stop_session", idem_key)
+        if cached is not None:
+            return cached
+
+        mgr = self._get_colab_manager()
+        if restart_only:
+            out = mgr.restart_kernel(session_name)
+            self.archive_write.record_journal_entry(
+                JournalEntryCreate(
+                    session_id=session_id.strip() or "mcp-colab",
+                    action_type="handoff_note",
+                    summary=f"Restarted kernel for Google Colab session '{out['session_name']}'.",
+                    rationale="Restarted Colab Python kernel via MCP colab_stop_session(restart_only=True).",
+                )
+            )
+        else:
+            out = mgr.stop_session(session_name, remove_ssh_config=remove_ssh_config)
+            self.archive_write.record_journal_entry(
+                JournalEntryCreate(
+                    session_id=session_id.strip() or "mcp-colab",
+                    action_type="handoff_note",
+                    summary=f"Stopped Google Colab session '{out['session_name']}'.",
+                    rationale=(
+                        f"Terminated Google Colab runtime via MCP "
+                        f"(ssh_config_removed={out['ssh_config_removed']}, "
+                        f"cluster_node_offline={out['cluster_node_offline']})."
+                    ),
+                )
+            )
+        return self._store_idem("colab_stop_session", idem_key, out)
 
 
 __all__ = ["ReishiMcpService"]

@@ -689,3 +689,105 @@ export interface DatasetDownloadResult {
   pairCount: number;
   sha256: string | null;
 }
+
+export type ColabOAuthFlowState = 'idle' | 'pending_consent' | 'authenticated' | 'error';
+
+export interface ColabAuthStatus {
+  cli_installed: boolean;
+  cli_path: string | null;
+  cli_version: string | null;
+  authenticated: boolean;
+  auth_strategy: string;
+  email: string | null;
+  scopes: string[];
+  keychain_backed: boolean;
+  usage_summary: string | null;
+  oauth_flow_state: ColabOAuthFlowState;
+  oauth_auth_url: string | null;
+  detail: string;
+}
+
+export interface ColabOAuthStartResult {
+  started: boolean;
+  already_authenticated: boolean;
+  auth_url: string | null;
+  email: string | null;
+  state: 'pending_consent' | 'authenticated' | 'error';
+  detail: string;
+}
+
+export interface ColabSessionItem {
+  session_name: string;
+  hardware: string;
+  gpu?: string | null;
+  tpu?: string | null;
+  high_mem?: boolean;
+  status: string;
+  ssh_host_alias?: string | null;
+  ssh_command?: string | null;
+  ssh_key_available?: boolean;
+  colab_url?: string | null;
+  notebook_id?: string | null;
+  linked_experiment_id?: string | null;
+  linked_run_id?: string | null;
+  bootstrap_ok?: boolean | null;
+  raw_status?: string;
+}
+
+export interface ColabSessionListResponse {
+  cli_installed: boolean;
+  authenticated: boolean;
+  usage_summary: string | null;
+  sessions: ColabSessionItem[];
+}
+
+export interface StartColabSessionRequest {
+  session_name: string;
+  gpu?: string | null;
+  tpu?: string | null;
+  high_mem?: boolean;
+  experiment_id?: string | null;
+  run_id?: string | null;
+  configure_ssh?: boolean;
+  bootstrap_export_cell?: boolean;
+  create_notebook?: boolean;
+}
+
+export interface ExecColabSessionRequest {
+  mode?: 'kernel' | 'ssh';
+  code_or_command: string;
+  notebook_id?: string | null;
+  run_id?: string | null;
+  eval_suite_id?: string | null;
+  ingest_logs?: boolean;
+  append_to_notebook?: boolean;
+  capture_image?: boolean;
+}
+
+export interface ColabExecResponse {
+  session_name: string;
+  mode: string;
+  source: string;
+  stdout: string;
+  stderr: string;
+  returncode: number;
+  elapsed_ms: number;
+  image_png_base64?: string | null;
+  ingested_steps: number;
+  ingested_evals: number;
+  ingested_incidents: number;
+  notebook_id?: string | null;
+  cell_index?: number | null;
+}
+
+export interface StopColabSessionRequest {
+  restart_only?: boolean;
+  remove_ssh_config?: boolean;
+}
+
+export interface ColabStopSessionResponse {
+  session_name: string;
+  action: string;
+  ok: boolean;
+  detail: string;
+}

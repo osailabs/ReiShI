@@ -80,6 +80,12 @@ class ColabConnectorConfig(_StrictModel):
         ]
     )
     checkpoint_interval_sec: int = Field(default=600, gt=0)
+    auth_strategy: Literal["oauth2", "adc"] = "oauth2"
+    cli_binary: str = "colab"
+    auto_configure_ssh: bool = True
+    auto_ingest_logs: bool = True
+    default_gpu: str = "T4"
+    ssh_config_path: str = "~/.ssh/config"
 
 
 class KaggleConnectorConfig(_StrictModel):

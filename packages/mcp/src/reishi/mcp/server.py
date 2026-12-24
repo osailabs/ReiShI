@@ -1278,6 +1278,170 @@ def create_mcp_server(
     def refresh_telemetry_cache(force: bool = True) -> list[types.TextContent]:
         return _text_block(svc.refresh_telemetry_cache(force=force))
 
+    # ------------------------------------------------------------------
+    # Google Colab CLI Runtime, SSH ProxyCommand & Notebook Control
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        description="Inspect Google Colab CLI installation, OAuth/ADC authentication state, keychain status, and compute unit quota."
+    )
+    def colab_auth_status(include_usage: bool = True) -> list[types.TextContent]:
+        return _text_block(svc.colab_auth_status(include_usage=include_usage))
+
+    @server.tool(
+        description="Provision a Google Colab session (CPU/GPU/TPU), configure OpenSSH ProxyCommand, create a live .ipynb mirror, bootstrap the ReiShI export bridge, and register the ClusterNode."
+    )
+    def colab_start_session(
+        idempotency_key: str,
+        session_name: str,
+        gpu: str | None = None,
+        tpu: str | None = None,
+        high_mem: bool = False,
+        experiment_id: str | None = None,
+        run_id: str | None = None,
+        configure_ssh: bool | None = None,
+        bootstrap_export_cell: bool = True,
+        create_notebook: bool = True,
+        session_id: str = "mcp-colab",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.colab_start_session(
+                idempotency_key=idempotency_key,
+                session_name=session_name,
+                gpu=gpu,
+                tpu=tpu,
+                high_mem=high_mem,
+                experiment_id=experiment_id,
+                run_id=run_id,
+                configure_ssh=configure_ssh,
+                bootstrap_export_cell=bootstrap_export_cell,
+                create_notebook=create_notebook,
+                session_id=session_id,
+            )
+        )
+
+    @server.tool(
+        description="List active Google Colab sessions enriched with ReiShI Notebook IDs, OpenSSH aliases, ClusterNode metadata, and quota usage."
+    )
+    def colab_list_sessions() -> list[types.TextContent]:
+        return _text_block(svc.colab_list_sessions())
+
+    @server.tool(
+        description="Execute Python code on a running Google Colab kernel, auto-ingest telemetry/incidents, refresh DuckDB cache, and mirror output to the session .ipynb."
+    )
+    def colab_run_cell(
+        idempotency_key: str,
+        session_name: str,
+        code: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 120.0,
+        env: dict[str, str] | None = None,
+        capture_image: bool = False,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> list[types.ImageContent | types.TextContent]:
+        payload = svc.colab_run_cell(
+            idempotency_key=idempotency_key,
+            session_name=session_name,
+            code=code,
+            notebook_id=notebook_id,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            timeout_sec=timeout_sec,
+            env=env,
+            capture_image=capture_image,
+            ingest_logs=ingest_logs,
+            append_to_notebook=append_to_notebook,
+        )
+        blocks: list[types.ImageContent | types.TextContent] = []
+        img_b64 = payload.get("image_png_base64")
+        if isinstance(img_b64, str) and img_b64:
+            blocks.append(
+                types.ImageContent(
+                    type="image",
+                    data=img_b64,
+                    mime_type="image/png",
+                )
+            )
+            payload = {
+                **payload,
+                "image_png_base64": f"<image_content:{len(img_b64)}_base64_chars>",
+            }
+        blocks.append(types.TextContent(type="text", text=_json_text(payload)))
+        return blocks
+
+    @server.tool(
+        description="Execute a non-interactive one-shot shell command on a Google Colab session over SSH (with automatic kernel fallback), auto-ingest logs, and mirror to .ipynb."
+    )
+    def colab_ssh_exec(
+        idempotency_key: str,
+        session_name: str,
+        command: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 120.0,
+        fallback_to_kernel: bool = True,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.colab_ssh_exec(
+                idempotency_key=idempotency_key,
+                session_name=session_name,
+                command=command,
+                notebook_id=notebook_id,
+                run_id=run_id,
+                eval_suite_id=eval_suite_id,
+                timeout_sec=timeout_sec,
+                fallback_to_kernel=fallback_to_kernel,
+                ingest_logs=ingest_logs,
+                append_to_notebook=append_to_notebook,
+            )
+        )
+
+    @server.tool(
+        description="Upload or download files and directories between the local workspace and a Google Colab session."
+    )
+    def colab_sync_files(
+        idempotency_key: str,
+        session_name: str,
+        direction: Literal["upload", "download"],
+        local_path: str,
+        remote_path: str,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.colab_sync_files(
+                idempotency_key=idempotency_key,
+                session_name=session_name,
+                direction=direction,
+                local_path=local_path,
+                remote_path=remote_path,
+            )
+        )
+
+    @server.tool(
+        description="Stop a Google Colab session (cleaning up ~/.ssh/config and marking its ClusterNode offline) or restart only its Python kernel."
+    )
+    def colab_stop_session(
+        idempotency_key: str,
+        session_name: str,
+        restart_only: bool = False,
+        remove_ssh_config: bool = True,
+        session_id: str = "mcp-colab",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.colab_stop_session(
+                idempotency_key=idempotency_key,
+                session_name=session_name,
+                restart_only=restart_only,
+                remove_ssh_config=remove_ssh_config,
+                session_id=session_id,
+            )
+        )
+
     return server
 
 

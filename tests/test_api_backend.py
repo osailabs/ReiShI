@@ -5,13 +5,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
+import threading
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
-from reishi.api import create_app
+from reishi.api import NotebookValidationError, NotebookWorkbenchService, create_app
 from reishi.api.relay import EphemeralWorkerRelay
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import (
@@ -22,6 +27,7 @@ from reishi.common.enums import (
     RunTier,
     SchedulePhase,
 )
+from reishi.connectors.colab_cli import ColabCliManager
 from reishi.corpus.forensics import BadBatchForensicsIndex, BatchDocumentRef
 from reishi.eval.sealed_worker import SealedAuditWorker
 from reishi.storage.archive_repo import (
@@ -1706,3 +1712,514 @@ def test_frontier_isolates_domains_and_prevents_vertical_spikes(tmp_path: Path) 
         assert by_dom["overall"] == [1.0936, 1.0337]
         assert by_dom["code"] == [0.4753, 0.4340]
         assert by_dom["web"] == [1.3695, 1.3411]
+
+
+# ---------------------------------------------------------------------------
+# Google Colab CLI OAuth, Sessions, Exec, & Live `colab:<session>` Notebook Dispatch
+# ---------------------------------------------------------------------------
+
+_COLAB_TEST_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class _FakeColabOAuthProcess:
+    """Thread-safe fake Popen that yields a Google OAuth URL and waits on an Event."""
+
+    def __init__(
+        self,
+        *,
+        auth_url: str,
+        release_event: threading.Event,
+        final_lines: list[str],
+        returncode: int = 0,
+    ) -> None:
+        self._auth_url = auth_url
+        self._release = release_event
+        self._final_lines = final_lines
+        self._returncode = returncode
+        self._done = False
+        self.stdout: Iterator[str] = self._line_stream()
+
+    def _line_stream(self) -> Iterator[str]:
+        yield f"Open this URL in your browser to authorize: {self._auth_url}\n"
+        self._release.wait(timeout=5.0)
+        yield from self._final_lines
+        self._done = True
+
+    def poll(self) -> int | None:
+        return self._returncode if self._done else None
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._release.wait(timeout=timeout or 5.0)
+        self._done = True
+        return self._returncode
+
+
+def test_colab_rest_oauth_sessions_exec_notebook_dispatch_and_stop(tmp_path: Path) -> None:
+    """End-to-end offline TestClient test covering all 6 /api/colab/* routes & live notebook dispatch."""
+    ssh_cfg_path = tmp_path / ".ssh" / "config"
+    cfg = ReishiConfig.model_validate(
+        {
+            "profile": {"mode": "local", "lab_name": "colab-test-lab", "autonomous_mode": True},
+            "metadata_db": {"local_url": f"sqlite:///{(tmp_path / 'archive.db').as_posix()}"},
+            "analytics_db": {"local_parquet_root": (tmp_path / "parquet").as_posix()},
+            "artifact_store": {"local_root": (tmp_path / "artifacts").as_posix()},
+            "telemetry_sync": {"spool_dir": (tmp_path / "spool").as_posix()},
+            "notebooks": {
+                "enable_embedded_workbench": True,
+                "jupyter_gateway_url": "http://127.0.0.1:59999",
+                "notebook_artifact_prefix": "notebooks/",
+            },
+            "connectors": {
+                "colab": {
+                    "cli_binary": "colab",
+                    "auth_strategy": "oauth2",
+                    "auto_configure_ssh": True,
+                    "auto_ingest_logs": True,
+                    "ssh_config_path": ssh_cfg_path.as_posix(),
+                }
+            },
+        }
+    )
+
+    mgr_db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=tmp_path)
+    mgr_db.create_schema()
+    mgr_store = create_artifact_store(cfg, base_dir=tmp_path)
+
+    oauth_url = "https://accounts.google.com/o/oauth2/auth?client_id=reishi-test&state=abc123"
+    oauth_release = threading.Event()
+    state: dict[str, Any] = {
+        "authenticated": False,
+        "sessions": {},
+        "cli_calls": [],
+        "fail_next_exec": False,
+        "fail_new_session": None,
+    }
+
+    def fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeColabOAuthProcess:
+        state["cli_calls"].append(("popen", list(cmd), None))
+        return _FakeColabOAuthProcess(
+            auth_url=oauth_url,
+            release_event=oauth_release,
+            final_lines=[
+                "Authenticated as researcher@lab.org\n",
+                "Scopes: https://www.googleapis.com/auth/colaboratory\n",
+            ],
+            returncode=0,
+        )
+
+    def fake_subprocess_runner(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        state["cli_calls"].append(("run", list(cmd), input))
+        # Strip leading binary and optional --auth=... flag
+        args = cmd[1:]
+        if args and args[0].startswith("--auth="):
+            args = args[1:]
+        subcmd = args[0] if args else ""
+
+        if subcmd == "version":
+            return subprocess.CompletedProcess(cmd, 0, stdout="google-colab-cli 0.8.2\n", stderr="")
+
+        if subcmd == "whoami":
+            if state["authenticated"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "Email: researcher@lab.org\n"
+                        "Scopes: https://www.googleapis.com/auth/colaboratory\n"
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Not authenticated. Run colab auth.\n")
+
+        if subcmd == "usage":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="42.5 compute units remaining\n", stderr=""
+            )
+
+        if subcmd == "sessions":
+            if not state["authenticated"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Not authenticated\n")
+            payload = {"sessions": list(state["sessions"].values())}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        if subcmd == "new":
+            sess_idx = args.index("-s") + 1
+            sess_name = args[sess_idx]
+            if state["fail_new_session"] == sess_name:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="Quota exhausted for requested accelerator\n"
+                )
+            gpu = args[args.index("--gpu") + 1] if "--gpu" in args else None
+            tpu = args[args.index("--tpu") + 1] if "--tpu" in args else None
+            high_mem = "--high-mem" in args
+            hw = gpu or tpu or "CPU"
+            state["sessions"][sess_name] = {
+                "session_name": sess_name,
+                "hardware": hw,
+                "gpu": gpu,
+                "tpu": tpu,
+                "high_mem": high_mem,
+                "status": "running",
+                "colab_url": f"https://colab.research.google.com/drive/mock-{sess_name}",
+            }
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"Session {sess_name} started ({hw})\n", stderr=""
+            )
+
+        if subcmd == "url":
+            sess_name = args[args.index("-s") + 1]
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=f"https://colab.research.google.com/drive/mock-{sess_name}\n",
+                stderr="",
+            )
+
+        if subcmd == "exec":
+            sess_name = args[args.index("-s") + 1]
+            if state["fail_next_exec"]:
+                state["fail_next_exec"] = False
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+            if "--output-image" in args:
+                img_path = Path(args[args.index("--output-image") + 1])
+                img_path.write_bytes(_COLAB_TEST_PNG)
+            code = input or ""
+            if "REISHI_COLAB_BRIDGE_READY" in code:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "Device: Tesla T4 (15.0GB)\n"
+                        f"REISHI_COLAB_BRIDGE_READY session={sess_name} gpu=Tesla T4 (15.0GB) run_id=auto\n"
+                    ),
+                    stderr="",
+                )
+            if "reishi_log_step(" in code:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "step=10 | loss=2.340000 | val_bpb=1.180000 | lr=0.001 | "
+                        "tokens=10240 | flops=1.500000e+15\n"
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=f"REMOTE_COLAB_KERNEL[{sess_name}]: {code.strip()}\n",
+                stderr="",
+            )
+
+        if subcmd == "ssh":
+            return subprocess.CompletedProcess(cmd, 0, stdout="Tesla T4\n", stderr="")
+
+        if subcmd == "restart-kernel":
+            sess_name = args[args.index("-s") + 1]
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"Restarted kernel for {sess_name}\n", stderr=""
+            )
+
+        if subcmd == "stop":
+            sess_name = args[args.index("-s") + 1]
+            state["sessions"].pop(sess_name, None)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"Stopped session {sess_name}\n", stderr=""
+            )
+
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"Unexpected subcmd: {subcmd}\n")
+
+    colab_mgr = ColabCliManager(
+        cfg,
+        base_dir=tmp_path,
+        db=mgr_db,
+        artifact_store=mgr_store,
+        binary="/usr/local/bin/colab",
+        ssh_config_path=ssh_cfg_path,
+        subprocess_runner=fake_subprocess_runner,
+        popen_factory=fake_popen,
+    )
+    app = create_app(cfg, base_dir=tmp_path, colab_manager=colab_mgr)
+    assert app.state.colab_manager is colab_mgr
+
+    try:
+        with TestClient(app) as client:
+            # 1. Auth status (unauthenticated) -> start OAuth -> pending_consent -> authenticated
+            st0 = client.get("/api/colab/auth/status")
+            assert st0.status_code == 200
+            d0 = st0.json()
+            assert d0["cli_installed"] is True
+            assert d0["cli_version"] == "google-colab-cli 0.8.2"
+            assert d0["authenticated"] is False
+            assert d0["oauth_flow_state"] == "idle"
+
+            oauth_resp = client.post("/api/colab/auth/oauth/start")
+            assert oauth_resp.status_code == 200
+            od = oauth_resp.json()
+            assert od["started"] is True
+            assert od["already_authenticated"] is False
+            assert od["state"] == "pending_consent"
+            assert od["auth_url"] == oauth_url
+
+            st_pending = client.get("/api/colab/auth/status")
+            assert st_pending.status_code == 200
+            dp = st_pending.json()
+            assert dp["authenticated"] is False
+            assert dp["oauth_flow_state"] == "pending_consent"
+            assert dp["oauth_auth_url"] == oauth_url
+
+            # Complete OAuth consent and transition mock CLI to authenticated
+            state["authenticated"] = True
+            oauth_release.set()
+            if colab_mgr._oauth_thread is not None:
+                colab_mgr._oauth_thread.join(timeout=5.0)
+
+            st_authed = client.get("/api/colab/auth/status")
+            assert st_authed.status_code == 200
+            da = st_authed.json()
+            assert da["authenticated"] is True
+            assert da["email"] == "researcher@lab.org"
+            assert da["keychain_backed"] is True
+            assert da["oauth_flow_state"] == "authenticated"
+            assert da["oauth_auth_url"] is None
+            assert da["usage_summary"] == "42.5 compute units remaining"
+
+            oauth_again = client.post("/api/colab/auth/oauth/start")
+            assert oauth_again.status_code == 200
+            assert oauth_again.json()["already_authenticated"] is True
+            assert oauth_again.json()["state"] == "authenticated"
+
+            # 2. Validation & error mapping on POST /api/colab/sessions
+            assert (
+                client.post(
+                    "/api/colab/sessions",
+                    json={"session_name": "bad-gpu", "gpu": "V100"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/colab/sessions",
+                    json={"session_name": "../escape", "gpu": "T4"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/colab/sessions",
+                    json={"session_name": "extra-field", "unknown_flag": True},
+                ).status_code
+                == 422
+            )
+            state["fail_new_session"] = "quota-fail"
+            fail_resp = client.post(
+                "/api/colab/sessions",
+                json={"session_name": "quota-fail", "gpu": "A100"},
+            )
+            assert fail_resp.status_code == 502
+            assert "Quota exhausted" in fail_resp.json()["detail"]
+
+            # 3. Start session -> list sessions -> inspect auto-created .ipynb notebook
+            start_resp = client.post(
+                "/api/colab/sessions",
+                json={
+                    "session_name": "t4-probe",
+                    "gpu": "T4",
+                    "bootstrap_export_cell": True,
+                    "create_notebook": True,
+                },
+            )
+            assert start_resp.status_code == 201
+            sess_item = start_resp.json()
+            assert sess_item["session_name"] == "t4-probe"
+            assert sess_item["hardware"] == "T4"
+            assert sess_item["gpu"] == "T4"
+            assert sess_item["status"] == "running"
+            assert sess_item["ssh_host_alias"] == "reishi-colab-t4-probe"
+            assert sess_item["ssh_command"] == "ssh reishi-colab-t4-probe"
+            assert sess_item["colab_url"] == "https://colab.research.google.com/drive/mock-t4-probe"
+            assert sess_item["bootstrap_ok"] is True
+            nb_id = sess_item["notebook_id"]
+            assert isinstance(nb_id, str) and len(nb_id) == 36
+            assert ssh_cfg_path.is_file()
+            assert "Host reishi-colab-t4-probe" in ssh_cfg_path.read_text(encoding="utf-8")
+
+            list_resp = client.get("/api/colab/sessions")
+            assert list_resp.status_code == 200
+            ldata = list_resp.json()
+            assert ldata["cli_installed"] is True
+            assert ldata["authenticated"] is True
+            assert ldata["usage_summary"] == "42.5 compute units remaining"
+            assert len(ldata["sessions"]) == 1
+            assert ldata["sessions"][0]["session_name"] == "t4-probe"
+            assert ldata["sessions"][0]["notebook_id"] == nb_id
+
+            nb_resp = client.get(f"/api/notebooks/{nb_id}")
+            assert nb_resp.status_code == 200
+            nb_detail = nb_resp.json()
+            assert nb_detail["kernel_target"] == "colab:t4-probe"
+            assert nb_detail["notebook_kind"] == "colab_worker"
+            assert len(nb_detail["cells"]) == 2
+            assert nb_detail["cells"][0]["cell_type"] == "markdown"
+            assert "colab:t4-probe" in nb_detail["cells"][0]["source"]
+            assert nb_detail["cells"][1]["cell_type"] == "code"
+            assert "def reishi_log_step" in nb_detail["cells"][1]["source"]
+            assert "REISHI_COLAB_BRIDGE_READY" in nb_detail["cells"][1]["source"]
+
+            # 4. Exec (kernel mode): appends Cell 2, captures PNG, ingests Parquet & refreshes DuckDB reader
+            exec_k = client.post(
+                "/api/colab/sessions/t4-probe/exec",
+                json={
+                    "mode": "kernel",
+                    "code_or_command": (
+                        "reishi_log_step(10, 2.34, val_bpb=1.18, lr=1e-3, tokens=10240, flops=1.5e15)"
+                    ),
+                    "run_id": "run-colab-live-1",
+                    "append_to_notebook": True,
+                    "capture_image": True,
+                },
+            )
+            assert exec_k.status_code == 200
+            ek = exec_k.json()
+            assert ek["session_name"] == "t4-probe"
+            assert ek["mode"] == "kernel_exec"
+            assert ek["returncode"] == 0
+            assert ek["ingested_steps"] >= 1
+            assert ek["ingested_evals"] >= 1
+            assert ek["notebook_id"] == nb_id
+            assert ek["cell_index"] == 2
+            assert ek["image_png_base64"] == base64.b64encode(_COLAB_TEST_PNG).decode("ascii")
+
+            # Verify DuckDB reader was invalidated & force-refreshed immediately
+            tel_resp = client.get("/api/runs/run-colab-live-1/telemetry")
+            assert tel_resp.status_code == 200
+            step_rows = tel_resp.json()["step_metrics"]
+            assert len(step_rows) == 1
+            assert step_rows[0]["step"] == 10
+            assert abs(float(step_rows[0]["train_loss"]) - 2.34) < 1e-6
+
+            health_after = client.get("/api/health").json()
+            assert health_after["table_row_counts"]["step_metrics"] >= 1
+            assert health_after["table_row_counts"]["eval_results"] >= 1
+
+            # 5. Exec (ssh mode): appends Cell 3
+            exec_s = client.post(
+                "/api/colab/sessions/t4-probe/exec",
+                json={
+                    "mode": "ssh",
+                    "code_or_command": "nvidia-smi --query-gpu=name --format=csv,noheader",
+                    "append_to_notebook": True,
+                },
+            )
+            assert exec_s.status_code == 200
+            es = exec_s.json()
+            assert es["mode"] == "ssh_exec"
+            assert es["stdout"] == "Tesla T4\n"
+            assert es["returncode"] == 0
+            assert es["notebook_id"] == nb_id
+            assert es["cell_index"] == 3
+
+            nb_after_exec = client.get(f"/api/notebooks/{nb_id}").json()
+            assert len(nb_after_exec["cells"]) == 4
+            assert any(
+                out.get("output_type") == "display_data"
+                and out.get("data", {}).get("image/png") == ek["image_png_base64"]
+                for out in nb_after_exec["cells"][2]["outputs"]
+            )
+            assert nb_after_exec["cells"][3]["source"].startswith("# %% [ssh] ")
+
+            # 6. Live `colab:<name>` dispatch via POST /api/notebooks/{notebook_id}/execute
+            calls_before = len(state["cli_calls"])
+            nb_exec = client.post(
+                f"/api/notebooks/{nb_id}/execute",
+                json={
+                    "cell_index": 2,
+                    "source": "print('live_workbench_dispatch')",
+                },
+            )
+            assert nb_exec.status_code == 200
+            ned = nb_exec.json()
+            assert ned["returncode"] == 0
+            assert ned["stdout"] == "REMOTE_COLAB_KERNEL[t4-probe]: print('live_workbench_dispatch')\n"
+            assert ned["outputs"][0]["output_type"] == "stream"
+            assert ned["outputs"][0]["name"] == "stdout"
+
+            # Verify exact `colab --auth=oauth2 exec -s t4-probe ...` call was dispatched (not local python)
+            new_calls = state["cli_calls"][calls_before:]
+            assert any(
+                kind == "run"
+                and "exec" in argv
+                and "-s" in argv
+                and "t4-probe" in argv
+                and stdin_text == "print('live_workbench_dispatch')"
+                for kind, argv, stdin_text in new_calls
+            )
+
+            # Verify updated source, execution_count, and outputs persisted in .ipynb
+            nb_after_dispatch = client.get(f"/api/notebooks/{nb_id}").json()
+            assert nb_after_dispatch["cells"][2]["source"] == "print('live_workbench_dispatch')"
+            assert nb_after_dispatch["cells"][2]["execution_count"] >= 2
+            assert nb_after_dispatch["cells"][2]["outputs"][0]["text"] == ned["stdout"]
+
+            # Verify ColabCliError during workbench execute returns UI-friendly returncode=1 + stderr
+            state["fail_next_exec"] = True
+            nb_exec_err = client.post(
+                f"/api/notebooks/{nb_id}/execute",
+                json={"cell_index": 2, "source": "import time; time.sleep(999)"},
+            )
+            assert nb_exec_err.status_code == 200
+            err_body = nb_exec_err.json()
+            assert err_body["returncode"] == 1
+            assert "timed out" in err_body["stderr"].lower()
+
+            # Verify subsequent /api/colab/sessions/{name}/exec still appends cleanly after workbench execute
+            exec_k2 = client.post(
+                "/api/colab/sessions/t4-probe/exec",
+                json={"mode": "kernel", "code_or_command": "x = 42", "append_to_notebook": True},
+            )
+            assert exec_k2.status_code == 200
+            assert exec_k2.json()["cell_index"] == 4
+
+            # Verify NotebookWorkbenchService without colab_manager rejects colab:<session> cleanly
+            unconfigured_svc = NotebookWorkbenchService(
+                app.state.db,
+                cfg,
+                artifact_store=mgr_store,
+                base_dir=tmp_path,
+                colab_manager=None,
+            )
+            with pytest.raises(NotebookValidationError, match="Colab CLI manager is not configured"):
+                unconfigured_svc.execute_cell(nb_id, 2)
+
+            # 7. Stop session: restart_only=True first, then full stop
+            restart_resp = client.post(
+                "/api/colab/sessions/t4-probe/stop",
+                json={"restart_only": True},
+            )
+            assert restart_resp.status_code == 200
+            rr = restart_resp.json()
+            assert rr["session_name"] == "t4-probe"
+            assert rr["action"] == "restart_kernel"
+            assert rr["ok"] is True
+            assert len(client.get("/api/colab/sessions").json()["sessions"]) == 1
+            assert "Host reishi-colab-t4-probe" in ssh_cfg_path.read_text(encoding="utf-8")
+
+            stop_resp = client.post("/api/colab/sessions/t4-probe/stop")
+            assert stop_resp.status_code == 200
+            sr = stop_resp.json()
+            assert sr["session_name"] == "t4-probe"
+            assert sr["action"] == "stop"
+            assert sr["ok"] is True
+            assert client.get("/api/colab/sessions").json()["sessions"] == []
+            assert "Host reishi-colab-t4-probe" not in ssh_cfg_path.read_text(encoding="utf-8")
+    finally:
+        mgr_db.dispose()
