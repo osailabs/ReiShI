@@ -290,11 +290,15 @@ def test_cli_ingest_missing_recipe_warns_gracefully(tmp_path: Path) -> None:
     assert any("not found" in w.lower() for w in payload["warnings"])
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def test_cli_help_lists_all_commands() -> None:
-    res = runner.invoke(app, ["--help"])
+    res = runner.invoke(app, ["--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert res.exit_code == 0, res.output
+    plain = _ANSI_ESCAPE_RE.sub("", res.output)
     for cmd in ("init", "doctor", "check", "ingest", "serve", "mcp", "daemon"):
-        assert re.search(rf"\b{cmd}\b", res.output), f"Missing command '{cmd}' in help output"
+        assert re.search(rf"\b{cmd}\b", plain), f"Missing command '{cmd}' in help output"
 
 
 def test_notebooks_are_valid_nbformat_and_pure_python() -> None:

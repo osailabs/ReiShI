@@ -95,9 +95,13 @@ def test_doctor_fails_cleanly_in_remote_mode_when_secrets_missing(
     assert remote_chk["status"] == "fail"
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def test_cli_help_includes_new_and_legacy_commands() -> None:
-    res = runner.invoke(app, ["--help"])
+    res = runner.invoke(app, ["--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert res.exit_code == 0, res.output
+    plain = _ANSI_ESCAPE_RE.sub("", res.output)
     for cmd in (
         "init",
         "doctor",
@@ -115,7 +119,7 @@ def test_cli_help_includes_new_and_legacy_commands() -> None:
         "setup-mcp",
         "up",
     ):
-        assert re.search(rf"\b{re.escape(cmd)}\b", res.output), f"Missing '{cmd}' in --help"
+        assert re.search(rf"\b{re.escape(cmd)}\b", plain), f"Missing '{cmd}' in --help"
 
 
 def test_cli_wrap_passes_child_flags_and_preserves_exit_code(tmp_path: Path) -> None:
