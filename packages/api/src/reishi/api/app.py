@@ -670,6 +670,7 @@ def create_app(
                 sa.event.remove(
                     db.engine, "after_cursor_execute", _invalidate_cache_on_db_write
                 )
+            integrity_auditor.close()
             with reader_lock:
                 reader.close()
             db.dispose()

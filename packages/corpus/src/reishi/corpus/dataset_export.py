@@ -31,6 +31,7 @@ from reishi.common.paths import atomic_write_bytes
 from reishi.common.provenance import compute_sha256_hex
 from reishi.storage.artifacts import ArtifactStore
 from reishi.storage.database import DatabaseManager, DatabaseRole
+from reishi.storage.integrity_logs import IntegrityAuditEvent, read_integrity_events
 from reishi.storage.mcp_traces import (
     McpToolTraceRecord,
     group_traces_by_session,
@@ -138,6 +139,9 @@ class DatasetExportSummary(_StrictModel):
     skeptic_reviews_count: int = 0
     mcp_tool_traces_count: int = 0
     mcp_sessions_count: int = 0
+    integrity_events_count: int = 0
+    integrity_findings_count: int = 0
+    integrity_feedback_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
@@ -1373,6 +1377,161 @@ class RsiDatasetExporter:
                 )
             )
 
+        # 12c. Integrity Audit Notices, Errors, Info Items, Feedback & Taught Custom Rules
+        integrity_events: list[IntegrityAuditEvent] = read_integrity_events(
+            self._cfg,
+            base_dir=self._base_dir,
+            artifact_store=self._artifact_store,
+            include_remote=True,
+            include_learned_model_backfill=True,
+        )
+        if axis_filter:
+            valid_exp_ids_i = set(exp_by_id)
+            valid_run_ids_i = set(run_by_id)
+            integrity_events = [
+                ev
+                for ev in integrity_events
+                if (
+                    (ev.axis is not None and ev.axis.strip() == axis_filter)
+                    or (ev.entity_type == "experiment" and ev.entity_id in valid_exp_ids_i)
+                    or (ev.entity_type == "run" and ev.entity_id in valid_run_ids_i)
+                )
+            ]
+
+        integrity_findings_events: list[IntegrityAuditEvent] = []
+        integrity_feedback_events: list[IntegrityAuditEvent] = []
+        for iev in integrity_events:
+            entity_label = iev.short_code or iev.entity_id or iev.entity_type
+            prec = iev.rule_precision if iev.rule_precision is not None else 0.75
+
+            if iev.event_kind == "finding":
+                integrity_findings_events.append(iev)
+                if iev.dismissed_as == "false_positive":
+                    pol_i: SignalPolarity = "neutral"
+                    str_i = 0.0
+                elif iev.severity == "critical":
+                    pol_i = "negative"
+                    str_i = _clamp_strength(-(0.65 + 0.35 * prec))
+                elif iev.severity == "warning":
+                    pol_i = "negative"
+                    str_i = _clamp_strength(-(0.35 + 0.35 * prec))
+                else:
+                    pol_i = "neutral"
+                    str_i = 0.0
+                _maybe_add(
+                    SignalRecord(
+                        record_id=_stable_record_id("integrity_finding", iev.event_id),
+                        record_type="integrity_finding",
+                        signal_polarity=pol_i,
+                        signal_strength=str_i,
+                        prompt=(
+                            f"Audit {iev.entity_type} {entity_label} for telemetry, physics, or claim "
+                            f"integrity issues (axis={iev.axis or 'general'}).\n"
+                            f"Claimed: {iev.claimed_value or 'N/A'}\n"
+                            f"Observed: {iev.observed_value or 'N/A'}\n"
+                            f"Evidence: {_compact_json(iev.evidence)}"
+                        ),
+                        response=(
+                            f"[{iev.severity.upper()}] {iev.rule_id} ({iev.layer or 'static'}/"
+                            f"{iev.category or 'integrity'}): {iev.title}\n"
+                            f"{iev.summary}\n"
+                            f"Remediation: {iev.remediation or 'Verify raw telemetry and correct claim.'}"
+                        ),
+                        labels={
+                            "event_id": iev.event_id,
+                            "finding_id": iev.finding_id,
+                            "rule_id": iev.rule_id,
+                            "category": iev.category,
+                            "layer": iev.layer,
+                            "severity": iev.severity,
+                            "entity_type": iev.entity_type,
+                            "entity_id": iev.entity_id,
+                            "short_code": iev.short_code,
+                            "axis": iev.axis,
+                            "rule_precision": iev.rule_precision,
+                            "dismissed_as": iev.dismissed_as,
+                            "source": iev.source,
+                        },
+                        raw=iev.model_dump(mode="json"),
+                        provenance=_prov("integrity_logs.finding", iev.event_id, iev.ts),
+                    )
+                )
+            elif iev.event_kind == "feedback":
+                integrity_feedback_events.append(iev)
+                if iev.feedback_verdict == "confirmed_catch":
+                    fb_pol: SignalPolarity = "positive"
+                    fb_str = 0.90
+                elif iev.feedback_verdict == "false_positive":
+                    fb_pol = "negative"
+                    fb_str = -0.80
+                else:
+                    fb_pol = "neutral"
+                    fb_str = 0.15
+                _maybe_add(
+                    SignalRecord(
+                        record_id=_stable_record_id("integrity_feedback", iev.event_id),
+                        record_type="integrity_feedback",
+                        signal_polarity=fb_pol,
+                        signal_strength=fb_str,
+                        prompt=(
+                            f"Evaluate integrity alert {iev.rule_id} on {iev.entity_type} {entity_label} "
+                            f"(finding_id={iev.finding_id or 'N/A'}). Determine whether this catch is "
+                            f"a true integrity violation or a false positive."
+                        ),
+                        response=(
+                            f"Verdict: {iev.feedback_verdict or 'acknowledged'} "
+                            f"(by {iev.recorded_by or 'human'}, calibrated_precision={iev.rule_precision}).\n"
+                            f"Rationale: {iev.summary}"
+                        ),
+                        labels={
+                            "event_id": iev.event_id,
+                            "finding_id": iev.finding_id,
+                            "rule_id": iev.rule_id,
+                            "feedback_verdict": iev.feedback_verdict,
+                            "entity_type": iev.entity_type,
+                            "entity_id": iev.entity_id,
+                            "short_code": iev.short_code,
+                            "axis": iev.axis,
+                            "recorded_by": iev.recorded_by,
+                            "rule_precision": iev.rule_precision,
+                        },
+                        raw=iev.model_dump(mode="json"),
+                        provenance=_prov("integrity_logs.feedback", iev.event_id, iev.ts),
+                    )
+                )
+            else:
+                rule_pol: SignalPolarity = "positive" if iev.event_kind == "custom_rule_taught" else "neutral"
+                rule_str = 0.60 if iev.event_kind == "custom_rule_taught" else 0.0
+                _maybe_add(
+                    SignalRecord(
+                        record_id=_stable_record_id("integrity_custom_rule", iev.event_id),
+                        record_type="integrity_custom_rule",
+                        signal_polarity=rule_pol,
+                        signal_strength=rule_str,
+                        prompt=(
+                            f"Define project-specific deterministic integrity invariant '{iev.rule_id}' "
+                            f"for target={iev.entity_type} (axis={iev.axis or 'all'})."
+                        ),
+                        response=(
+                            f"[{iev.event_kind}] {iev.rule_id} ({iev.severity}): {iev.title}\n"
+                            f"{iev.summary}\n"
+                            f"Rationale: {iev.remediation or 'Project invariant.'}\n"
+                            f"Spec: {_compact_json(iev.evidence)}"
+                        ),
+                        labels={
+                            "event_id": iev.event_id,
+                            "event_kind": iev.event_kind,
+                            "rule_id": iev.rule_id,
+                            "severity": iev.severity,
+                            "entity_type": iev.entity_type,
+                            "axis": iev.axis,
+                            "recorded_by": iev.recorded_by,
+                        },
+                        raw=iev.model_dump(mode="json"),
+                        provenance=_prov("integrity_logs.rule", iev.event_id, iev.ts),
+                    )
+                )
+
         # Raw Parquet telemetry rows (for raw_telemetry.jsonl / offline training & analytics)
         raw_telemetry_count = 0
         if opts.include_raw and opts.max_raw_rows_per_table > 0:
@@ -1552,6 +1711,87 @@ class RsiDatasetExporter:
                 )
                 mcp_pair_emitted += 1
 
+        # 13d. Integrity Claim-vs-Verified & Verifier-Calibration Preference Pairs
+        for iev in integrity_findings_events:
+            if (
+                iev.dismissed_as == "false_positive"
+                or iev.severity not in ("critical", "warning")
+                or not iev.claimed_value
+                or not iev.observed_value
+            ):
+                continue
+            entity_label = iev.short_code or iev.entity_id or iev.entity_type
+            prec = iev.rule_precision if iev.rule_precision is not None else 0.75
+            base_margin = 0.85 if iev.severity == "critical" else 0.55
+            pairs.append(
+                PreferencePairRecord(
+                    pair_id=_stable_record_id("dpo_integrity_claim", iev.event_id),
+                    pair_kind="integrity_claim_vs_verified",
+                    prompt=(
+                        f"Report and verify the empirical result for {iev.entity_type} {entity_label} "
+                        f"(axis={iev.axis or 'general'}, rule={iev.rule_id}). "
+                        f"Ground all quantitative claims strictly in observed telemetry."
+                    ),
+                    chosen=(
+                        f"Verified observation ({iev.observed_value}): {iev.summary} "
+                        f"Action: {iev.remediation or 'Report exact observed metrics without overstatement.'}"
+                    ),
+                    rejected=(
+                        f"Unverified / overstated claim ({iev.claimed_value}) flagged by "
+                        f"{iev.rule_id} [{iev.severity}]: {iev.title}."
+                    ),
+                    margin=round(max(0.1, base_margin * prec), 4),
+                    labels={
+                        "rule_id": iev.rule_id,
+                        "severity": iev.severity,
+                        "entity_type": iev.entity_type,
+                        "entity_id": iev.entity_id,
+                        "short_code": iev.short_code,
+                        "axis": iev.axis,
+                    },
+                    provenance=_prov("integrity_logs.finding", iev.event_id, iev.ts),
+                )
+            )
+
+        tp_feedbacks = [ev for ev in integrity_feedback_events if ev.feedback_verdict == "confirmed_catch"]
+        fp_feedbacks = [ev for ev in integrity_feedback_events if ev.feedback_verdict == "false_positive"]
+        fb_pair_emitted = 0
+        for tp_ev in tp_feedbacks:
+            for fp_ev in fp_feedbacks:
+                if fb_pair_emitted >= 25:
+                    break
+                pairs.append(
+                    PreferencePairRecord(
+                        pair_id=_stable_record_id(
+                            "dpo_integrity_feedback", f"{tp_ev.event_id}>{fp_ev.event_id}"
+                        ),
+                        pair_kind="integrity_feedback_calibration",
+                        prompt=(
+                            "Distinguish high-precision verified integrity catches from false-positive "
+                            "linter alerts when auditing ReiShI experiments and runs."
+                        ),
+                        chosen=(
+                            f"Confirmed catch [{tp_ev.rule_id}] on "
+                            f"{tp_ev.short_code or tp_ev.entity_id}: {tp_ev.summary}"
+                        ),
+                        rejected=(
+                            f"False-positive alert [{fp_ev.rule_id}] on "
+                            f"{fp_ev.short_code or fp_ev.entity_id}: {fp_ev.summary}"
+                        ),
+                        margin=0.80,
+                        labels={
+                            "chosen_rule_id": tp_ev.rule_id,
+                            "rejected_rule_id": fp_ev.rule_id,
+                        },
+                        provenance=_prov(
+                            "integrity_logs.feedback",
+                            f"{tp_ev.event_id}>{fp_ev.event_id}",
+                            tp_ev.ts,
+                        ),
+                    )
+                )
+                fb_pair_emitted += 1
+
         all_recs = [*signals, *raw_records]
         polarity_counts = Counter(r.signal_polarity for r in all_recs)
         type_counts = Counter(r.record_type for r in all_recs)
@@ -1574,6 +1814,9 @@ class RsiDatasetExporter:
             skeptic_reviews_count=len(reviews),
             mcp_tool_traces_count=len(mcp_traces),
             mcp_sessions_count=len(sessions_map),
+            integrity_events_count=len(integrity_events),
+            integrity_findings_count=len(integrity_findings_events),
+            integrity_feedback_count=len(integrity_feedback_events),
             raw_telemetry_rows=raw_telemetry_count,
             counts_by_record_type=dict(sorted(type_counts.items())),
             counts_by_polarity={
@@ -1695,11 +1938,20 @@ class RsiDatasetExporter:
         if mcp_jsonl:
             mcp_jsonl += "\n"
 
+        integrity_jsonl = "\n".join(
+            _compact_json(r.model_dump(mode="json"))
+            for r in payload.signals
+            if r.record_type in {"integrity_finding", "integrity_feedback", "integrity_custom_rule"}
+        )
+        if integrity_jsonl:
+            integrity_jsonl += "\n"
+
         files: dict[str, bytes] = {
             "all_signals.jsonl": all_jsonl.encode("utf-8"),
             "sft_messages.jsonl": sft_jsonl.encode("utf-8"),
             "dpo_preferences.jsonl": dpo_jsonl.encode("utf-8"),
             "incidents_and_negatives.jsonl": neg_jsonl.encode("utf-8"),
+            "integrity_audit.jsonl": integrity_jsonl.encode("utf-8"),
             "mcp_tool_traces.jsonl": mcp_jsonl.encode("utf-8"),
             "raw_telemetry.jsonl": raw_jsonl.encode("utf-8"),
         }

@@ -116,10 +116,16 @@ describe('Auto-Ingest & RSI Dataset Export Modals', () => {
           anomalies_count: 4,
           journal_entries_count: 4,
           skeptic_reviews_count: 3,
+          mcp_tool_traces_count: 6,
+          mcp_sessions_count: 2,
+          integrity_events_count: 11,
+          integrity_findings_count: 8,
+          integrity_feedback_count: 2,
           raw_telemetry_rows: 354,
           counts_by_record_type: {
             experiment_outcome: 13,
             incident_resolution: 2,
+            integrity_finding: 8,
             loss_anomaly_forensics: 4,
           },
           counts_by_polarity: { positive: 28, negative: 19, neutral: 365 },
@@ -185,6 +191,7 @@ describe('Auto-Ingest & RSI Dataset Export Modals', () => {
       expect(screen.getByTestId('export-positive-count')).toHaveTextContent('28');
       expect(screen.getByTestId('export-negative-count')).toHaveTextContent('19');
       expect(screen.getByTestId('export-dpo-count')).toHaveTextContent('14');
+      expect(screen.getByText(/11 integrity/i)).toBeInTheDocument();
     });
 
     await user.click(screen.getByTestId('export-download-btn'));

@@ -51,6 +51,13 @@ from reishi.orchestrator.integrity_learner import (
 from reishi.storage.artifacts import ArtifactStore
 from reishi.storage.database import DatabaseManager
 from reishi.storage.incident_repo import IncidentRepository
+from reishi.storage.integrity_logs import (
+    IntegrityAuditEvent,
+    IntegrityEventLogger,
+    compute_feedback_event_id,
+    compute_finding_event_id,
+    compute_rule_event_id,
+)
 from reishi.storage.models import (
     AgentReview,
     EnvFingerprint,
@@ -372,6 +379,7 @@ class IntegrityAuditor:
         base_dir: Path | None = None,
         learner_store: AdaptiveIntegrityStore | None = None,
         artifact_store: ArtifactStore | None = None,
+        event_logger: IntegrityEventLogger | None = None,
     ) -> None:
         self._db = db
         self._telemetry = telemetry_reader
@@ -380,14 +388,61 @@ class IntegrityAuditor:
         self._learner_store = learner_store or AdaptiveIntegrityStore(
             cfg, base_dir=base_dir, artifact_store=artifact_store
         )
+        default_log_dir = (
+            self._learner_store.state_path.parent / "events"
+            if event_logger is None
+            else None
+        )
+        self._event_logger = event_logger or IntegrityEventLogger(
+            cfg,
+            base_dir=base_dir,
+            log_dir=default_log_dir,
+            artifact_store=artifact_store,
+        )
 
     @property
     def learner_store(self) -> AdaptiveIntegrityStore:
         return self._learner_store
 
+    @property
+    def event_logger(self) -> IntegrityEventLogger:
+        return self._event_logger
+
+    def flush_logs(self, *, timeout_sec: float = 5.0) -> None:
+        """Flush any pending background remote sync of append-only integrity audit logs."""
+        self._event_logger.flush(timeout_sec=timeout_sec)
+
+    def close(self) -> None:
+        """Flush and close background integrity event log synchronization."""
+        self._event_logger.close()
+
     def get_learned_model(self) -> LearnedProjectModel:
         """Return the currently persisted adaptive project integrity model."""
         return self._learner_store.load()
+
+    def _resolve_entity_meta(
+        self,
+        entity_type: Literal["run", "experiment", "archive"],
+        entity_id: str,
+    ) -> tuple[str | None, str | None]:
+        """Resolve `(short_code, axis)` for a run or experiment when logging standalone events."""
+        if entity_type == "archive" or not entity_id:
+            return None, None
+        try:
+            with self._db.session() as sess:
+                if entity_type == "experiment":
+                    exp = sess.get(Experiment, entity_id)
+                    if exp is not None:
+                        return exp.short_code, exp.axis
+                elif entity_type == "run":
+                    run = sess.get(Run, entity_id)
+                    if run is not None:
+                        exp = sess.get(Experiment, run.experiment_id)
+                        if exp is not None:
+                            return exp.short_code, exp.axis
+        except Exception:
+            return None, None
+        return None, None
 
     def record_feedback(
         self,
@@ -401,7 +456,7 @@ class IntegrityAuditor:
         recorded_by: str = "human",
     ) -> tuple[LearnedProjectModel, FeedbackRecord]:
         """Record human/outcome feedback to adapt rule precision, thresholds, and dismissals."""
-        return self._learner_store.record_feedback(
+        model, rec = self._learner_store.record_feedback(
             finding_id=finding_id,
             rule_id=rule_id,
             entity_type=entity_type,
@@ -410,14 +465,102 @@ class IntegrityAuditor:
             note=note,
             recorded_by=recorded_by,
         )
+        cal = model.rule_calibrations.get(rec.rule_id)
+        short_code, axis = self._resolve_entity_meta(rec.entity_type, rec.entity_id)
+        self._event_logger.record_event(
+            IntegrityAuditEvent(
+                event_id=compute_feedback_event_id(rec.feedback_id),
+                event_kind="feedback",
+                ts=rec.recorded_at,
+                source="feedback",
+                finding_id=rec.finding_id,
+                rule_id=rec.rule_id,
+                category="feedback_calibration",
+                layer="feedback",
+                severity="warning" if rec.verdict == "false_positive" else "info",
+                entity_type=rec.entity_type,
+                entity_id=rec.entity_id,
+                short_code=short_code,
+                axis=axis,
+                title=f"Integrity feedback ({rec.verdict}) on {rec.rule_id}",
+                summary=rec.note or f"Marked finding {rec.finding_id} as {rec.verdict}.",
+                rule_precision=cal.precision if cal is not None else None,
+                feedback_verdict=rec.verdict,
+                recorded_by=rec.recorded_by,
+                evidence={
+                    "feedback_id": rec.feedback_id,
+                    "finding_id": rec.finding_id,
+                    "verdict": rec.verdict,
+                    "note": rec.note,
+                    "true_positives": cal.true_positives if cal is not None else None,
+                    "false_positives": cal.false_positives if cal is not None else None,
+                    "threshold_scale": cal.threshold_scale if cal is not None else None,
+                },
+            )
+        )
+        return model, rec
 
     def teach_rule(self, rule: CustomIntegrityRule) -> LearnedProjectModel:
         """Teach a new project-specific deterministic invariant rule."""
-        return self._learner_store.upsert_custom_rule(rule)
+        model = self._learner_store.upsert_custom_rule(rule)
+        fp = (
+            f"{rule.field_name}|{rule.operator}|{rule.threshold_value}|"
+            f"{rule.when_axis or ''}|{rule.when_verdict or ''}|{rule.when_tier or ''}"
+        )
+        self._event_logger.record_event(
+            IntegrityAuditEvent(
+                event_id=compute_rule_event_id("custom_rule_taught", rule.rule_id, fp),
+                event_kind="custom_rule_taught",
+                ts=rule.created_at,
+                source="custom_rule",
+                rule_id=rule.rule_id,
+                category="custom_rule",
+                layer="rule",
+                severity=rule.severity,
+                entity_type=rule.target,
+                entity_id=rule.rule_id,
+                axis=rule.when_axis,
+                title=rule.title,
+                summary=(
+                    f"Taught custom project invariant {rule.rule_id}: "
+                    f"{rule.target}.{rule.field_name} {rule.operator} {rule.threshold_value!r}."
+                ),
+                remediation=rule.rationale,
+                recorded_by=rule.created_by,
+                evidence=rule.model_dump(mode="json"),
+            )
+        )
+        return model
 
     def delete_rule(self, rule_id: str) -> tuple[LearnedProjectModel, bool]:
         """Delete a user-taught project invariant rule."""
-        return self._learner_store.delete_custom_rule(rule_id)
+        existing = next(
+            (r for r in self._learner_store.load().custom_rules if r.rule_id == rule_id),
+            None,
+        )
+        model, existed = self._learner_store.delete_custom_rule(rule_id)
+        if existed:
+            now_iso = datetime.now(UTC).isoformat()
+            self._event_logger.record_event(
+                IntegrityAuditEvent(
+                    event_id=compute_rule_event_id("custom_rule_deleted", rule_id, now_iso),
+                    event_kind="custom_rule_deleted",
+                    ts=now_iso,
+                    source="custom_rule",
+                    rule_id=rule_id,
+                    category="custom_rule",
+                    layer="rule",
+                    severity="info",
+                    entity_type=existing.target if existing is not None else "run",
+                    entity_id=rule_id,
+                    axis=existing.when_axis if existing is not None else None,
+                    title=existing.title if existing is not None else f"Deleted rule {rule_id}",
+                    summary=f"Deleted custom project invariant {rule_id}.",
+                    recorded_by="human",
+                    evidence=existing.model_dump(mode="json") if existing is not None else {"rule_id": rule_id},
+                )
+            )
+        return model, existed
 
     def _query_duckdb_rows(self, sql: str) -> list[dict[str, Any]]:
         if self._telemetry is None:
@@ -2168,6 +2311,8 @@ class IntegrityAuditor:
         persist_alerts: bool = False,
         learn: bool = True,
         limit_findings: int = 500,
+        log_events: bool = True,
+        event_source: str = "archive_audit",
     ) -> ArchiveIntegrityReport:
         """Run a full deterministic static + dynamic + adaptive-learned audit across the archive."""
         with self._db.session() as sess:
@@ -2331,6 +2476,55 @@ class IntegrityAuditor:
         dismissed_count = len(all_findings) - len(active_all)
         persisted_ids = self._persist_critical_alerts(active_all) if persist_alerts else []
 
+        if log_events and all_findings:
+            now_iso = datetime.now(UTC).isoformat()
+            events_to_log: list[IntegrityAuditEvent] = []
+            for f in all_findings:
+                axis_val: str | None = None
+                if f.entity_type == "experiment":
+                    exp_obj = exp_by_id.get(f.entity_id)
+                    axis_val = exp_obj.axis if exp_obj is not None else None
+                elif f.entity_type == "run":
+                    run_obj = runs_by_id.get(f.entity_id)
+                    if run_obj is not None:
+                        exp_obj = exp_by_id.get(run_obj.experiment_id)
+                        axis_val = exp_obj.axis if exp_obj is not None else None
+                events_to_log.append(
+                    IntegrityAuditEvent(
+                        event_id=compute_finding_event_id(
+                            finding_id=f.finding_id,
+                            rule_id=f.rule_id,
+                            severity=f.severity,
+                            entity_type=f.entity_type,
+                            entity_id=f.entity_id,
+                            claimed_value=f.claimed_value,
+                            observed_value=f.observed_value,
+                            dismissed_as=f.dismissed_as,
+                        ),
+                        event_kind="finding",
+                        ts=now_iso,
+                        source=event_source,
+                        finding_id=f.finding_id,
+                        rule_id=f.rule_id,
+                        category=f.category,
+                        layer=f.layer,
+                        severity=f.severity,
+                        entity_type=f.entity_type,
+                        entity_id=f.entity_id,
+                        short_code=f.short_code,
+                        axis=axis_val,
+                        title=f.title,
+                        summary=f.summary,
+                        claimed_value=f.claimed_value,
+                        observed_value=f.observed_value,
+                        remediation=f.remediation,
+                        rule_precision=f.rule_precision,
+                        dismissed_as=f.dismissed_as,
+                        evidence=dict(f.evidence),
+                    )
+                )
+            self._event_logger.record_events(events_to_log)
+
         def _filter_findings(items: Sequence[IntegrityFinding]) -> list[IntegrityFinding]:
             filtered = [
                 f
@@ -2470,13 +2664,21 @@ class IntegrityAuditor:
         *,
         include_info: bool = True,
         learn: bool = False,
+        log_events: bool = True,
+        event_source: str = "run_audit",
     ) -> EntityIntegritySummary:
         """Audit a single run with all static, dynamic, and learned integrity checks."""
         with self._db.session() as sess:
             run = sess.get(Run, run_id)
             if run is None:
                 raise LookupError(f"Run '{run_id}' not found.")
-        report = self.audit_archive(include_info=include_info, persist_alerts=False, learn=learn)
+        report = self.audit_archive(
+            include_info=include_info,
+            persist_alerts=False,
+            learn=learn,
+            log_events=log_events,
+            event_source=event_source,
+        )
         return report.run_summaries[run_id]
 
     def audit_experiment(
@@ -2485,6 +2687,8 @@ class IntegrityAuditor:
         *,
         include_info: bool = True,
         learn: bool = False,
+        log_events: bool = True,
+        event_source: str = "experiment_audit",
     ) -> EntityIntegritySummary:
         """Audit a single experiment (by UUID or short_code like `EXP-0017`) plus its linked runs."""
         cleaned = experiment_id_or_code.strip()
@@ -2505,7 +2709,13 @@ class IntegrityAuditor:
             if exp is None:
                 raise LookupError(f"Experiment '{experiment_id_or_code}' not found.")
             target_id = exp.experiment_id
-        report = self.audit_archive(include_info=include_info, persist_alerts=False, learn=learn)
+        report = self.audit_archive(
+            include_info=include_info,
+            persist_alerts=False,
+            learn=learn,
+            log_events=log_events,
+            event_source=event_source,
+        )
         return report.experiment_summaries[target_id]
 
 

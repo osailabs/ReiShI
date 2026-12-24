@@ -822,6 +822,9 @@ class DatasetExportSummaryResponse(_ApiModel):
     skeptic_reviews_count: int = 0
     mcp_tool_traces_count: int = 0
     mcp_sessions_count: int = 0
+    integrity_events_count: int = 0
+    integrity_findings_count: int = 0
+    integrity_feedback_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
