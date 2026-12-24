@@ -13,10 +13,13 @@ import {
   shouldAttachNoCacheHeader,
 } from './cache';
 import type {
+  AcademicPaperRecord,
   AnomalyForensicsResponse,
   ApprovalDecisionRequest,
   ApprovalDecisionResponse,
   ApprovalListResponse,
+  ArxivSearchRequest,
+  ArxivSearchResponse,
   AuthStatusResponse,
   AutoIngestResponse,
   AutoIngestScanPathRequest,
@@ -67,6 +70,7 @@ import type {
   LightningStopStudioResponse,
   LightningStudioItem,
   LightningStudioListResponse,
+  LiteraturePresetsResponse,
   MonorepoViewResponse,
   NotebookDetail,
   NotebookExecuteResult,
@@ -74,6 +78,12 @@ import type {
   NotebookItem,
   NotebooksResponse,
   NotificationStatusResponse,
+  PaperListResponse,
+  PaperRecommendationBatchResponse,
+  PaperRecommendationListResponse,
+  PaperRecommendationRecord,
+  PaperRecommendRequest,
+  PaperSynthesizeRequest,
   PriorArtCheckRequest,
   PriorArtCheckResponse,
   ProvidersResponse,
@@ -765,4 +775,92 @@ export const reishiApi = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  getLiteraturePresets: () =>
+    requestJson<LiteraturePresetsResponse>('/api/literature/presets'),
+
+  listLiteraturePapers: (
+    params: {
+      axis?: string;
+      mechanism?: string;
+      search?: string;
+      minMultiplierScore?: number;
+      limit?: number;
+      fresh?: boolean;
+    } = {},
+  ) =>
+    requestJson<PaperListResponse>(
+      `/api/literature/papers${buildQuery({
+        axis: params.axis,
+        mechanism: params.mechanism,
+        search: params.search,
+        min_multiplier_score: params.minMultiplierScore,
+        limit: params.limit,
+      })}`,
+      {},
+      undefined,
+      { bypassCache: params.fresh },
+    ),
+
+  searchLiteraturePapers: (body: ArxivSearchRequest) =>
+    requestJson<ArxivSearchResponse>('/api/literature/search', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  fetchPaperSections: (paperId: string) =>
+    requestJson<AcademicPaperRecord>(
+      `/api/literature/papers/${encodeURIComponent(paperId)}/fetch-sections`,
+      { method: 'POST' },
+    ),
+
+  listLiteratureRecommendations: (
+    params: {
+      kind?: string;
+      axis?: string;
+      status?: string;
+      limit?: number;
+      fresh?: boolean;
+    } = {},
+  ) =>
+    requestJson<PaperRecommendationListResponse>(
+      `/api/literature/recommendations${buildQuery({
+        kind: params.kind,
+        axis: params.axis,
+        status: params.status,
+        limit: params.limit,
+      })}`,
+      {},
+      undefined,
+      { bypassCache: params.fresh },
+    ),
+
+  recommendLiteraturePapers: (body: PaperRecommendRequest = {}) =>
+    requestJson<PaperRecommendationBatchResponse>('/api/literature/recommend', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  synthesizeLiteratureCombo: (body: PaperSynthesizeRequest = {}) =>
+    requestJson<PaperRecommendationBatchResponse>('/api/literature/synthesize', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  queueLiteratureRecommendation: (recommendationId: string, priorityOverride?: number) =>
+    requestJson<PaperRecommendationRecord>(
+      `/api/literature/recommendations/${encodeURIComponent(recommendationId)}/queue`,
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          priorityOverride !== undefined ? { priority_override: priorityOverride } : {},
+        ),
+      },
+    ),
+
+  dismissLiteratureRecommendation: (recommendationId: string) =>
+    requestJson<PaperRecommendationRecord>(
+      `/api/literature/recommendations/${encodeURIComponent(recommendationId)}/dismiss`,
+      { method: 'POST' },
+    ),
 };

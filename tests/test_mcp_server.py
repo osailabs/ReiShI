@@ -143,6 +143,10 @@ EXPECTED_TOOLS = {
     "run_autopilot_cycle",
     "run_skeptic_audit",
     "sync_literature_feed",
+    "search_arxiv_papers",
+    "fetch_arxiv_paper_details",
+    "recommend_from_literature",
+    "synthesize_paper_combo",
     "check_transfer_drift",
     "evaluate_operator_metrics",
     "refresh_telemetry_cache",
@@ -812,7 +816,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 92
+            assert len(tools) == 96
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )

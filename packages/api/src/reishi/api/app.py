@@ -47,6 +47,8 @@ from reishi.api.schemas import (
     ApprovalDecisionResponse,
     ApprovalListResponse,
     ApprovalRequestItem,
+    ArxivSearchRequest,
+    ArxivSearchResponse,
     AuthStatusResponse,
     AutoIngestFileResultItem,
     AutoIngestResponse,
@@ -119,6 +121,8 @@ from reishi.api.schemas import (
     LightningStudioListResponse,
     LightningStudioStartRequest,
     LightningSwitchMachineRequest,
+    LiteraturePresetItem,
+    LiteraturePresetsResponse,
     LocalHostStats,
     MetaEfficiencyItem,
     MonorepoPointItem,
@@ -130,9 +134,15 @@ from reishi.api.schemas import (
     NotebookItem,
     NotebookListResponse,
     NotificationStatusResponse,
+    PaperListResponse,
+    PaperRecommendationBatchResponse,
+    PaperRecommendationListResponse,
+    PaperRecommendRequest,
+    PaperSynthesizeRequest,
     PriorArtCheckRequest,
     ProvidersResponse,
     ProviderStatusItem,
+    QueueRecommendationRequest,
     RelayCheckpointRequest,
     RelayCheckpointResponse,
     RelayHandoffRequest,
@@ -185,6 +195,7 @@ from reishi.connectors.auto_ingest import (
 from reishi.connectors.colab_cli import ColabCliError, ColabCliManager
 from reishi.connectors.github_connector import GitHubConnector
 from reishi.connectors.lightning_cli import LightningCliError, LightningCliManager
+from reishi.connectors.literature_feed import ARXIV_FOCUS_PRESETS, LiteratureFeedError
 from reishi.connectors.ssh_host import RemoteSshHostError, RemoteSshHostManager
 from reishi.connectors.webhooks import WebhookNotifier
 from reishi.corpus.dataset_export import (
@@ -196,6 +207,7 @@ from reishi.corpus.forensics import BadBatchForensicsIndex
 from reishi.orchestrator.approvals import ApprovalKind, ApprovalService, ApprovalStatus
 from reishi.orchestrator.integrity import IntegrityAuditor
 from reishi.orchestrator.integrity_learner import CustomIntegrityRule
+from reishi.orchestrator.literature_recommender import LiteratureRecommender
 from reishi.storage.archive_repo import (
     ArchiveRepository,
     ExperimentCreate,
@@ -214,6 +226,13 @@ from reishi.storage.lineage import (
     assess_run_lineage,
     resolve_frontier_point_x,
     should_include_run_on_frontier,
+)
+from reishi.storage.literature_store import (
+    AcademicPaperRecord,
+    LiteratureKnowledgeStore,
+    PaperRecommendationRecord,
+    RecommendationKind,
+    RecommendationStatus,
 )
 from reishi.storage.models import (
     ApprovalRequest,
@@ -585,6 +604,7 @@ def create_app(
     colab_manager: ColabCliManager | None = None,
     ssh_host_manager: RemoteSshHostManager | None = None,
     lightning_manager: LightningCliManager | None = None,
+    literature_recommender: LiteratureRecommender | None = None,
     webhook_notifier: WebhookNotifier | None = None,
     github_connector: GitHubConnector | None = None,
     enable_response_cache: bool = True,
@@ -704,6 +724,24 @@ def create_app(
         github_connector=github_connector,
         base_dir=base_dir,
     )
+    owns_lit_recommender = literature_recommender is None
+    lit_store = (
+        literature_recommender.store
+        if literature_recommender is not None
+        else LiteratureKnowledgeStore(cfg, base_dir=base_dir, artifact_store=artifact_store)
+    )
+    lit_recommender = (
+        literature_recommender
+        if literature_recommender is not None
+        else LiteratureRecommender(
+            cfg,
+            db,
+            archive_repo,
+            telemetry_reader=reader,
+            literature_store=lit_store,
+            base_dir=base_dir,
+        )
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -718,6 +756,8 @@ def create_app(
                 )
             if owns_webhook_notifier:
                 notifier.close()
+            if owns_lit_recommender:
+                lit_recommender.close()
             integrity_auditor.close()
             with reader_lock:
                 reader.close()
@@ -743,6 +783,7 @@ def create_app(
     app.state.integrity_auditor = integrity_auditor
     app.state.webhook_notifier = notifier
     app.state.approval_service = approval_service
+    app.state.literature_recommender = lit_recommender
     app.state.response_cache = api_cache
 
     if cache_active:
@@ -3403,6 +3444,205 @@ def create_app(
                     detail=str(exc),
                 ) from exc
         return GraduationPrResponse.model_validate(outcome.model_dump(mode="json"))
+
+    # -----------------------------------------------------------------------
+    # 19. Academic Literature (arXiv / HF Daily Papers) & Cross-Paper Synthesis
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/literature/presets", response_model=LiteraturePresetsResponse)
+    def list_literature_presets() -> LiteraturePresetsResponse:
+        items = [
+            LiteraturePresetItem(
+                preset_id=pid,
+                label=str(meta["label"]),
+                description=str(meta["description"]),
+                categories=[str(c) for c in (meta["categories"] if isinstance(meta["categories"], (list, tuple)) else [])],
+            )
+            for pid, meta in ARXIV_FOCUS_PRESETS.items()
+        ]
+        return LiteraturePresetsResponse(presets=items)
+
+    @app.get("/api/literature/papers", response_model=PaperListResponse)
+    def list_literature_papers(
+        axis: Annotated[str | None, Query()] = None,
+        mechanism: Annotated[str | None, Query()] = None,
+        search: Annotated[str | None, Query()] = None,
+        min_multiplier_score: Annotated[float, Query(ge=0.0, le=1.0)] = 0.0,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> PaperListResponse:
+        papers = lit_recommender.store.list_papers(
+            axis=axis,
+            mechanism=mechanism,
+            search=search,
+            min_multiplier_score=min_multiplier_score,
+            limit=limit,
+        )
+        return PaperListResponse(count=len(papers), papers=papers)
+
+    @app.post("/api/literature/search", response_model=ArxivSearchResponse)
+    def search_literature_papers(payload: ArxivSearchRequest) -> ArxivSearchResponse:
+        try:
+            res = lit_recommender.search_and_ingest_arxiv(
+                query=payload.query,
+                focus=payload.focus,
+                categories=payload.categories,
+                arxiv_ids=payload.arxiv_ids,
+                include_hf_daily=payload.include_hf_daily,
+                max_results=payload.max_results,
+                sort_by=payload.sort_by,
+                persist=payload.persist,
+                min_multiplier_score=payload.min_multiplier_score,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except LiteratureFeedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        return ArxivSearchResponse.model_validate(res.model_dump(mode="json"))
+
+    @app.post(
+        "/api/literature/papers/{paper_id:path}/fetch-sections",
+        response_model=AcademicPaperRecord,
+    )
+    def fetch_literature_paper_sections(paper_id: str) -> AcademicPaperRecord:
+        try:
+            rec = lit_recommender.fetch_paper_details(
+                paper_id,
+                fetch_sections=True,
+                persist=True,
+            )
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        except (ValueError, LiteratureFeedError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        return rec
+
+    @app.get("/api/literature/recommendations", response_model=PaperRecommendationListResponse)
+    def list_literature_recommendations(
+        kind: Annotated[RecommendationKind | None, Query()] = None,
+        axis: Annotated[str | None, Query()] = None,
+        status_filter: Annotated[RecommendationStatus | None, Query(alias="status")] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> PaperRecommendationListResponse:
+        recs = lit_recommender.store.list_recommendations(
+            kind=kind,
+            axis=axis,
+            status=status_filter,
+            limit=limit,
+        )
+        return PaperRecommendationListResponse(
+            count=len(recs),
+            recommendations=recs,
+            kind_filter=kind,
+            status_filter=status_filter,
+        )
+
+    @app.post("/api/literature/recommend", response_model=PaperRecommendationBatchResponse)
+    def recommend_literature_papers(
+        payload: PaperRecommendRequest,
+    ) -> PaperRecommendationBatchResponse:
+        with reader_lock:
+            reader.refresh()
+            try:
+                batch = lit_recommender.recommend_papers(
+                    goal=payload.goal,
+                    focus=payload.focus,
+                    target_axis=payload.target_axis,
+                    include_live_search=payload.include_live_search,
+                    max_live_results=payload.max_live_results,
+                    top_k=payload.top_k,
+                    persist=payload.persist,
+                )
+            except LiteratureFeedError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=str(exc),
+                ) from exc
+        api_cache.invalidate_all()
+        return PaperRecommendationBatchResponse.model_validate(batch.model_dump(mode="json"))
+
+    @app.post("/api/literature/synthesize", response_model=PaperRecommendationBatchResponse)
+    def synthesize_literature_combo(
+        payload: PaperSynthesizeRequest,
+    ) -> PaperRecommendationBatchResponse:
+        with reader_lock:
+            reader.refresh()
+            try:
+                batch = lit_recommender.synthesize_cross_paper_recommendations(
+                    paper_ids=payload.paper_ids,
+                    goal=payload.goal,
+                    target_axes=payload.target_axes,
+                    combine_with_archive=payload.combine_with_archive,
+                    max_combos=payload.max_combos,
+                    use_llm=payload.use_llm,
+                    enqueue_to_inbox=payload.enqueue_to_inbox,
+                    persist=True,
+                    created_by="web_synthesizer",
+                )
+            except LookupError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=str(exc),
+                ) from exc
+            except LiteratureFeedError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=str(exc),
+                ) from exc
+        api_cache.invalidate_all()
+        return PaperRecommendationBatchResponse.model_validate(batch.model_dump(mode="json"))
+
+    @app.post(
+        "/api/literature/recommendations/{recommendation_id}/queue",
+        response_model=PaperRecommendationRecord,
+    )
+    def queue_literature_recommendation(
+        recommendation_id: str,
+        payload: QueueRecommendationRequest | None = None,
+    ) -> PaperRecommendationRecord:
+        opts = payload if payload is not None else QueueRecommendationRequest()
+        try:
+            rec = lit_recommender.queue_recommendation_to_inbox(
+                recommendation_id,
+                priority_override=opts.priority_override,
+            )
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        return rec
+
+    @app.post(
+        "/api/literature/recommendations/{recommendation_id}/dismiss",
+        response_model=PaperRecommendationRecord,
+    )
+    def dismiss_literature_recommendation(
+        recommendation_id: str,
+    ) -> PaperRecommendationRecord:
+        try:
+            rec = lit_recommender.dismiss_recommendation(recommendation_id)
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        api_cache.invalidate_all()
+        return rec
 
     # -----------------------------------------------------------------------
     # Optional SPA Static Fallback (registered AFTER all /api/* routes)

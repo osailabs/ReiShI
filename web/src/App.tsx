@@ -8,6 +8,7 @@ import {
   ScanSearch,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   TrendingDown,
 } from 'lucide-react';
 import { ACTIVE_TAB_STORAGE_KEY, syncFetchIdentity } from './api/cache';
@@ -23,12 +24,21 @@ import { AuditInfraView } from './views/AuditInfraView';
 import { FrontierView } from './views/FrontierView';
 import { IncidentsView } from './views/IncidentsView';
 import { IntegrityView } from './views/IntegrityView';
+import { LiteratureView } from './views/LiteratureView';
 import { MonorepoView } from './views/MonorepoView';
 import { NotebooksView } from './views/NotebooksView';
 import { RunsView } from './views/RunsView';
 
 export type TabId =
-  'frontier' | 'monorepo' | 'archive' | 'runs' | 'incidents' | 'integrity' | 'notebooks' | 'audit';
+  | 'frontier'
+  | 'monorepo'
+  | 'archive'
+  | 'literature'
+  | 'runs'
+  | 'incidents'
+  | 'integrity'
+  | 'notebooks'
+  | 'audit';
 
 interface NavItem {
   id: TabId;
@@ -40,6 +50,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'frontier', label: 'Frontier', icon: <TrendingDown className="h-4 w-4" /> },
   { id: 'monorepo', label: 'Monorepo Log-PPL', icon: <LineChart className="h-4 w-4" /> },
   { id: 'archive', label: 'Archive & Ideas', icon: <Archive className="h-4 w-4" /> },
+  { id: 'literature', label: 'Papers & Mix', icon: <Sparkles className="h-4 w-4" /> },
   { id: 'runs', label: 'Runs & Telemetry', icon: <Activity className="h-4 w-4" /> },
   { id: 'incidents', label: 'Incidents', icon: <ShieldAlert className="h-4 w-4" /> },
   { id: 'integrity', label: 'Integrity', icon: <ScanSearch className="h-4 w-4" /> },
@@ -50,6 +61,7 @@ const NAV_ITEMS: NavItem[] = [
 const VIEW_TITLES: Record<Exclude<TabId, 'frontier'>, string> = {
   monorepo: 'Monorepo log-perplexity',
   archive: 'Research archive',
+  literature: 'Academic papers & idea synthesis',
   runs: 'Runs & telemetry',
   incidents: 'Incident log',
   integrity: 'Research integrity',
@@ -256,6 +268,7 @@ export function App() {
           )}
           {activeTab === 'monorepo' && <MonorepoView refreshToken={refreshToken} />}
           {activeTab === 'archive' && <ArchiveView refreshToken={refreshToken} />}
+          {activeTab === 'literature' && <LiteratureView refreshToken={refreshToken} />}
           {activeTab === 'runs' && <RunsView refreshToken={refreshToken} />}
           {activeTab === 'incidents' && <IncidentsView refreshToken={refreshToken} />}
           {activeTab === 'integrity' && (

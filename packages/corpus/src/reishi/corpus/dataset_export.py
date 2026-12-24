@@ -32,6 +32,11 @@ from reishi.common.provenance import compute_sha256_hex
 from reishi.storage.artifacts import ArtifactStore
 from reishi.storage.database import DatabaseManager, DatabaseRole
 from reishi.storage.integrity_logs import IntegrityAuditEvent, read_integrity_events
+from reishi.storage.literature_store import (
+    AcademicPaperRecord,
+    LiteratureKnowledgeStore,
+    PaperRecommendationRecord,
+)
 from reishi.storage.mcp_traces import (
     McpToolTraceRecord,
     group_traces_by_session,
@@ -134,6 +139,8 @@ class DatasetExportSummary(_StrictModel):
     integrity_events_count: int = 0
     integrity_findings_count: int = 0
     integrity_feedback_count: int = 0
+    academic_papers_count: int = 0
+    paper_recommendations_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
@@ -296,6 +303,7 @@ class RsiDatasetExporter:
         db: DatabaseManager | None = None,
         telemetry_reader: DuckDBTelemetryReader | None = None,
         artifact_store: ArtifactStore | None = None,
+        literature_store: LiteratureKnowledgeStore | None = None,
     ) -> None:
         self._cfg = cfg
         self._base_dir = base_dir
@@ -311,6 +319,16 @@ class RsiDatasetExporter:
             telemetry_reader
             if telemetry_reader is not None
             else DuckDBTelemetryReader.from_config(cfg, base_dir=base_dir)
+        )
+        self._literature_store = (
+            literature_store
+            if literature_store is not None
+            else LiteratureKnowledgeStore(
+                cfg,
+                base_dir=base_dir,
+                artifact_store=artifact_store,
+                sync_to_artifact_store=False,
+            )
         )
 
     def close(self) -> None:
@@ -1091,6 +1109,151 @@ class RsiDatasetExporter:
                 )
             )
 
+        # 11b. Rich arXiv / HF Academic Papers & Outcome-Linked Cross-Paper Recommendations
+        academic_papers: list[AcademicPaperRecord] = self._literature_store.list_papers(
+            axis=axis_filter, limit=2000
+        )
+        papers_by_id: dict[str, AcademicPaperRecord] = {p.paper_id: p for p in academic_papers}
+        for paper in academic_papers:
+            claims_text = (
+                f" Quantitative claims: {'; '.join(paper.quantitative_claims)}."
+                if paper.quantitative_claims
+                else ""
+            )
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("academic_paper", paper.paper_id),
+                    record_type="academic_paper",
+                    signal_polarity="neutral",
+                    signal_strength=0.0,
+                    prompt=(
+                        f"Academic Paper [{paper.arxiv_id or paper.paper_id}] "
+                        f"({', '.join(paper.categories) or 'ML'}): {paper.title}\n"
+                        f"Authors: {', '.join(paper.authors[:8])}\n"
+                        f"Abstract: {paper.abstract}"
+                    ),
+                    response=(
+                        f"Axes: {', '.join(paper.axis_tags) or 'general'}. "
+                        f"Mechanisms: {', '.join(paper.mechanism_tags) or 'general'}. "
+                        f"Compute-multiplier score: {paper.compute_multiplier_score:.3f}."
+                        f"{claims_text}"
+                    ),
+                    labels={
+                        "paper_id": paper.paper_id,
+                        "arxiv_id": paper.arxiv_id,
+                        "axis_tags": list(paper.axis_tags),
+                        "mechanism_tags": list(paper.mechanism_tags),
+                        "compute_multiplier_score": paper.compute_multiplier_score,
+                        "quantitative_claims": list(paper.quantitative_claims),
+                        "hf_upvotes": paper.hf_upvotes,
+                        "section_count": len(paper.extracted_sections),
+                    },
+                    raw=_json_safe(paper.model_dump(mode="json")),
+                    provenance=_prov("literature_store.papers", paper.paper_id, paper.ingested_at),
+                )
+            )
+
+        idea_by_id = {i.idea_id: i for i in ideas}
+        paper_recs: list[PaperRecommendationRecord] = self._literature_store.list_recommendations(
+            axis=axis_filter, limit=2000
+        )
+        pos_paper_recs: list[tuple[PaperRecommendationRecord, str, float]] = []
+        neg_paper_recs: list[tuple[PaperRecommendationRecord, str, float]] = []
+        for paper_rec in paper_recs:
+            linked_idea = idea_by_id.get(paper_rec.linked_idea_id) if paper_rec.linked_idea_id else None
+            linked_exp_id = paper_rec.linked_experiment_id or (
+                linked_idea.spawned_experiment_id if linked_idea is not None else None
+            )
+            linked_exp = exp_by_id.get(linked_exp_id) if linked_exp_id else None
+            linked_runs = runs_by_exp.get(linked_exp_id, []) if linked_exp_id else []
+            clean_runs = [
+                r
+                for r in linked_runs
+                if r.run_id not in conflicts
+                and r.status == "completed"
+                and r.hardware_validity_flag == "clean"
+            ]
+            best_m = max(
+                (float(r.m_flop) for r in clean_runs if r.m_flop is not None and math.isfinite(r.m_flop)),
+                default=None,
+            )
+
+            rec_pol: SignalPolarity = "neutral"
+            rec_str = 0.0
+            outcome_note = f"status={paper_rec.status}"
+            if linked_exp is not None:
+                outcome_note = f"experiment={linked_exp.short_code}, verdict={linked_exp.verdict}"
+                if best_m is not None:
+                    outcome_note += f", best_m_flop={best_m:.3f}x"
+                if (
+                    linked_exp.experiment_id not in disputed_experiments
+                    and not linked_exp.is_confounded
+                    and (linked_exp.verdict == "confirmed" or (best_m is not None and best_m > 1.02))
+                ):
+                    rec_pol = "positive"
+                    rec_str = _clamp_strength(0.75 + (0.20 * min(1.0, max(0.0, (best_m or 1.1) - 1.0))))
+                elif linked_exp.verdict in {"refuted", "invalid"} or linked_exp.is_confounded:
+                    rec_pol = "negative"
+                    rec_str = -0.80
+            elif paper_rec.status == "dismissed":
+                rec_pol = "negative"
+                rec_str = -0.45
+
+            src_summaries = [
+                f"{pid}: {papers_by_id[pid].title} ({', '.join(papers_by_id[pid].mechanism_tags[:3])})"
+                if pid in papers_by_id
+                else pid
+                for pid in paper_rec.source_paper_ids
+            ]
+            rec_prompt = (
+                f"Recommend a {paper_rec.kind.replace('_', ' ')} compute-multiplier experiment on axis "
+                f"'{paper_rec.target_axis}' from source papers: {'; '.join(src_summaries) or ', '.join(paper_rec.source_paper_titles)}."
+            )
+            rec_response = (
+                f"{paper_rec.title}\n"
+                f"Hypothesis: {paper_rec.hypothesis}\n"
+                f"Synergy ({paper_rec.multiplier_mechanism}): {paper_rec.synergy_rationale}\n"
+                f"Expected multiplier: {paper_rec.expected_multiplier_hint}\n"
+                f"Risks: {'; '.join(paper_rec.interaction_risks)}\n"
+                f"Realized outcome: {outcome_note}"
+            )
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("paper_recommendation", paper_rec.recommendation_id),
+                    record_type="paper_recommendation",
+                    signal_polarity=rec_pol,
+                    signal_strength=rec_str,
+                    prompt=rec_prompt,
+                    response=rec_response,
+                    labels={
+                        "recommendation_id": paper_rec.recommendation_id,
+                        "kind": paper_rec.kind,
+                        "target_axis": paper_rec.target_axis,
+                        "multiplier_mechanism": paper_rec.multiplier_mechanism,
+                        "source_paper_ids": list(paper_rec.source_paper_ids),
+                        "source_experiment_ids": list(paper_rec.source_experiment_ids),
+                        "overall_score": paper_rec.overall_score,
+                        "compute_multiplier_score": paper_rec.compute_multiplier_score,
+                        "prior_art_classification": paper_rec.prior_art_classification,
+                        "status": paper_rec.status,
+                        "linked_idea_id": paper_rec.linked_idea_id,
+                        "linked_experiment_id": linked_exp_id,
+                        "linked_verdict": linked_exp.verdict if linked_exp else None,
+                        "linked_best_m_flop": best_m,
+                    },
+                    raw=_json_safe(paper_rec.model_dump(mode="json")),
+                    provenance=_prov(
+                        "literature_store.recommendations",
+                        paper_rec.recommendation_id,
+                        paper_rec.updated_at,
+                    ),
+                )
+            )
+            if rec_pol == "positive":
+                pos_paper_recs.append((paper_rec, rec_response, rec_str))
+            elif rec_pol == "negative":
+                neg_paper_recs.append((paper_rec, rec_response, rec_str))
+
         for dc in drift_checks:
             _maybe_add(
                 SignalRecord(
@@ -1859,6 +2022,45 @@ class RsiDatasetExporter:
                 )
                 fb_pair_emitted += 1
 
+        # 13g. Outcome-grounded Paper Recommendation DPO pairs (confirmed/winning vs refuted/dismissed)
+        paper_pair_emitted = 0
+        for p_rec, p_resp, p_str in pos_paper_recs:
+            for n_rec, n_resp, n_str in neg_paper_recs:
+                if paper_pair_emitted >= 40:
+                    break
+                same_ax = p_rec.target_axis == n_rec.target_axis
+                if not same_ax and any(nr.target_axis == p_rec.target_axis for nr, _, _ in neg_paper_recs):
+                    continue
+                pairs.append(
+                    PreferencePairRecord(
+                        pair_id=_stable_record_id(
+                            "dpo_paper_rec",
+                            f"{p_rec.recommendation_id}>{n_rec.recommendation_id}",
+                        ),
+                        pair_kind="paper_recommendation_outcome",
+                        prompt=(
+                            f"Select and synthesize a high-yield compute-multiplier experiment "
+                            f"from academic ML papers on axis '{p_rec.target_axis}'."
+                        ),
+                        chosen=p_resp,
+                        rejected=n_resp,
+                        margin=round(p_str - n_str, 4),
+                        labels={
+                            "axis": p_rec.target_axis,
+                            "chosen_recommendation_id": p_rec.recommendation_id,
+                            "rejected_recommendation_id": n_rec.recommendation_id,
+                            "chosen_paper_ids": list(p_rec.source_paper_ids),
+                            "rejected_paper_ids": list(n_rec.source_paper_ids),
+                        },
+                        provenance=_prov(
+                            "literature_store.recommendations",
+                            f"{p_rec.recommendation_id}>{n_rec.recommendation_id}",
+                            p_rec.updated_at,
+                        ),
+                    )
+                )
+                paper_pair_emitted += 1
+
         all_recs = [*signals, *raw_records]
         polarity_counts = Counter(r.signal_polarity for r in all_recs)
         type_counts = Counter(r.record_type for r in all_recs)
@@ -1884,6 +2086,8 @@ class RsiDatasetExporter:
             integrity_events_count=len(integrity_events),
             integrity_findings_count=len(integrity_findings_events),
             integrity_feedback_count=len(integrity_feedback_events),
+            academic_papers_count=len(academic_papers),
+            paper_recommendations_count=len(paper_recs),
             raw_telemetry_rows=len(raw_records),
             counts_by_record_type=dict(sorted(type_counts.items())),
             counts_by_polarity={
@@ -2028,6 +2232,22 @@ class RsiDatasetExporter:
         if integrity_jsonl:
             integrity_jsonl += "\n"
 
+        papers_jsonl = "\n".join(
+            _compact_json(r.model_dump(mode="json"))
+            for r in payload.signals
+            if r.record_type in {"academic_paper", "literature_distillation"}
+        )
+        if papers_jsonl:
+            papers_jsonl += "\n"
+
+        paper_recs_jsonl = "\n".join(
+            _compact_json(r.model_dump(mode="json"))
+            for r in payload.signals
+            if r.record_type == "paper_recommendation"
+        )
+        if paper_recs_jsonl:
+            paper_recs_jsonl += "\n"
+
         files: dict[str, bytes] = {
             "all_signals.jsonl": all_jsonl.encode("utf-8"),
             "sft_messages.jsonl": sft_jsonl.encode("utf-8"),
@@ -2035,6 +2255,8 @@ class RsiDatasetExporter:
             "incidents_and_negatives.jsonl": neg_jsonl.encode("utf-8"),
             "integrity_audit.jsonl": integrity_jsonl.encode("utf-8"),
             "mcp_tool_traces.jsonl": mcp_jsonl.encode("utf-8"),
+            "papers.jsonl": papers_jsonl.encode("utf-8"),
+            "paper_recommendations.jsonl": paper_recs_jsonl.encode("utf-8"),
             "raw_telemetry.jsonl": raw_jsonl.encode("utf-8"),
         }
         files["run_evidence.jsonl"] = b"".join(

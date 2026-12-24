@@ -74,6 +74,11 @@ from reishi.orchestrator.lifecycle import (
     plan_capability_lifecycle_stage,
     plan_execution_lane,
 )
+from reishi.orchestrator.literature_recommender import (
+    ArxivSearchResult,
+    LiteratureRecommender,
+    PaperRecommendationBatch,
+)
 from reishi.orchestrator.multi_agent import (
     AgentRoleName,
     AutonomousCycleResult,
@@ -178,6 +183,7 @@ __all__ = [
     "ArchiveIntegrityReport",
     "ArchiveSurrogatePrior",
     "ArenaHeadroom",
+    "ArxivSearchResult",
     "AsyncSuccessiveHalvingScheduler",
     "AutonomousCycleResult",
     "AutonomousProposal",
@@ -215,6 +221,7 @@ __all__ = [
     "LaneExecutionPlan",
     "LearnedProjectModel",
     "LiteraturePersistenceSummary",
+    "LiteratureRecommender",
     "MetaEfficiencyReport",
     "MultiAgentOrchestrator",
     "MultiplierCI",
@@ -225,6 +232,7 @@ __all__ = [
     "OperatorVersionCreate",
     "OptLrSweepController",
     "OptLrSweepReport",
+    "PaperRecommendationBatch",
     "PortfolioCoordinator",
     "PortfolioPlan",
     "PreflightCheckResult",

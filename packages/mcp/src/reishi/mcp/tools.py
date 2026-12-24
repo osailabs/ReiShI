@@ -48,6 +48,9 @@ from reishi.connectors.colab_cli import ColabCliManager
 from reishi.connectors.github_connector import GitHubConnector
 from reishi.connectors.lightning_cli import LightningCliManager
 from reishi.connectors.literature_feed import (
+    ARXIV_FOCUS_PRESETS,
+    ArxivFocusPreset,
+    ArxivSortBy,
     ExternalLiteratureIngester,
     LiteratureIngestBatch,
     LiteratureItem,
@@ -83,6 +86,7 @@ from reishi.orchestrator.integrity_learner import (
     CustomRuleTarget,
 )
 from reishi.orchestrator.lifecycle import plan_execution_lane
+from reishi.orchestrator.literature_recommender import LiteratureRecommender
 from reishi.orchestrator.multi_agent import (
     LiteraturePersistenceSummary,
     MultiAgentOrchestrator,
@@ -123,6 +127,7 @@ from reishi.storage.incident_repo import (
     IncidentUpsert,
 )
 from reishi.storage.lineage import assess_run_lineage
+from reishi.storage.literature_store import LiteratureKnowledgeStore
 from reishi.storage.models import (
     AgentReview,
     ApprovalRequest,
@@ -3333,6 +3338,7 @@ class ReishiMcpService:
                 self.write_db,
                 self.archive_write,
                 batch,
+                literature_store=LiteratureKnowledgeStore(self.cfg, base_dir=self.base_dir),
             )
             return batch, summary
 
@@ -3349,6 +3355,146 @@ class ReishiMcpService:
             **summary.model_dump(mode="json"),
         }
         return self._store_idem("sync_literature_feed", idem_key, out)
+
+    def _build_literature_recommender(
+        self,
+        *,
+        write: bool = False,
+        ingester: ExternalLiteratureIngester | None = None,
+    ) -> LiteratureRecommender:
+        return LiteratureRecommender(
+            self.cfg,
+            self.write_db if write else self.read_db,
+            self.archive_write if write else self.archive_read,
+            telemetry_reader=self.telemetry,
+            literature_store=LiteratureKnowledgeStore(self.cfg, base_dir=self.base_dir),
+            ingester=ingester,
+            base_dir=self.base_dir,
+        )
+
+    def search_arxiv_papers(
+        self,
+        *,
+        query: str = "",
+        focus: ArxivFocusPreset | None = "compute_multipliers",
+        categories: list[str] | None = None,
+        arxiv_ids: list[str] | None = None,
+        include_hf_daily: bool = False,
+        max_results: int = 10,
+        sort_by: ArxivSortBy = "relevance",
+        min_multiplier_score: float = 0.0,
+        persist: bool = True,
+        _ingester: ExternalLiteratureIngester | None = None,
+    ) -> dict[str, Any]:
+        """Search live arXiv / HF Daily Papers for compute multipliers or specific ML techniques."""
+        if max_results < 1 or max_results > 50:
+            raise ValueError("max_results must be between 1 and 50.")
+        recommender = self._build_literature_recommender(write=persist, ingester=_ingester)
+        try:
+            res = recommender.search_and_ingest_arxiv(
+                query=query,
+                focus=focus,
+                categories=categories,
+                arxiv_ids=arxiv_ids,
+                include_hf_daily=include_hf_daily,
+                max_results=max_results,
+                sort_by=sort_by,
+                persist=persist,
+                min_multiplier_score=min_multiplier_score,
+            )
+            return {
+                **res.model_dump(mode="json"),
+                "available_focus_presets": sorted(ARXIV_FOCUS_PRESETS.keys()),
+            }
+        finally:
+            recommender.close()
+
+    def fetch_arxiv_paper_details(
+        self,
+        paper_id_or_arxiv_id: str,
+        *,
+        fetch_sections: bool = True,
+        persist: bool = True,
+        _ingester: ExternalLiteratureIngester | None = None,
+    ) -> dict[str, Any]:
+        """Fetch full paper metadata, compute-multiplier signals, and ar5iv Method/Experiments sections."""
+        recommender = self._build_literature_recommender(write=persist, ingester=_ingester)
+        try:
+            paper = recommender.fetch_paper_details(
+                paper_id_or_arxiv_id,
+                fetch_sections=fetch_sections,
+                persist=persist,
+            )
+            return paper.model_dump(mode="json")
+        finally:
+            recommender.close()
+
+    def recommend_from_literature(
+        self,
+        *,
+        goal: str = "",
+        focus: ArxivFocusPreset | None = "compute_multipliers",
+        target_axis: str | None = None,
+        include_live_search: bool = False,
+        max_live_results: int = 10,
+        top_k: int = 8,
+        persist: bool = True,
+        _ingester: ExternalLiteratureIngester | None = None,
+    ) -> dict[str, Any]:
+        """Recommend ranked papers tailored to live headroom bottlenecks, novelty, and compute multipliers."""
+        self._refresh_telemetry()
+        recommender = self._build_literature_recommender(write=persist, ingester=_ingester)
+        try:
+            batch = recommender.recommend_papers(
+                goal=goal,
+                focus=focus,
+                target_axis=target_axis,
+                include_live_search=include_live_search,
+                max_live_results=max_live_results,
+                top_k=max(1, min(top_k, 25)),
+                persist=persist,
+            )
+            return batch.model_dump(mode="json")
+        finally:
+            recommender.close()
+
+    def synthesize_paper_combo(
+        self,
+        idempotency_key: str,
+        *,
+        paper_ids: list[str] | None = None,
+        goal: str = "",
+        target_axes: list[str] | None = None,
+        combine_with_archive: bool = True,
+        max_combos: int = 4,
+        use_llm: bool = False,
+        enqueue_to_inbox: bool = False,
+        _ingester: ExternalLiteratureIngester | None = None,
+    ) -> dict[str, Any]:
+        """Mix complementary ideas across arXiv papers and/or confirmed frontier archive experiments."""
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("synthesize_paper_combo", idem_key)
+        if cached is not None:
+            return cached
+
+        self._refresh_telemetry()
+        recommender = self._build_literature_recommender(write=True, ingester=_ingester)
+        try:
+            batch = recommender.synthesize_cross_paper_recommendations(
+                paper_ids=paper_ids,
+                goal=goal,
+                target_axes=target_axes,
+                combine_with_archive=combine_with_archive,
+                max_combos=max(1, min(max_combos, 10)),
+                use_llm=use_llm,
+                enqueue_to_inbox=enqueue_to_inbox,
+                persist=True,
+                created_by="mcp_synthesizer",
+            )
+            out = batch.model_dump(mode="json")
+        finally:
+            recommender.close()
+        return self._store_idem("synthesize_paper_combo", idem_key, out)
 
     def check_transfer_drift(
         self,

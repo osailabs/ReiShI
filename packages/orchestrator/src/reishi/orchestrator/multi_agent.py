@@ -10,7 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import ExperimentAxis, HardwareValidityFlag, NoveltyStatus, RunStatus
-from reishi.connectors.literature_feed import LiteratureIngestBatch
+from reishi.connectors.literature_feed import (
+    LiteratureIngestBatch,
+    literature_item_to_paper_record,
+)
 from reishi.connectors.model_providers import (
     ChatMessage,
     ModelCompletionRequest,
@@ -27,6 +30,10 @@ from reishi.storage.archive_repo import (
     PriorArtQuery,
 )
 from reishi.storage.database import DatabaseManager
+from reishi.storage.literature_store import (
+    LiteratureKnowledgeStore,
+    normalize_db_source_kind,
+)
 from reishi.storage.models import (
     AgentReview,
     Experiment,
@@ -621,11 +628,17 @@ def ingest_literature_batch_to_archive(
     db: DatabaseManager,
     archive: ArchiveRepository,
     batch: LiteratureIngestBatch,
+    *,
+    literature_store: LiteratureKnowledgeStore | None = None,
 ) -> LiteraturePersistenceSummary:
     """Persist external literature items and queue novel distilled hypotheses into `idea_inbox`."""
     import sqlalchemy as sa
 
     feed_stored = 0
+    hyps_by_url: dict[str, list[Any]] = {}
+    for h in batch.distilled_hypotheses:
+        hyps_by_url.setdefault(h.source_url, []).append(h)
+
     with db.session() as sess:
         for item in batch.items:
             existing = sess.execute(
@@ -637,21 +650,31 @@ def ingest_literature_batch_to_archive(
                 continue
             item_hyps = [
                 h.model_dump(mode="json")
-                for h in batch.distilled_hypotheses
-                if h.source_url == item.external_url
+                for h in hyps_by_url.get(item.external_url, ())
             ]
+            pub_date = item.published_at.date() if item.published_at is not None else None
             sess.add(
                 ExternalLiteratureFeed(
-                    source_kind=item.source_kind,
+                    source_kind=normalize_db_source_kind(item.source_kind),
                     external_url=item.external_url,
                     title=item.title,
-                    published_at=item.published_at,
+                    published_at=pub_date,
                     distilled_hypotheses=item_hyps,
                     axis_tags=list(item.axis_tags),
                     processed=bool(item_hyps),
                 )
             )
             feed_stored += 1
+
+    if literature_store is not None and batch.items:
+        paper_records = [
+            literature_item_to_paper_record(
+                item,
+                distilled_hypotheses=hyps_by_url.get(item.external_url, ()),
+            )
+            for item in batch.items
+        ]
+        literature_store.upsert_papers(paper_records)
 
     enqueued = 0
     skipped = 0

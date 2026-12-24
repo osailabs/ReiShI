@@ -687,6 +687,8 @@ export interface DatasetExportSummaryResponse {
   integrity_events_count?: number;
   integrity_findings_count?: number;
   integrity_feedback_count?: number;
+  academic_papers_count?: number;
+  paper_recommendations_count?: number;
   raw_telemetry_rows: number;
   counts_by_record_type: Record<string, number>;
   counts_by_polarity: Record<string, number>;
@@ -1395,4 +1397,155 @@ export interface WebhookDeliveryResponse {
   endpoint_masked: string | null;
   error: string | null;
   sent_at: string;
+}
+
+export type ArxivFocusPreset =
+  | 'compute_multipliers'
+  | 'optimizers_muon_soap'
+  | 'attention_ssm_mla'
+  | 'fp8_fp4_precision'
+  | 'gpu_triton_kernels'
+  | 'data_curation_curriculum'
+  | 'architecture_moe'
+  | 'weight_space_merging';
+
+export interface LiteraturePresetItem {
+  preset_id: ArxivFocusPreset | string;
+  label: string;
+  description: string;
+  categories: string[];
+}
+
+export interface LiteraturePresetsResponse {
+  presets: LiteraturePresetItem[];
+}
+
+export interface ComputeMultiplierSignal {
+  category: string;
+  matched_terms: string[];
+  quantitative_claims: string[];
+  score: number;
+}
+
+export interface PaperSectionExtract {
+  section_title: string;
+  content: string;
+}
+
+export interface AcademicPaperRecord {
+  schema_version?: string;
+  paper_id: string;
+  arxiv_id: string | null;
+  source_kind: string;
+  external_url: string;
+  pdf_url: string | null;
+  ar5iv_url: string | null;
+  title: string;
+  abstract: string;
+  authors: string[];
+  categories: string[];
+  published_at: string | null;
+  axis_tags: string[];
+  mechanism_tags: string[];
+  compute_multiplier_signals: ComputeMultiplierSignal[];
+  compute_multiplier_score: number;
+  quantitative_claims: string[];
+  hf_upvotes: number | null;
+  extracted_sections: PaperSectionExtract[];
+  distilled_hypotheses: Array<Record<string, unknown>>;
+  search_queries: string[];
+  ingested_at: string;
+  updated_at: string;
+}
+
+export interface PaperListResponse {
+  count: number;
+  papers: AcademicPaperRecord[];
+}
+
+export interface ArxivSearchRequest {
+  query?: string;
+  focus?: ArxivFocusPreset | null;
+  categories?: string[] | null;
+  arxiv_ids?: string[] | null;
+  include_hf_daily?: boolean;
+  max_results?: number;
+  sort_by?: 'relevance' | 'submittedDate' | 'lastUpdatedDate';
+  min_multiplier_score?: number;
+  persist?: boolean;
+}
+
+export interface ArxivSearchResponse {
+  arxiv_query: string;
+  focus: string | null;
+  source: string;
+  fetched_count: number;
+  stored_new_count: number;
+  updated_count: number;
+  papers: AcademicPaperRecord[];
+}
+
+export interface PaperRecommendationRecord {
+  schema_version?: string;
+  recommendation_id: string;
+  kind: 'single_paper' | 'cross_paper_combo' | 'paper_x_archive';
+  source_paper_ids: string[];
+  source_paper_titles: string[];
+  source_experiment_ids: string[];
+  title: string;
+  hypothesis: string;
+  target_axis: string;
+  diff_categories: string[];
+  multiplier_mechanism: string;
+  synergy_rationale: string;
+  interaction_risks: string[];
+  expected_multiplier_hint: string;
+  compute_multiplier_score: number;
+  headroom_alignment_score: number;
+  novelty_score: number;
+  overall_score: number;
+  prior_art_classification: string;
+  closest_experiment_short_code: string | null;
+  linked_idea_id: string | null;
+  linked_experiment_id: string | null;
+  status: 'proposed' | 'queued' | 'dismissed';
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PaperRecommendRequest {
+  goal?: string;
+  focus?: ArxivFocusPreset | null;
+  target_axis?: string | null;
+  include_live_search?: boolean;
+  max_live_results?: number;
+  top_k?: number;
+  persist?: boolean;
+}
+
+export interface PaperSynthesizeRequest {
+  paper_ids?: string[] | null;
+  goal?: string;
+  target_axes?: string[] | null;
+  combine_with_archive?: boolean;
+  max_combos?: number;
+  use_llm?: boolean;
+  enqueue_to_inbox?: boolean;
+}
+
+export interface PaperRecommendationBatchResponse {
+  goal: string;
+  focus: string | null;
+  top_headroom_axes: string[];
+  saturated_axes: string[];
+  candidate_papers_evaluated: number;
+  recommendations: PaperRecommendationRecord[];
+}
+
+export interface PaperRecommendationListResponse {
+  count: number;
+  recommendations: PaperRecommendationRecord[];
+  kind_filter: string | null;
+  status_filter: string | null;
 }

@@ -6,6 +6,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from reishi.connectors.literature_feed import ArxivFocusPreset, ArxivSortBy
+from reishi.storage.literature_store import (
+    AcademicPaperRecord,
+    PaperRecommendationRecord,
+    RecommendationKind,
+    RecommendationStatus,
+)
 from reishi.storage.run_evidence import RunEvidence
 
 XAxisType = Literal["direct_flops", "all_in_flops", "wallclock"]
@@ -834,6 +841,8 @@ class DatasetExportSummaryResponse(_ApiModel):
     integrity_events_count: int = 0
     integrity_findings_count: int = 0
     integrity_feedback_count: int = 0
+    academic_papers_count: int = 0
+    paper_recommendations_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
@@ -1512,3 +1521,86 @@ class GraduationPrRequest(_ApiModel):
     head_branch: str | None = None
     base_branch: str | None = None
     draft: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Academic Literature, Compute-Multiplier Search & Cross-Paper Synthesis
+# ---------------------------------------------------------------------------
+
+
+class LiteraturePresetItem(_ApiModel):
+    preset_id: str
+    label: str
+    description: str
+    categories: list[str] = Field(default_factory=list)
+
+
+class LiteraturePresetsResponse(_ApiModel):
+    presets: list[LiteraturePresetItem] = Field(default_factory=list)
+
+
+class PaperListResponse(_ApiModel):
+    count: int
+    papers: list[AcademicPaperRecord] = Field(default_factory=list)
+
+
+class ArxivSearchRequest(_ApiModel):
+    query: str = ""
+    focus: ArxivFocusPreset | None = "compute_multipliers"
+    categories: list[str] | None = None
+    arxiv_ids: list[str] | None = None
+    include_hf_daily: bool = False
+    max_results: int = Field(default=12, ge=1, le=50)
+    sort_by: ArxivSortBy = "relevance"
+    min_multiplier_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    persist: bool = True
+
+
+class ArxivSearchResponse(_ApiModel):
+    arxiv_query: str
+    focus: str | None = None
+    source: str = "arxiv"
+    fetched_count: int = 0
+    stored_new_count: int = 0
+    updated_count: int = 0
+    papers: list[AcademicPaperRecord] = Field(default_factory=list)
+
+
+class PaperRecommendRequest(_ApiModel):
+    goal: str = ""
+    focus: ArxivFocusPreset | None = "compute_multipliers"
+    target_axis: str | None = None
+    include_live_search: bool = False
+    max_live_results: int = Field(default=12, ge=1, le=50)
+    top_k: int = Field(default=8, ge=1, le=25)
+    persist: bool = True
+
+
+class PaperSynthesizeRequest(_ApiModel):
+    paper_ids: list[str] | None = None
+    goal: str = ""
+    target_axes: list[str] | None = None
+    combine_with_archive: bool = True
+    max_combos: int = Field(default=4, ge=1, le=10)
+    use_llm: bool = False
+    enqueue_to_inbox: bool = False
+
+
+class PaperRecommendationBatchResponse(_ApiModel):
+    goal: str = ""
+    focus: str | None = None
+    top_headroom_axes: list[str] = Field(default_factory=list)
+    saturated_axes: list[str] = Field(default_factory=list)
+    candidate_papers_evaluated: int = 0
+    recommendations: list[PaperRecommendationRecord] = Field(default_factory=list)
+
+
+class PaperRecommendationListResponse(_ApiModel):
+    count: int
+    recommendations: list[PaperRecommendationRecord] = Field(default_factory=list)
+    kind_filter: RecommendationKind | None = None
+    status_filter: RecommendationStatus | None = None
+
+
+class QueueRecommendationRequest(_ApiModel):
+    priority_override: int | None = Field(default=None, ge=1, le=100)

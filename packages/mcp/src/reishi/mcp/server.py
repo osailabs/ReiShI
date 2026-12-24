@@ -14,6 +14,7 @@ from typing import Any, Literal, cast
 from mcp import types
 from mcp.server.mcpserver import MCPServer
 from reishi.common.config import ReishiConfig
+from reishi.connectors.literature_feed import ArxivFocusPreset, ArxivSortBy
 from reishi.connectors.webhooks import WebhookEventKind, WebhookSeverity
 from reishi.mcp.charts import ChartView, FrontierXAxis
 from reishi.mcp.tools import ReishiMcpService
@@ -1253,6 +1254,116 @@ def create_mcp_server(
                 idempotency_key=idempotency_key,
                 queries=queries,
                 max_results_per_query=max_results_per_query,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Search live arXiv (and optionally Hugging Face Daily Papers) for academic ML papers "
+            "focused on compute multipliers (fewer FLOPs / higher value per FLOP, optimizers, "
+            "attention/SSM, FP8/FP4, kernels, data curation) or exact arXiv IDs. Extracts mechanism "
+            "tags and quantitative FLOPs/efficiency claims and caches results for dataset export."
+        )
+    )
+    def search_arxiv_papers(
+        query: str = "",
+        focus: ArxivFocusPreset | None = "compute_multipliers",
+        categories: list[str] | None = None,
+        arxiv_ids: list[str] | None = None,
+        include_hf_daily: bool = False,
+        max_results: int = 10,
+        sort_by: ArxivSortBy = "relevance",
+        min_multiplier_score: float = 0.0,
+        persist: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.search_arxiv_papers(
+                query=query,
+                focus=focus,
+                categories=categories,
+                arxiv_ids=arxiv_ids,
+                include_hf_daily=include_hf_daily,
+                max_results=max_results,
+                sort_by=sort_by,
+                min_multiplier_score=min_multiplier_score,
+                persist=persist,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Fetch full arXiv paper metadata, compute-multiplier signals, and extracted ar5iv "
+            "Method/Scaling/Experiments sections for a specific arXiv ID or paper_id."
+        )
+    )
+    def fetch_arxiv_paper_details(
+        paper_id_or_arxiv_id: str,
+        fetch_sections: bool = True,
+        persist: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.fetch_arxiv_paper_details(
+                paper_id_or_arxiv_id,
+                fetch_sections=fetch_sections,
+                persist=persist,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Rank ingested (and optionally freshly fetched) arXiv papers by compute-multiplier "
+            "potential, alignment with current lab headroom bottlenecks and open incidents, and "
+            "novelty against the Research Archive prior-art index."
+        )
+    )
+    def recommend_from_literature(
+        goal: str = "",
+        focus: ArxivFocusPreset | None = "compute_multipliers",
+        target_axis: str | None = None,
+        include_live_search: bool = False,
+        max_live_results: int = 10,
+        top_k: int = 8,
+        persist: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.recommend_from_literature(
+                goal=goal,
+                focus=focus,
+                target_axis=target_axis,
+                include_live_search=include_live_search,
+                max_live_results=max_live_results,
+                top_k=top_k,
+                persist=persist,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Synthesize novel cross-paper combinations (Paper A x Paper B) and Paper x Confirmed "
+            "Archive Experiment proposals targeting multiplicative compute efficiency, with explicit "
+            "interaction risks, prior-art checks, and optional queueing into idea_inbox."
+        )
+    )
+    def synthesize_paper_combo(
+        idempotency_key: str,
+        paper_ids: list[str] | None = None,
+        goal: str = "",
+        target_axes: list[str] | None = None,
+        combine_with_archive: bool = True,
+        max_combos: int = 4,
+        use_llm: bool = False,
+        enqueue_to_inbox: bool = False,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.synthesize_paper_combo(
+                idempotency_key=idempotency_key,
+                paper_ids=paper_ids,
+                goal=goal,
+                target_axes=target_axes,
+                combine_with_archive=combine_with_archive,
+                max_combos=max_combos,
+                use_llm=use_llm,
+                enqueue_to_inbox=enqueue_to_inbox,
             )
         )
 
