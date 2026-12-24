@@ -104,6 +104,12 @@ from reishi.orchestrator.surrogate import (
     ThreadSaturationStatus,
     compute_thread_saturation,
 )
+from reishi.orchestrator.sweep_runner import (
+    SweepAdvanceReport,
+    SweepArmRecord,
+    SweepCoordinator,
+    SweepState,
+)
 from reishi.orchestrator.sweeps import (
     AsyncSuccessiveHalvingScheduler,
     BatchIntegrationPlan,
@@ -177,7 +183,11 @@ __all__ = [
     "SteerResult",
     "SurrogatePrediction",
     "SurrogateTrainingRecord",
+    "SweepAdvanceReport",
+    "SweepArmRecord",
     "SweepArmState",
+    "SweepCoordinator",
+    "SweepState",
     "ThreadSaturationStatus",
     "TransferDriftMonitor",
     "TransferDriftReport",

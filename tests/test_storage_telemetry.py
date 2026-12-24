@@ -1118,3 +1118,99 @@ def test_non_finite_floats_sanitized_to_none_for_strict_json(tmp_path: Path) -> 
         # Must serialize cleanly under strict RFC-8259 JSON (allow_nan=False).
         encoded = json.dumps(res.model_dump(), allow_nan=False)
         assert json.loads(encoded)["rows"] == [[None, None, None]]
+
+
+def test_duckdb_refresh_ttl_invalidation_and_cached_counts(tmp_path: Path) -> None:
+    spool_dir = tmp_path / "spool"
+    parquet_root = tmp_path / "parquet"
+
+    with ParquetTelemetryWriter(spool_dir) as writer:
+        writer.write_row(
+            "step_metrics",
+            {
+                "run_id": "run_ttl",
+                "step": 1,
+                "ts": _base_ts(0),
+                "tokens_seen": 1000,
+                "direct_flops": 1e12,
+                "all_in_flops": 1.1e12,
+                "wallclock_gpu_hours": 0.01,
+                "train_loss": 2.1,
+                "train_bpb": 0.6,
+                "lr": 1e-4,
+            },
+        )
+    TelemetrySpoolFlusher(spool_dir, parquet_root).flush_once()
+
+    with DuckDBTelemetryReader(parquet_root, refresh_ttl_sec=60.0) as reader:
+        stats0 = reader.get_lifecycle_stats()
+        assert stats0["storage_mode"] == "local_parquet"
+        assert stats0["refresh_count"] == 1
+        assert "step_metrics" in stats0["populated_tables"]
+
+        # Within TTL window, non-forced refresh is a no-op.
+        assert reader.refresh() is False
+        assert reader.get_lifecycle_stats()["refresh_count"] == 1
+
+        counts1 = reader.get_table_row_counts()
+        assert counts1["step_metrics"] == 1
+
+        # Write a second row to disk.
+        with ParquetTelemetryWriter(spool_dir) as writer:
+            writer.write_row(
+                "step_metrics",
+                {
+                    "run_id": "run_ttl",
+                    "step": 2,
+                    "ts": _base_ts(10),
+                    "tokens_seen": 2000,
+                    "direct_flops": 2e12,
+                    "all_in_flops": 2.2e12,
+                    "wallclock_gpu_hours": 0.02,
+                    "train_loss": 1.9,
+                    "train_bpb": 0.55,
+                    "lr": 1e-4,
+                },
+            )
+        TelemetrySpoolFlusher(spool_dir, parquet_root).flush_once()
+
+        # Cached row counts stay warm within TTL until invalidated or force-refreshed.
+        assert reader.get_table_row_counts()["step_metrics"] == 1
+
+        # Invalidation forces the next refresh to re-scan immediately.
+        reader.invalidate()
+        assert reader.refresh() is True
+        assert reader.get_lifecycle_stats()["refresh_count"] == 2
+        assert reader.get_table_row_counts()["step_metrics"] == 2
+
+        # Explicit force=True bypasses TTL too.
+        assert reader.refresh(force=True) is True
+        assert reader.get_lifecycle_stats()["refresh_count"] == 3
+
+
+def test_remote_s3_configures_httpfs_once_across_refreshes() -> None:
+    from reishi.storage.telemetry_query import RemoteS3ParquetConfig
+
+    remote_cfg = RemoteS3ParquetConfig(
+        remote_parquet_uri="s3://reishi-telemetry",
+        s3_endpoint="127.0.0.1:9000",
+        s3_region="us-east-1",
+        access_key="ak",
+        secret_key="sk",
+        use_ssl=False,
+    )
+    with DuckDBTelemetryReader(
+        parquet_root=None,
+        remote_s3=remote_cfg,
+        load_httpfs=False,
+        refresh_ttl_sec=30.0,
+    ) as reader:
+        assert reader._s3_config_calls == 1
+        assert reader.refresh() is False
+        assert reader.refresh(force=True) is True
+        # S3 secret/httpfs init runs once per DuckDB connection, not on every refresh.
+        assert reader._s3_config_calls == 1
+        stats = reader.get_lifecycle_stats()
+        assert stats["storage_mode"] == "remote_s3"
+        assert stats["cache_remote_tables"] is True
+        assert stats["refresh_ttl_sec"] == 30.0

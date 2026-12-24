@@ -20,13 +20,13 @@ PACKAGE_LAYERS: dict[str, int] = {
     "corpus": 2,
     "connectors": 2,
     "orchestrator": 3,
-    "mcp": 3,
-    "api": 3,
-    "cli": 4,
+    "mcp": 4,
+    "api": 4,
+    "cli": 5,
 }
 
 # Packages that must remain lightweight and cross-OS (no top-level accelerator/ML framework imports)
-LIGHTWEIGHT_PACKAGES: set[str] = {"common", "storage", "mcp", "api", "cli"}
+LIGHTWEIGHT_PACKAGES: set[str] = {"common", "storage", "orchestrator", "mcp", "api", "cli"}
 FORBIDDEN_TOP_LEVEL_IMPORTS: set[str] = {
     "torch",
     "jax",

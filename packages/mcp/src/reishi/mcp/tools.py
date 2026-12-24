@@ -12,13 +12,16 @@ import secrets
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import sqlalchemy as sa
 
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import (
     CodeZone,
+    ConnectorKind,
+    DispatchMode,
+    ExitClassification,
     ExperimentAxis,
     HardwareValidityFlag,
     IncidentCategory,
@@ -39,18 +42,48 @@ from reishi.common.flops import (
 from reishi.common.paths import classify_code_zone, resolve_path
 from reishi.common.provenance import compute_config_hash
 from reishi.connectors.auto_ingest import IngestArtifactInput, UniversalAutoIngester
+from reishi.connectors.literature_feed import (
+    ExternalLiteratureIngester,
+    LiteratureIngestBatch,
+    LiteratureItem,
+)
 from reishi.corpus.dataset_export import DatasetExportOptions, ExportFormat, RsiDatasetExporter
 from reishi.eval.metrics import ArchiveNoiseModel
 from reishi.mcp.charts import ChartRenderResult, ChartView, FrontierXAxis, render_frontier_chart
 from reishi.mcp.context import build_research_context
+from reishi.orchestrator.anti_goodhart import TransferDriftMonitor
+from reishi.orchestrator.budget_and_reaper import BudgetEnforcer
+from reishi.orchestrator.daemon import ReishiDaemon
+from reishi.orchestrator.headroom import compute_headroom_attribution
+from reishi.orchestrator.lifecycle import plan_execution_lane
+from reishi.orchestrator.multi_agent import (
+    LiteraturePersistenceSummary,
+    MultiAgentOrchestrator,
+    ingest_literature_batch_to_archive,
+)
+from reishi.orchestrator.operator_eval import OperatorEvaluationEngine
+from reishi.orchestrator.pool_router import CalibrationCanaryManager, HeterogeneousPoolRouter
+from reishi.orchestrator.preflight import check_three_zone_governance
+from reishi.orchestrator.promotion import (
+    plan_wsd_cooldown_branch,
+    trigger_wsd_cooldown_via_steering,
+)
+from reishi.orchestrator.surrogate import ArchiveSurrogatePrior, compute_thread_saturation
+from reishi.orchestrator.sweep_runner import SweepCoordinator
+from reishi.orchestrator.sweeps import SearchDimension
 from reishi.sdk.steering import FileSteeringChannel, SteerActionKind, SteerCommand
 from reishi.storage.archive_repo import (
     ArchiveRepository,
     ExperimentCreate,
     ExperimentUpdate,
+    IdeaCreate,
+    IdeaSource,
+    IdeaStatus,
     JournalEntryCreate,
     PriorArtQuery,
     RunCreate,
+    RunSummaryUpdate,
+    ThreadStatus,
 )
 from reishi.storage.database import DatabaseManager, DatabaseRole, RolePermissionError
 from reishi.storage.incident_repo import (
@@ -77,6 +110,27 @@ from reishi.storage.telemetry_query import DuckDBTelemetryReader
 
 _ALLOWED_READ_ROLES = frozenset({DatabaseRole.MCP_READONLY})
 _ALLOWED_WRITE_ROLES = frozenset({DatabaseRole.MCP_OPERATOR})
+
+_IDEA_SOURCE_MAP: dict[str, IdeaSource] = {
+    "agent": "operator",
+    "operator": "operator",
+    "human": "human",
+    "headroom_engine": "headroom_engine",
+    "archive_synthesis": "archive_synthesis",
+    "external_literature": "external_literature",
+}
+_VALID_IDEA_STATUSES: frozenset[str] = frozenset(
+    {"queued", "vetting", "accepted", "skipped_duplicate", "deferred"}
+)
+_VALID_THREAD_STATUSES: frozenset[str] = frozenset(
+    {"active", "saturated", "paused", "completed", "abandoned"}
+)
+_VALID_NODE_HEALTH_STATUSES: frozenset[str] = frozenset(
+    {"healthy", "degraded", "draining", "offline"}
+)
+_DEFAULT_LITERATURE_QUERIES: tuple[str, ...] = (
+    "cat:cs.LG AND (pretraining OR optimizer OR scaling laws)",
+)
 
 _PRECISION_BYTES: dict[str, float] = {
     "fp32": 4.0,
@@ -295,6 +349,7 @@ class ReishiMcpService:
             eval_suite_id=eval_suite_id,
             max_tokens=max_tokens,
             disk_probe_path=probe_path,
+            base_dir=self.base_dir,
         )
         chart: ChartRenderResult | None = None
         if include_frontier_chart:
@@ -2061,7 +2116,8 @@ class ReishiMcpService:
             report = ingester.scan_configured_watch_dirs(dry_run=dry_run)
 
         if not dry_run:
-            self._refresh_telemetry()
+            self.telemetry.invalidate()
+            self.telemetry.refresh(force=True)
         out = report.model_dump(mode="json")
         return self._store_idem("auto_ingest_artifacts", idem_key, out)
 
@@ -2109,6 +2165,944 @@ class ReishiMcpService:
             "format": fmt,
             "sha256": sha256,
             "summary": summary.model_dump(mode="json"),
+        }
+
+    # ------------------------------------------------------------------
+    # Idea Inbox & Research Threads
+    # ------------------------------------------------------------------
+
+    def enqueue_idea(
+        self,
+        idempotency_key: str,
+        title: str,
+        description: str,
+        axis: str | None = None,
+        priority: int = 50,
+        source: str = "agent",
+        check_prior_art: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("enqueue_idea", idem_key)
+        if cached is not None:
+            return cached
+
+        canonical_source = _IDEA_SOURCE_MAP.get(source.strip())
+        if canonical_source is None:
+            allowed = ", ".join(sorted(_IDEA_SOURCE_MAP))
+            raise ValueError(f"Unsupported idea source {source!r}; expected one of: {allowed}.")
+
+        axis_enum = ExperimentAxis(axis) if axis is not None else None
+        prior_art_dict: dict[str, Any] = {}
+        if check_prior_art:
+            prior_report = self.archive_read.check_idea_prior_art(
+                PriorArtQuery(
+                    title=title,
+                    hypothesis=description,
+                    axis=axis_enum,
+                    top_k=5,
+                    duplicate_cosine_threshold=self.cfg.mcp.max_duplicate_idea_cosine,
+                )
+            )
+            prior_art_dict = prior_report.model_dump(mode="json")
+
+        idea = self.archive_write.enqueue_idea(
+            IdeaCreate(
+                title=title,
+                description=description,
+                source=canonical_source,
+                axis=axis_enum,
+                priority=priority,
+                prior_art_report=prior_art_dict,
+            )
+        )
+        out = {
+            "idea_id": idea.idea_id,
+            "title": idea.title,
+            "axis": idea.axis,
+            "status": idea.status,
+            "priority": idea.priority,
+            "source": idea.source,
+            "prior_art_report": idea.prior_art_report,
+            "created_at": idea.created_at.isoformat(),
+        }
+        return self._store_idem("enqueue_idea", idem_key, out)
+
+    def list_ideas(
+        self,
+        status: str | None = None,
+        axis: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        if limit <= 0:
+            return {"count": 0, "ideas": []}
+        fetch_limit = max(limit * 10, 500) if axis is not None else limit
+        rows = self.archive_read.list_idea_inbox(status=status, limit=fetch_limit)
+        if axis is not None:
+            rows = [item for item in rows if item.axis == axis]
+        rows = rows[:limit]
+        return {
+            "count": len(rows),
+            "ideas": [
+                {
+                    "idea_id": item.idea_id,
+                    "title": item.title,
+                    "description": item.description,
+                    "source": item.source,
+                    "axis": item.axis,
+                    "priority": item.priority,
+                    "status": item.status,
+                    "prior_art_report": item.prior_art_report,
+                    "spawned_experiment_id": item.spawned_experiment_id,
+                    "created_at": item.created_at.isoformat(),
+                    "processed_at": (
+                        item.processed_at.isoformat() if item.processed_at is not None else None
+                    ),
+                }
+                for item in rows
+            ],
+        }
+
+    def update_idea_status(
+        self,
+        idempotency_key: str,
+        idea_id: str,
+        status: str,
+        spawned_experiment_id: str | None = None,
+        prior_art_report: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("update_idea_status", idem_key)
+        if cached is not None:
+            return cached
+        if status not in _VALID_IDEA_STATUSES:
+            allowed = ", ".join(sorted(_VALID_IDEA_STATUSES))
+            raise ValueError(f"Invalid idea status {status!r}; expected one of: {allowed}.")
+        idea = self.archive_write.update_idea_status(
+            idea_id,
+            cast(IdeaStatus, status),
+            prior_art_report=prior_art_report,
+            spawned_experiment_id=spawned_experiment_id,
+        )
+        out = {
+            "idea_id": idea.idea_id,
+            "title": idea.title,
+            "axis": idea.axis,
+            "status": idea.status,
+            "spawned_experiment_id": idea.spawned_experiment_id,
+            "prior_art_report": idea.prior_art_report,
+            "processed_at": (
+                idea.processed_at.isoformat() if idea.processed_at is not None else None
+            ),
+        }
+        return self._store_idem("update_idea_status", idem_key, out)
+
+    def create_research_thread(
+        self,
+        idempotency_key: str,
+        title: str,
+        axis: str,
+        goal_description: str,
+        status: str = "active",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("create_research_thread", idem_key)
+        if cached is not None:
+            return cached
+        if status not in _VALID_THREAD_STATUSES:
+            allowed = ", ".join(sorted(_VALID_THREAD_STATUSES))
+            raise ValueError(f"Invalid thread status {status!r}; expected one of: {allowed}.")
+        thread = self.archive_write.create_thread(
+            title=title,
+            axis=ExperimentAxis(axis),
+            conjecture=goal_description,
+            status=cast(ThreadStatus, status),
+        )
+        out = {
+            "thread_id": thread.thread_id,
+            "title": thread.title,
+            "axis": thread.axis,
+            "conjecture": thread.conjecture,
+            "goal_description": thread.conjecture,
+            "status": thread.status,
+            "priority_rank": thread.priority_rank,
+            "created_at": thread.created_at.isoformat(),
+        }
+        return self._store_idem("create_research_thread", idem_key, out)
+
+    def list_research_threads(
+        self,
+        status: str | None = None,
+        axis: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        if limit <= 0:
+            return {"count": 0, "threads": []}
+        threads = self.archive_read.list_threads(status=status)
+        if axis is not None:
+            threads = [t for t in threads if t.axis == axis]
+        threads = threads[:limit]
+        return {
+            "count": len(threads),
+            "threads": [
+                {
+                    "thread_id": t.thread_id,
+                    "title": t.title,
+                    "axis": t.axis,
+                    "status": t.status,
+                    "conjecture": t.conjecture,
+                    "goal_description": t.conjecture,
+                    "gpu_hours_spent": t.gpu_hours_spent,
+                    "marginal_gain_per_gpu_hr": t.marginal_gain_per_gpu_hr,
+                    "saturation_score": t.saturation_score,
+                    "priority_rank": t.priority_rank,
+                    "created_at": t.created_at.isoformat(),
+                    "updated_at": t.updated_at.isoformat(),
+                }
+                for t in threads
+            ],
+        }
+
+    def check_thread_saturation(
+        self,
+        zero_gain_threshold: float = 1.02,
+        streak_limit: int = 3,
+    ) -> dict[str, Any]:
+        report = compute_thread_saturation(
+            self.read_db,
+            zero_gain_threshold=zero_gain_threshold,
+            streak_limit=streak_limit,
+        )
+        return report.model_dump(mode="json")
+
+    # ------------------------------------------------------------------
+    # Headroom, Budget, Pool, Preflight & Run Lifecycle
+    # ------------------------------------------------------------------
+
+    def get_headroom_attribution(self, run_id: str | None = None) -> dict[str, Any]:
+        self._refresh_telemetry()
+        report = compute_headroom_attribution(
+            self.telemetry,
+            self.archive_read,
+            run_id=run_id,
+        )
+        return report.model_dump(mode="json")
+
+    def get_budget_and_pool_status(
+        self,
+        requested_gpu_hours: float = 0.0,
+        requested_arms: int = 0,
+        tier: str | None = None,
+        requested_gpus: int = 1,
+        preferred_hardware_sku: str | None = None,
+    ) -> dict[str, Any]:
+        budget = BudgetEnforcer(self.cfg, self.read_db).check_launch(
+            requested_gpu_hours=requested_gpu_hours,
+            requested_arms=requested_arms,
+        )
+        routing = (
+            HeterogeneousPoolRouter(self.cfg, self.read_db).select_node(
+                RunTier(tier),
+                requested_gpus=requested_gpus,
+                estimated_gpu_hours=requested_gpu_hours,
+                preferred_hardware_sku=preferred_hardware_sku,
+            )
+            if tier is not None
+            else None
+        )
+        with self.read_db.session() as session:
+            nodes = list(
+                session.execute(
+                    sa.select(ClusterNode).order_by(ClusterNode.node_id.asc())
+                ).scalars()
+            )
+        return {
+            "budget": budget.model_dump(mode="json"),
+            "routing_decision": routing.model_dump(mode="json") if routing is not None else None,
+            "cluster_summary": {
+                "node_count": len(nodes),
+                "healthy_nodes": sum(1 for n in nodes if n.health_status == "healthy"),
+                "total_gpus": sum(n.total_gpus for n in nodes),
+                "free_gpus": sum(n.free_gpus for n in nodes),
+            },
+            "cluster_nodes": [
+                {
+                    "node_id": n.node_id,
+                    "connector_kind": n.connector_kind,
+                    "dispatch_mode": n.dispatch_mode,
+                    "hardware_sku": n.hardware_sku,
+                    "total_gpus": n.total_gpus,
+                    "free_gpus": n.free_gpus,
+                    "allowed_tiers": list(n.allowed_tiers or []),
+                    "gpu_cost_per_hour_usd": n.gpu_cost_per_hour_usd,
+                    "free_disk_gb": n.free_disk_gb,
+                    "health_status": n.health_status,
+                }
+                for n in nodes
+            ],
+        }
+
+    def list_runs(
+        self,
+        experiment_id: str | None = None,
+        status: str | None = None,
+        tier: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        if limit <= 0:
+            return {"count": 0, "runs": []}
+        runs = self.archive_read.list_runs(
+            experiment_id=experiment_id,
+            status=status,
+            tier=tier,
+            limit=limit,
+        )
+        return {
+            "count": len(runs),
+            "runs": [
+                {
+                    "run_id": r.run_id,
+                    "experiment_id": r.experiment_id,
+                    "status": r.status,
+                    "tier": r.tier,
+                    "schedule_phase": r.schedule_phase,
+                    "hardware_sku": r.hardware_sku,
+                    "node_id": r.node_id,
+                    "hardware_validity_flag": r.hardware_validity_flag,
+                    "exit_classification": r.exit_classification,
+                    "exit_reason": r.exit_reason,
+                    "n_active_params": r.n_active_params,
+                    "n_total_params": r.n_total_params,
+                    "target_tokens": r.target_tokens,
+                    "realized_tokens": r.realized_tokens,
+                    "direct_flops": r.direct_flops,
+                    "all_in_flops": r.all_in_flops,
+                    "wallclock_gpu_hours": r.wallclock_gpu_hours,
+                    "final_uncheatable_bpb": r.final_uncheatable_bpb,
+                    "final_monorepo_pretrain_log_ppl": r.final_monorepo_pretrain_log_ppl,
+                    "final_monorepo_eval_log_ppl": r.final_monorepo_eval_log_ppl,
+                    "m_flop": r.m_flop,
+                    "m_wallclock": r.m_wallclock,
+                    "is_pareto_frontier": r.is_pareto_frontier,
+                    "checkpoint_uri": r.checkpoint_uri,
+                    "created_at": r.created_at.isoformat(),
+                    "started_at": r.started_at.isoformat() if r.started_at is not None else None,
+                    "ended_at": r.ended_at.isoformat() if r.ended_at is not None else None,
+                }
+                for r in runs
+            ],
+        }
+
+    def update_run_summary(
+        self,
+        idempotency_key: str,
+        run_id: str,
+        status: str | None = None,
+        exit_classification: str | None = None,
+        exit_reason: str | None = None,
+        realized_tokens: int | None = None,
+        direct_flops: float | None = None,
+        all_in_flops: float | None = None,
+        wallclock_gpu_hours: float | None = None,
+        final_uncheatable_bpb: float | None = None,
+        final_monorepo_pretrain_log_ppl: float | None = None,
+        final_monorepo_eval_log_ppl: float | None = None,
+        m_flop: float | None = None,
+        m_wallclock: float | None = None,
+        checkpoint_uri: str | None = None,
+        checkpoint_sha256: str | None = None,
+        hardware_validity_flag: str | None = None,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("update_run_summary", idem_key)
+        if cached is not None:
+            return cached
+
+        raw_patch: dict[str, Any] = {
+            "status": RunStatus(status) if status is not None else None,
+            "exit_classification": (
+                ExitClassification(exit_classification)
+                if exit_classification is not None
+                else None
+            ),
+            "exit_reason": exit_reason,
+            "realized_tokens": realized_tokens,
+            "direct_flops": direct_flops,
+            "all_in_flops": all_in_flops,
+            "wallclock_gpu_hours": wallclock_gpu_hours,
+            "final_uncheatable_bpb": final_uncheatable_bpb,
+            "final_monorepo_pretrain_log_ppl": final_monorepo_pretrain_log_ppl,
+            "final_monorepo_eval_log_ppl": final_monorepo_eval_log_ppl,
+            "m_flop": m_flop,
+            "m_wallclock": m_wallclock,
+            "checkpoint_uri": checkpoint_uri,
+            "checkpoint_sha256": checkpoint_sha256,
+            "hardware_validity_flag": (
+                HardwareValidityFlag(hardware_validity_flag)
+                if hardware_validity_flag is not None
+                else None
+            ),
+        }
+        patch_kwargs = {k: v for k, v in raw_patch.items() if v is not None}
+        run = self.archive_write.update_run(run_id, RunSummaryUpdate(**patch_kwargs))
+        out = {
+            "run_id": run.run_id,
+            "experiment_id": run.experiment_id,
+            "status": run.status,
+            "exit_classification": run.exit_classification,
+            "exit_reason": run.exit_reason,
+            "hardware_validity_flag": run.hardware_validity_flag,
+            "realized_tokens": run.realized_tokens,
+            "direct_flops": run.direct_flops,
+            "all_in_flops": run.all_in_flops,
+            "wallclock_gpu_hours": run.wallclock_gpu_hours,
+            "final_uncheatable_bpb": run.final_uncheatable_bpb,
+            "final_monorepo_pretrain_log_ppl": run.final_monorepo_pretrain_log_ppl,
+            "final_monorepo_eval_log_ppl": run.final_monorepo_eval_log_ppl,
+            "m_flop": run.m_flop,
+            "m_wallclock": run.m_wallclock,
+            "checkpoint_uri": run.checkpoint_uri,
+            "checkpoint_sha256": run.checkpoint_sha256,
+            "is_pareto_frontier": run.is_pareto_frontier,
+        }
+        return self._store_idem("update_run_summary", idem_key, out)
+
+    def register_cluster_node(
+        self,
+        idempotency_key: str,
+        node_id: str,
+        connector_kind: str,
+        dispatch_mode: str,
+        hardware_sku: str,
+        total_gpus: int,
+        free_gpus: int | None = None,
+        allowed_tiers: list[str] | None = None,
+        gpu_cost_per_hour_usd: float | None = None,
+        free_disk_gb: float | None = None,
+        health_status: str = "healthy",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("register_cluster_node", idem_key)
+        if cached is not None:
+            return cached
+
+        cleaned_node_id = node_id.strip()
+        if not cleaned_node_id:
+            raise ValueError("node_id must be non-empty.")
+        cleaned_sku = hardware_sku.strip()
+        if not cleaned_sku:
+            raise ValueError("hardware_sku must be non-empty.")
+        conn_val = ConnectorKind(connector_kind).value
+        disp_val = DispatchMode(dispatch_mode).value
+        if total_gpus <= 0:
+            raise ValueError(f"total_gpus must be > 0, got {total_gpus}.")
+        eff_free = total_gpus if free_gpus is None else int(free_gpus)
+        if eff_free < 0 or eff_free > total_gpus:
+            raise ValueError(f"free_gpus ({eff_free}) must be between 0 and total_gpus ({total_gpus}).")
+        if health_status not in _VALID_NODE_HEALTH_STATUSES:
+            allowed = ", ".join(sorted(_VALID_NODE_HEALTH_STATUSES))
+            raise ValueError(f"Invalid health_status {health_status!r}; expected one of: {allowed}.")
+        if gpu_cost_per_hour_usd is not None and gpu_cost_per_hour_usd < 0.0:
+            raise ValueError("gpu_cost_per_hour_usd must be >= 0.")
+        if free_disk_gb is not None and free_disk_gb < 0.0:
+            raise ValueError("free_disk_gb must be >= 0.")
+        validated_tiers = (
+            [RunTier(t).value for t in allowed_tiers] if allowed_tiers is not None else None
+        )
+
+        now = datetime.now(UTC)
+        with self.write_db.session() as session:
+            node = session.get(ClusterNode, cleaned_node_id)
+            created = node is None
+            if node is None:
+                node_kwargs: dict[str, Any] = {
+                    "node_id": cleaned_node_id,
+                    "connector_kind": conn_val,
+                    "dispatch_mode": disp_val,
+                    "hardware_sku": cleaned_sku,
+                    "total_gpus": total_gpus,
+                    "free_gpus": eff_free,
+                    "gpu_cost_per_hour_usd": gpu_cost_per_hour_usd,
+                    "free_disk_gb": free_disk_gb,
+                    "health_status": health_status,
+                    "last_heartbeat_at": now,
+                }
+                if validated_tiers is not None:
+                    node_kwargs["allowed_tiers"] = validated_tiers
+                node = ClusterNode(**node_kwargs)
+                session.add(node)
+            else:
+                node.connector_kind = conn_val
+                node.dispatch_mode = disp_val
+                node.hardware_sku = cleaned_sku
+                node.total_gpus = total_gpus
+                node.free_gpus = eff_free
+                if validated_tiers is not None:
+                    node.allowed_tiers = validated_tiers
+                if gpu_cost_per_hour_usd is not None:
+                    node.gpu_cost_per_hour_usd = gpu_cost_per_hour_usd
+                if free_disk_gb is not None:
+                    node.free_disk_gb = free_disk_gb
+                node.health_status = health_status
+                node.last_heartbeat_at = now
+            session.flush()
+            session.refresh(node)
+            out = {
+                "created": created,
+                "node_id": node.node_id,
+                "connector_kind": node.connector_kind,
+                "dispatch_mode": node.dispatch_mode,
+                "hardware_sku": node.hardware_sku,
+                "total_gpus": node.total_gpus,
+                "free_gpus": node.free_gpus,
+                "allowed_tiers": list(node.allowed_tiers or []),
+                "gpu_cost_per_hour_usd": node.gpu_cost_per_hour_usd,
+                "free_disk_gb": node.free_disk_gb,
+                "health_status": node.health_status,
+                "last_heartbeat_at": node.last_heartbeat_at.isoformat(),
+            }
+        return self._store_idem("register_cluster_node", idem_key, out)
+
+    def check_calibration_canary(
+        self,
+        fingerprint_hash: str,
+        hardware_sku: str | None = None,
+    ) -> dict[str, Any]:
+        decision = CalibrationCanaryManager(self.read_db).check_fingerprint(
+            fingerprint_hash,
+            hardware_sku=hardware_sku,
+        )
+        return decision.model_dump(mode="json")
+
+    def check_code_zone_and_preflight(
+        self,
+        changed_paths: list[str],
+        tier: str | None = None,
+        has_kernel_changes: bool = False,
+    ) -> dict[str, Any]:
+        zone, matched_paths = check_three_zone_governance(changed_paths, self.cfg)
+        allowed_autonomous_edit = zone != CodeZone.ZONE_C_BLOCKED
+
+        lane_plan: dict[str, Any] | None = None
+        if tier is not None:
+            lane_plan = plan_execution_lane(RunTier(tier), cfg=self.cfg).model_dump(mode="json")
+        elif zone == CodeZone.ZONE_B:
+            lane_plan = plan_execution_lane(RunTier.ZONE_B_REPLAY, cfg=self.cfg).model_dump(
+                mode="json"
+            )
+        elif has_kernel_changes:
+            lane_plan = plan_execution_lane(RunTier.T0_KERNEL_BENCH, cfg=self.cfg).model_dump(
+                mode="json"
+            )
+
+        required_checks = ["three_zone_governance", "layering_dag"]
+        if zone == CodeZone.ZONE_B:
+            required_checks.append("zone_b_replay")
+        if has_kernel_changes:
+            required_checks.extend(
+                ["T0_kernel_bench", "kernel_numerical_equiv", "compute_sanitizer"]
+            )
+        if lane_plan is not None and lane_plan.get("require_skeptic_audit"):
+            required_checks.append("adversarial_skeptic_audit")
+
+        return {
+            "code_zone": zone.value,
+            "matched_paths": matched_paths,
+            "allowed_autonomous_edit": allowed_autonomous_edit,
+            "requires_zone_b_replay": zone == CodeZone.ZONE_B,
+            "blocked_reason": "zone_c_immutable_path" if not allowed_autonomous_edit else None,
+            "has_kernel_changes": has_kernel_changes,
+            "execution_lane_plan": lane_plan,
+            "required_preflight_checks": required_checks,
+        }
+
+    # ------------------------------------------------------------------
+    # Surrogate Meta-Model, Sweeps & WSD Forks
+    # ------------------------------------------------------------------
+
+    def predict_with_surrogate(
+        self,
+        axis: str,
+        direct_flops: float,
+        n_active_params: int,
+        config_features: dict[str, float] | None = None,
+        incumbent_best_m_flop: float | None = None,
+    ) -> dict[str, Any]:
+        eff_incumbent = incumbent_best_m_flop
+        if eff_incumbent is None:
+            with self.read_db.session() as session:
+                best_raw = session.execute(
+                    sa.select(sa.func.max(Run.m_flop)).where(Run.m_flop.is_not(None))
+                ).scalar_one_or_none()
+            eff_incumbent = (
+                float(best_raw)
+                if best_raw is not None and math.isfinite(float(best_raw)) and float(best_raw) > 0.0
+                else 1.0
+            )
+        feats = {str(k): float(v) for k, v in (config_features or {}).items()}
+        surrogate = ArchiveSurrogatePrior().fit_from_archive(self.read_db)
+        pred = surrogate.predict(
+            axis=axis,
+            direct_flops=direct_flops,
+            n_active_params=n_active_params,
+            config_features=feats,
+            incumbent_best_m_flop=eff_incumbent,
+        )
+        return {
+            **pred.model_dump(mode="json"),
+            "axis": axis,
+            "incumbent_best_m_flop": eff_incumbent,
+        }
+
+    def plan_sweep(
+        self,
+        idempotency_key: str,
+        experiment_id: str,
+        dimensions: list[dict[str, Any]],
+        n_arms: int = 6,
+        min_resource: float = 100000.0,
+        max_resource: float = 900000.0,
+        reduction_factor: int = 3,
+        tier: str = "opt_lr_sweep",
+        fingerprint_hash: str | None = None,
+        dataset_snapshot_id: str | None = None,
+        n_active_params: int = 10000000,
+        n_total_params: int | None = None,
+        budget_cap_gpu_hours: float | None = None,
+        use_surrogate: bool = True,
+        enqueue_runs: bool = True,
+        seed: int = 42,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("plan_sweep", idem_key)
+        if cached is not None:
+            return cached
+        dims = [SearchDimension.model_validate(d) for d in dimensions]
+        coordinator = SweepCoordinator(
+            self.cfg,
+            self.write_db,
+            archive=self.archive_write,
+            telemetry_reader=self.telemetry,
+            control_root=self.control_dir,
+            base_dir=self.base_dir,
+        )
+        state = coordinator.plan_sweep(
+            experiment_id=experiment_id,
+            dimensions=dims,
+            n_arms=n_arms,
+            min_resource=min_resource,
+            max_resource=max_resource,
+            reduction_factor=reduction_factor,
+            tier=RunTier(tier),
+            fingerprint_hash=fingerprint_hash,
+            dataset_snapshot_id=dataset_snapshot_id,
+            n_active_params=n_active_params,
+            n_total_params=n_total_params,
+            budget_cap_gpu_hours=budget_cap_gpu_hours,
+            use_surrogate=use_surrogate,
+            enqueue_runs=enqueue_runs,
+            seed=seed,
+            title=title,
+        )
+        return self._store_idem("plan_sweep", idem_key, state.model_dump(mode="json"))
+
+    def list_sweeps(self, status: str | None = None) -> dict[str, Any]:
+        coordinator = SweepCoordinator(self.cfg, self.read_db, base_dir=self.base_dir)
+        sweeps = coordinator.list_sweeps(status=status)
+        return {
+            "count": len(sweeps),
+            "sweeps": [sw.model_dump(mode="json") for sw in sweeps],
+        }
+
+    def advance_sweep(
+        self,
+        idempotency_key: str,
+        sweep_id: str,
+        observations: dict[str, list[float]] | None = None,
+        issue_prune_commands: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("advance_sweep", idem_key)
+        if cached is not None:
+            return cached
+
+        parsed_obs: dict[str, tuple[float, float]] | None = None
+        if observations is not None:
+            parsed_obs = {}
+            for arm_id, pair in observations.items():
+                if len(pair) != 2:
+                    raise ValueError(
+                        f"Observation for arm '{arm_id}' must be a 2-element [resource, loss] list."
+                    )
+                parsed_obs[str(arm_id)] = (float(pair[0]), float(pair[1]))
+
+        coordinator = SweepCoordinator(
+            self.cfg,
+            self.write_db,
+            archive=self.archive_write,
+            telemetry_reader=self.telemetry,
+            control_root=self.control_dir,
+            base_dir=self.base_dir,
+        )
+        report = coordinator.advance_sweep(
+            sweep_id,
+            observations=parsed_obs,
+            issue_prune_commands=issue_prune_commands,
+        )
+        return self._store_idem("advance_sweep", idem_key, report.model_dump(mode="json"))
+
+    def plan_wsd_cooldown_fork(
+        self,
+        idempotency_key: str,
+        parent_run_id: str,
+        fork_step: int,
+        checkpoint_uri: str,
+        total_trunk_tokens: int,
+        cooldown_frac: float = 0.12,
+        decay_schedule: str = "linear",
+        trigger_steering: bool = False,
+        session_id: str = "mcp-session",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("plan_wsd_cooldown_fork", idem_key)
+        if cached is not None:
+            return cached
+
+        spec = plan_wsd_cooldown_branch(
+            parent_run_id,
+            fork_step,
+            checkpoint_uri,
+            total_trunk_tokens,
+            cooldown_frac=cooldown_frac,
+            decay_schedule=decay_schedule,
+        )
+        command_path: str | None = None
+        if trigger_steering:
+            channel = FileSteeringChannel(
+                self.control_dir,
+                parent_run_id,
+                signal_name=self.cfg.runner.bare_metal_torchrun.posix_wakeup_signal,
+            )
+            cmd_file = trigger_wsd_cooldown_via_steering(channel, spec)
+            command_path = str(cmd_file)
+            self.archive_write.record_journal_entry(
+                JournalEntryCreate(
+                    session_id=session_id,
+                    action_type="run_steered",
+                    summary=(
+                        f"Triggered WSD cooldown fork '{spec.branch_run_id}' from "
+                        f"'{parent_run_id}' at step {fork_step}."
+                    ),
+                    rationale=(
+                        f"Forked {spec.cooldown_tokens} cooldown tokens ({decay_schedule}) "
+                        f"from checkpoint {checkpoint_uri}."
+                    ),
+                    related_run_ids=[parent_run_id],
+                )
+            )
+
+        out = {
+            **spec.model_dump(mode="json"),
+            "steering_triggered": trigger_steering,
+            "command_path": command_path,
+        }
+        return self._store_idem("plan_wsd_cooldown_fork", idem_key, out)
+
+    # ------------------------------------------------------------------
+    # Autopilot, Daemon, Skeptic, Literature, Drift & Second-Order RSI
+    # ------------------------------------------------------------------
+
+    def run_daemon_tick(
+        self,
+        idempotency_key: str,
+        enable_autopilot: bool = False,
+        auto_dispatch_queued_runs: bool = False,
+        auto_advance_sweeps: bool = False,
+        auto_promote_winners: bool = False,
+        enable_literature_sync: bool = False,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("run_daemon_tick", idem_key)
+        if cached is not None:
+            return cached
+
+        daemon = ReishiDaemon(
+            self.cfg,
+            base_dir=self.base_dir,
+            db=self.write_db,
+            telemetry_reader=self.telemetry,
+            control_root=self.control_dir,
+            enable_autopilot=enable_autopilot,
+            auto_dispatch_queued_runs=auto_dispatch_queued_runs,
+            auto_advance_sweeps=auto_advance_sweeps,
+            auto_promote_winners=auto_promote_winners,
+            enable_literature_sync=enable_literature_sync,
+        )
+        report = daemon.run_once()
+        return self._store_idem("run_daemon_tick", idem_key, report.model_dump(mode="json"))
+
+    def run_autopilot_cycle(
+        self,
+        idempotency_key: str,
+        base_git_sha: str = "0" * 40,
+        session_id: str = "mcp-autopilot",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("run_autopilot_cycle", idem_key)
+        if cached is not None:
+            return cached
+
+        self._refresh_telemetry()
+        orchestrator = MultiAgentOrchestrator(self.cfg, self.write_db, self.archive_write)
+        result = orchestrator.run_autonomous_cycle(
+            self.telemetry,
+            base_git_sha=base_git_sha,
+            session_id=session_id,
+        )
+        return self._store_idem("run_autopilot_cycle", idem_key, result.model_dump(mode="json"))
+
+    def run_skeptic_audit(
+        self,
+        idempotency_key: str,
+        run_id: str,
+        min_sqnr_db: float = 18.0,
+        use_llm_review: bool = False,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("run_skeptic_audit", idem_key)
+        if cached is not None:
+            return cached
+
+        self._refresh_telemetry()
+        orchestrator = MultiAgentOrchestrator(self.cfg, self.write_db, self.archive_write)
+        result = orchestrator.run_adversarial_skeptic_audit(
+            run_id,
+            telemetry_reader=self.telemetry,
+            min_sqnr_db=min_sqnr_db,
+            use_llm_review=use_llm_review,
+        )
+        return self._store_idem("run_skeptic_audit", idem_key, result.model_dump(mode="json"))
+
+    def sync_literature_feed(
+        self,
+        idempotency_key: str,
+        queries: list[str] | None = None,
+        max_results_per_query: int = 10,
+        *,
+        _ingester: ExternalLiteratureIngester | None = None,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("sync_literature_feed", idem_key)
+        if cached is not None:
+            return cached
+
+        if max_results_per_query < 1:
+            raise ValueError(
+                f"max_results_per_query must be >= 1, got {max_results_per_query}."
+            )
+        eff_queries = (
+            [q.strip() for q in queries if q.strip()]
+            if queries is not None
+            else list(_DEFAULT_LITERATURE_QUERIES)
+        )
+
+        def _fetch_and_persist(
+            ingester: ExternalLiteratureIngester,
+        ) -> tuple[LiteratureIngestBatch, LiteraturePersistenceSummary]:
+            items: list[LiteratureItem] = []
+            seen_urls: set[str] = set()
+            for q in eff_queries:
+                for item in ingester.fetch_arxiv_feed(q, max_results=max_results_per_query):
+                    if item.external_url not in seen_urls:
+                        seen_urls.add(item.external_url)
+                        items.append(item)
+            batch = ingester.distill_items(items, use_llm=False)
+            summary = ingest_literature_batch_to_archive(
+                self.write_db,
+                self.archive_write,
+                batch,
+            )
+            return batch, summary
+
+        if _ingester is not None:
+            batch, summary = _fetch_and_persist(_ingester)
+        else:
+            with ExternalLiteratureIngester() as ingester:
+                batch, summary = _fetch_and_persist(ingester)
+
+        out = {
+            "queries": eff_queries,
+            "items_fetched": len(batch.items),
+            "hypotheses_distilled": len(batch.distilled_hypotheses),
+            **summary.model_dump(mode="json"),
+        }
+        return self._store_idem("sync_literature_feed", idem_key, out)
+
+    def check_transfer_drift(
+        self,
+        idempotency_key: str,
+        proxy_values: list[float],
+        downstream_values: list[float],
+        proxy_metric: str = "uncheatable_bpb",
+        downstream_suite: str = "exec_code_math_v1",
+        lower_proxy_means_higher_downstream: bool = True,
+        min_abs_spearman: float = 0.60,
+        frontier_run_id: str | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("check_transfer_drift", idem_key)
+        if cached is not None:
+            return cached
+
+        report = TransferDriftMonitor(self.write_db).evaluate_transfer_drift(
+            proxy_values,
+            downstream_values,
+            proxy_metric=proxy_metric,
+            downstream_suite=downstream_suite,
+            lower_proxy_means_higher_downstream=lower_proxy_means_higher_downstream,
+            min_abs_spearman=min_abs_spearman,
+            frontier_run_id=frontier_run_id,
+            persist=persist,
+        )
+        return self._store_idem("check_transfer_drift", idem_key, report.model_dump(mode="json"))
+
+    def evaluate_operator_metrics(
+        self,
+        idempotency_key: str,
+        operator_version_id: str,
+        created_by_filter: str | None = None,
+        api_cost_usd: float = 0.0,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("evaluate_operator_metrics", idem_key)
+        if cached is not None:
+            return cached
+
+        report = OperatorEvaluationEngine(self.write_db).evaluate_operator_from_archive(
+            operator_version_id,
+            created_by_filter=created_by_filter,
+            api_cost_usd=api_cost_usd,
+            persist=persist,
+        )
+        return self._store_idem(
+            "evaluate_operator_metrics",
+            idem_key,
+            report.model_dump(mode="json"),
+        )
+
+    # ------------------------------------------------------------------
+    # Telemetry Lifecycle Control
+    # ------------------------------------------------------------------
+
+    def refresh_telemetry_cache(self, force: bool = True) -> dict[str, Any]:
+        if force:
+            self.telemetry.invalidate()
+        refreshed = self.telemetry.refresh(force=force)
+        return {
+            "refreshed": refreshed,
+            **self.telemetry.get_lifecycle_stats(),
         }
 
 

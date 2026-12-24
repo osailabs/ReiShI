@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 
 from reishi.api.app import create_app
 from reishi.cli.main import app as cli_app
-from reishi.common.config import AutoIngestConfig, load_config
+from reishi.common.config import AutoIngestConfig, ReishiConfig, load_config
 from reishi.common.enums import (
     ExitClassification,
     ExperimentAxis,
@@ -61,7 +61,7 @@ EXAMPLE_CFG = REPO_ROOT / "config" / "reishi.example.toml"
 SEALED_SENTINEL = "TOP_SECRET_SEALED_HOLDOUT_SENTINEL_99481"
 
 
-def _setup_local_env(tmp_path: Path):
+def _setup_local_env(tmp_path: Path) -> tuple[ReishiConfig, DatabaseManager]:
     cfg = load_config(EXAMPLE_CFG)
     db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=tmp_path)
     db.create_schema()

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from mcp import types
@@ -23,11 +24,13 @@ from reishi.common.enums import (
     Verdict,
 )
 from reishi.common.flops import ModelFlopSpec, direct_flops_per_token
+from reishi.connectors.literature_feed import ExternalLiteratureIngester
 from reishi.mcp import (
     ChartRenderResult,
     ReishiMcpService,
     create_mcp_server,
 )
+from reishi.orchestrator.operator_eval import OperatorEvaluationEngine, OperatorVersionCreate
 from reishi.sdk.session import TrainingTelemetrySession
 from reishi.sdk.steering import FileSteeringChannel, SteerActionKind
 from reishi.storage.archive_repo import (
@@ -47,6 +50,7 @@ from reishi.storage.archive_repo import (
 from reishi.storage.database import DatabaseManager, DatabaseRole, RolePermissionError
 from reishi.storage.incident_repo import IncidentRepository, IncidentResolution, IncidentUpsert
 from reishi.storage.models import (
+    ApprovalRequest,
     CapabilityThreshold,
     ClusterNode,
     ExternalLiteratureFeed,
@@ -54,18 +58,20 @@ from reishi.storage.models import (
     MetaEfficiencySnapshot,
     ModelProvider,
     MultiplierWaterfall,
+    OperatorEval,
     ResearchThread,
     Run,
     TransferDriftCheck,
     WeightIntervention,
 )
 from reishi.storage.parquet_sink import ParquetTelemetryWriter
-from reishi.storage.telemetry_query import SqlSandboxError
+from reishi.storage.telemetry_query import DuckDBTelemetryReader, SqlSandboxError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_CFG_PATH = REPO_ROOT / "config" / "reishi.example.toml"
 
 EXPECTED_TOOLS = {
+    # Original 35 tools
     "get_research_context",
     "get_frontier_state",
     "get_run_digest",
@@ -99,6 +105,34 @@ EXPECTED_TOOLS = {
     "list_compute_connectors",
     "list_model_providers",
     "request_promotion",
+    "auto_ingest_artifacts",
+    "export_rsi_dataset",
+    # Track D — 25 new agent control tools
+    "enqueue_idea",
+    "list_ideas",
+    "update_idea_status",
+    "create_research_thread",
+    "list_research_threads",
+    "check_thread_saturation",
+    "get_headroom_attribution",
+    "get_budget_and_pool_status",
+    "list_runs",
+    "update_run_summary",
+    "register_cluster_node",
+    "check_calibration_canary",
+    "check_code_zone_and_preflight",
+    "predict_with_surrogate",
+    "plan_sweep",
+    "list_sweeps",
+    "advance_sweep",
+    "plan_wsd_cooldown_fork",
+    "run_daemon_tick",
+    "run_autopilot_cycle",
+    "run_skeptic_audit",
+    "sync_literature_feed",
+    "check_transfer_drift",
+    "evaluate_operator_metrics",
+    "refresh_telemetry_cache",
 }
 
 
@@ -729,7 +763,10 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert EXPECTED_TOOLS.issubset(names), f"Missing tools: {EXPECTED_TOOLS - names}"
+            assert len(tools) == 60
+            assert names == EXPECTED_TOOLS, (
+                f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
+            )
 
             # Exercise MCPServer.call_tool returning ImageContent + TextContent
             res = asyncio.run(
@@ -746,6 +783,34 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             _assert_valid_png(base64.b64decode(img_blocks[0].data))
             parsed = json.loads(txt_blocks[0].text)
             assert parsed["bootstrap_mode"] is True
+            assert "store_lifecycle" in parsed
+            assert parsed["store_lifecycle"]["storage_mode"] == "local_parquet"
+            assert parsed["active_sweeps"] == []
+
+            # Exercise newly wired MCP tools over MCPServer.call_tool
+            zone_res = asyncio.run(
+                server.call_tool(
+                    "check_code_zone_and_preflight",
+                    {
+                        "changed_paths": ["packages/common/src/reishi/common/flops.py"],
+                        "tier": "T1_proxy",
+                    },
+                )
+            )
+            zone_blocks = zone_res.content if hasattr(zone_res, "content") else zone_res
+            zone_txt = [b for b in zone_blocks if isinstance(b, types.TextContent)]
+            zone_parsed = json.loads(zone_txt[0].text)
+            assert zone_parsed["code_zone"] == "zone_c_blocked"
+            assert zone_parsed["allowed_autonomous_edit"] is False
+
+            cache_res = asyncio.run(
+                server.call_tool("refresh_telemetry_cache", {"force": True})
+            )
+            cache_blocks = cache_res.content if hasattr(cache_res, "content") else cache_res
+            cache_txt = [b for b in cache_blocks if isinstance(b, types.TextContent)]
+            cache_parsed = json.loads(cache_txt[0].text)
+            assert cache_parsed["refreshed"] is True
+            assert cache_parsed["refresh_count"] >= 2
     finally:
         orch_db.dispose()
 
@@ -1237,5 +1302,775 @@ def test_steering_control_dir_alignment_and_short_curve_fit_keys(tmp_path: Path)
             decision = svc.evaluate_scaling_decision(active_run_id)
             assert decision["m_flop"]["point"] is not None
             assert decision["m_flop"]["point"] > 1.0
+    finally:
+        orch_db.dispose()
+
+
+def test_idea_inbox_threads_autopilot_and_saturation(tmp_path: Path) -> None:
+    env = _seed_populated_env(tmp_path)
+    cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+
+    try:
+        with ReishiMcpService(cfg, base_dir=base_dir) as svc:
+            # Missing idempotency_key is rejected on new mutating tools
+            with pytest.raises(ValueError, match="idempotency_key"):
+                svc.enqueue_idea(
+                    idempotency_key="",
+                    title="Missing key",
+                    description="Should fail.",
+                )
+
+            # Enqueue novel high-priority idea (source="agent" maps cleanly to canonical DB source)
+            enq1 = svc.enqueue_idea(
+                idempotency_key="idea-enq-1",
+                title="FP8 delayed scaling with Hadamard rotations",
+                description="Apply Walsh-Hadamard transform before FP8 GEMMs to eliminate activation outliers.",
+                axis="precision_stability",
+                priority=99,
+                source="agent",
+                check_prior_art=True,
+            )
+            assert enq1["status"] == "queued"
+            assert enq1["axis"] == "precision_stability"
+            assert enq1["priority"] == 99
+            assert enq1["prior_art_report"]["classification"] in {
+                "novel",
+                "closest_precedent_found",
+            }
+            # Idempotent replay returns identical idea_id without duplicating rows
+            enq2 = svc.enqueue_idea(
+                idempotency_key="idea-enq-1",
+                title="FP8 delayed scaling with Hadamard rotations",
+                description="Apply Walsh-Hadamard transform before FP8 GEMMs to eliminate activation outliers.",
+                axis="precision_stability",
+                priority=99,
+            )
+            assert enq2["idea_id"] == enq1["idea_id"]
+
+            listed_prec = svc.list_ideas(status="queued", axis="precision_stability")
+            assert listed_prec["count"] == 1
+            assert listed_prec["ideas"][0]["idea_id"] == enq1["idea_id"]
+
+            # Run autonomous autopilot cycle: picks highest-priority queued idea -> spawns experiment
+            cycle1 = svc.run_autopilot_cycle(
+                idempotency_key="autopilot-1",
+                base_git_sha="a" * 40,
+                session_id="mcp-test-autopilot",
+            )
+            assert cycle1["action_taken"] in {"queued_experiment", "refined_precedent"}
+            assert cycle1["experiment_id"] is not None
+            assert cycle1["proposal"]["source"] == "idea_inbox"
+            assert cycle1["proposal"]["title"] == enq1["title"]
+            # Idempotent replay
+            cycle2 = svc.run_autopilot_cycle(idempotency_key="autopilot-1")
+            assert cycle2["experiment_id"] == cycle1["experiment_id"]
+
+            # Update another idea's status explicitly
+            enq_defer = svc.enqueue_idea(
+                idempotency_key="idea-enq-2",
+                title="Try stochastic depth on deep layers",
+                description="Drop residual branches with probability 0.05 during warmup.",
+                axis="architecture",
+                priority=40,
+            )
+            upd_idea = svc.update_idea_status(
+                idempotency_key="idea-upd-1",
+                idea_id=enq_defer["idea_id"],
+                status="deferred",
+                prior_art_report={"note": "deferred until next milestone"},
+            )
+            assert upd_idea["status"] == "deferred"
+            assert upd_idea["processed_at"] is not None
+
+            # Create research thread, list it, attach 3 zero-gain runs, and detect saturation
+            thread = svc.create_research_thread(
+                idempotency_key="thread-1",
+                title="Kernel fusion micro-optimizations",
+                axis="kernels",
+                goal_description="Explore fused LayerNorm + SwiGLU Triton kernels.",
+            )
+            assert thread["axis"] == "kernels"
+            assert thread["status"] == "active"
+            assert thread["goal_description"] == "Explore fused LayerNorm + SwiGLU Triton kernels."
+            thread_replay = svc.create_research_thread(
+                idempotency_key="thread-1",
+                title="Kernel fusion micro-optimizations",
+                axis="kernels",
+                goal_description="Explore fused LayerNorm + SwiGLU Triton kernels.",
+            )
+            assert thread_replay["thread_id"] == thread["thread_id"]
+
+            threads_res = svc.list_research_threads(status="active", axis="kernels")
+            assert threads_res["count"] == 1
+            assert threads_res["threads"][0]["thread_id"] == thread["thread_id"]
+
+            exp = svc.archive_create_experiment(
+                idempotency_key="exp-sat-1",
+                title="Fused RMSNorm kernel v1",
+                axis="kernels",
+                hypothesis="Fuse RMSNorm backward for higher MFU.",
+                minimal_diff_summary="Triton fused RMSNorm kernel.",
+                base_git_sha="deadbeef",
+                config_json={"kernel": "fused_rmsnorm", "block_size": 1024},
+                thread_id=thread["thread_id"],
+            )
+            for idx in range(3):
+                sub = svc.submit_experiment(
+                    idempotency_key=f"sat-sub-{idx}",
+                    experiment_id=exp["experiment_id"],
+                    fingerprint_hash="fp_h100_v1",
+                    dataset_snapshot_id="ds_v1",
+                    tier="T1_proxy",
+                    n_active_params=150_000_000,
+                    n_total_params=150_000_000,
+                    target_tokens=500_000,
+                    run_id=f"run_sat_{idx}",
+                )
+                assert sub["accepted"] is True
+                svc.update_run_summary(
+                    idempotency_key=f"sat-upd-{idx}",
+                    run_id=f"run_sat_{idx}",
+                    status="completed",
+                    realized_tokens=500_000,
+                    direct_flops=1e17,
+                    all_in_flops=1.02e17,
+                    wallclock_gpu_hours=1.5,
+                    m_flop=1.005,
+                    m_wallclock=1.002,
+                )
+
+            sat = svc.check_thread_saturation(zero_gain_threshold=1.02, streak_limit=3)
+            matched = [
+                t for t in sat["saturated_threads"] if t["thread_id"] == thread["thread_id"]
+            ]
+            assert len(matched) == 1
+            assert matched[0]["consecutive_zero_gain_runs"] == 3
+            assert matched[0]["should_pivot"] is True
+            assert len(sat["recommended_pivot_axes"]) >= 1
+    finally:
+        orch_db.dispose()
+
+
+def test_headroom_budget_pool_runs_canary_and_preflight(tmp_path: Path) -> None:
+    env = _seed_populated_env(tmp_path)
+    cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+    active_run_id = env["active_run_id"]
+    exp_cand_id = env["exp_cand_id"]
+
+    try:
+        with ReishiMcpService(cfg, base_dir=base_dir) as svc:
+            # Headroom attribution
+            headroom = svc.get_headroom_attribution()
+            assert headroom["data_sufficient"] is True
+            assert "systems_kernels" in headroom["arenas"]
+            assert len(headroom["ranked_opportunities"]) >= 1
+            headroom_run = svc.get_headroom_attribution(run_id=active_run_id)
+            assert headroom_run["data_sufficient"] is True
+
+            # Register / upsert a cluster node and query budget + pool routing
+            node_created = svc.register_cluster_node(
+                idempotency_key="node-reg-1",
+                node_id="colab-a100-01",
+                connector_kind="colab_pull",
+                dispatch_mode="pull_ephemeral",
+                hardware_sku="1xA100-80GB",
+                total_gpus=1,
+                free_gpus=1,
+                allowed_tiers=["T0_probe", "opt_lr_sweep", "T1_proxy"],
+                gpu_cost_per_hour_usd=1.25,
+                free_disk_gb=200.0,
+            )
+            assert node_created["created"] is True
+            assert node_created["node_id"] == "colab-a100-01"
+
+            node_updated = svc.register_cluster_node(
+                idempotency_key="node-reg-2",
+                node_id="colab-a100-01",
+                connector_kind="colab_pull",
+                dispatch_mode="pull_ephemeral",
+                hardware_sku="1xA100-80GB",
+                total_gpus=1,
+                free_gpus=1,
+                allowed_tiers=["T0_probe", "opt_lr_sweep", "T1_proxy"],
+                gpu_cost_per_hour_usd=1.10,
+                free_disk_gb=240.0,
+            )
+            assert node_updated["created"] is False
+            assert node_updated["gpu_cost_per_hour_usd"] == pytest.approx(1.10)
+
+            pool_status = svc.get_budget_and_pool_status(
+                requested_gpu_hours=1.5,
+                requested_arms=1,
+                tier="T1_proxy",
+                requested_gpus=1,
+            )
+            assert pool_status["budget"]["allowed"] is True
+            assert pool_status["routing_decision"]["assigned"] is True
+            # Exploratory tier prefers cheap pull_ephemeral node
+            assert pool_status["routing_decision"]["node_id"] == "colab-a100-01"
+            assert pool_status["cluster_summary"]["node_count"] == 2
+            assert pool_status["cluster_summary"]["free_gpus"] == 5
+
+            # list_runs and update_run_summary
+            runs_before = svc.list_runs(experiment_id=exp_cand_id, status="running")
+            assert runs_before["count"] == 1
+            assert runs_before["runs"][0]["run_id"] == active_run_id
+
+            upd_run = svc.update_run_summary(
+                idempotency_key="run-upd-1",
+                run_id=active_run_id,
+                realized_tokens=1_200_000_000,
+                final_uncheatable_bpb=0.54,
+                final_monorepo_pretrain_log_ppl=0.75,
+                final_monorepo_eval_log_ppl=0.80,
+                m_flop=1.42,
+                m_wallclock=1.31,
+                checkpoint_uri="s3://reishi/ckpts/run_active_002.pt",
+                checkpoint_sha256="f" * 64,
+                hardware_validity_flag="clean",
+            )
+            assert upd_run["realized_tokens"] == 1_200_000_000
+            assert upd_run["m_flop"] == pytest.approx(1.42)
+            assert upd_run["checkpoint_uri"] == "s3://reishi/ckpts/run_active_002.pt"
+            assert upd_run["is_pareto_frontier"] is False
+
+            # Calibration canary check
+            canary_ok = svc.check_calibration_canary(
+                fingerprint_hash="fp_h100_v1",
+                hardware_sku="8xH100-SXM5-80GB",
+            )
+            assert canary_ok["canary_required"] is False
+
+            canary_drift = svc.check_calibration_canary(
+                fingerprint_hash="fp_h100_v1",
+                hardware_sku="8xB200-SXM6",
+            )
+            assert canary_drift["canary_required"] is True
+
+            canary_unknown = svc.check_calibration_canary(fingerprint_hash="fp_unknown_999")
+            assert canary_unknown["canary_required"] is True
+
+            # Three-zone governance & preflight lane planning
+            zone_a = svc.check_code_zone_and_preflight(
+                changed_paths=["experiments/exp_001/model.py"],
+                tier="T3_validation",
+                has_kernel_changes=True,
+            )
+            assert zone_a["code_zone"] == "zone_a"
+            assert zone_a["allowed_autonomous_edit"] is True
+            assert zone_a["execution_lane_plan"]["lane"] == "promotion"
+            assert zone_a["execution_lane_plan"]["require_skeptic_audit"] is True
+            assert "T0_kernel_bench" in zone_a["required_preflight_checks"]
+
+            zone_b = svc.check_code_zone_and_preflight(
+                changed_paths=["packages/mcp/prompts/architect.md"],
+            )
+            assert zone_b["code_zone"] == "zone_b"
+            assert zone_b["allowed_autonomous_edit"] is True
+            assert zone_b["requires_zone_b_replay"] is True
+            assert "zone_b_replay" in zone_b["required_preflight_checks"]
+
+            zone_c = svc.check_code_zone_and_preflight(
+                changed_paths=["packages/common/src/reishi/common/flops.py"],
+            )
+            assert zone_c["code_zone"] == "zone_c_blocked"
+            assert zone_c["allowed_autonomous_edit"] is False
+            assert zone_c["blocked_reason"] == "zone_c_immutable_path"
+    finally:
+        orch_db.dispose()
+
+
+def test_surrogate_sweeps_wsd_fork_and_context_active_sweeps(tmp_path: Path) -> None:
+    env = _seed_populated_env(tmp_path)
+    cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+    exp_cand_id = env["exp_cand_id"]
+    active_run_id = env["active_run_id"]
+
+    try:
+        with ReishiMcpService(cfg, base_dir=base_dir) as svc:
+            # Cold-start surrogate (only 1 completed run < 3)
+            cold_pred = svc.predict_with_surrogate(
+                axis="optimizer_schedule",
+                direct_flops=1e18,
+                n_active_params=150_000_000,
+                config_features={"lr": 1e-3},
+            )
+            assert cold_pred["is_fitted"] is False
+            assert cold_pred["predicted_m_flop"] is None
+
+            # Add 3 completed runs with distinct LRs + M_FLOP so surrogate fits cleanly
+            for idx, (lr_val, m_val) in enumerate([(5e-4, 1.05), (1e-3, 1.25), (2e-3, 1.15)]):
+                e = svc.archive_create_experiment(
+                    idempotency_key=f"surr-exp-{idx}",
+                    title=f"Surrogate LR probe {idx}",
+                    axis="optimizer_schedule",
+                    hypothesis=f"Test lr={lr_val}.",
+                    minimal_diff_summary=f"Set lr={lr_val}",
+                    base_git_sha="deadbeef",
+                    config_json={"lr": lr_val, "weight_decay": 0.1},
+                )
+                svc.submit_experiment(
+                    idempotency_key=f"surr-sub-{idx}",
+                    experiment_id=e["experiment_id"],
+                    fingerprint_hash="fp_h100_v1",
+                    dataset_snapshot_id="ds_v1",
+                    tier="T1_proxy",
+                    n_active_params=150_000_000,
+                    n_total_params=150_000_000,
+                    target_tokens=1_000_000,
+                    run_id=f"run_surr_{idx}",
+                )
+                svc.update_run_summary(
+                    idempotency_key=f"surr-upd-{idx}",
+                    run_id=f"run_surr_{idx}",
+                    status="completed",
+                    realized_tokens=1_000_000,
+                    direct_flops=1e18 * (idx + 1),
+                    all_in_flops=1.05e18 * (idx + 1),
+                    wallclock_gpu_hours=1.0,
+                    m_flop=m_val,
+                )
+
+            warm_pred = svc.predict_with_surrogate(
+                axis="optimizer_schedule",
+                direct_flops=1.5e18,
+                n_active_params=150_000_000,
+                config_features={"lr": 1.2e-3, "weight_decay": 0.1},
+                incumbent_best_m_flop=1.20,
+            )
+            assert warm_pred["is_fitted"] is True
+            assert warm_pred["predicted_m_flop"] is not None
+            assert warm_pred["predicted_m_flop"] > 0.0
+            assert warm_pred["expected_improvement"] is not None
+
+            # Plan BO/ASHA sweep
+            sweep = svc.plan_sweep(
+                idempotency_key="sweep-plan-1",
+                experiment_id=exp_cand_id,
+                dimensions=[
+                    {"name": "lr", "low": 1e-4, "high": 5e-3, "log_scale": True},
+                    {"name": "weight_decay", "low": 0.01, "high": 0.2, "log_scale": False},
+                ],
+                n_arms=3,
+                min_resource=100_000.0,
+                max_resource=900_000.0,
+                reduction_factor=3,
+                budget_cap_gpu_hours=6.0,
+                title="Muon LR + WD sweep",
+            )
+            sweep_id = sweep["sweep_id"]
+            assert sweep["status"] == "active"
+            assert len(sweep["arms"]) == 3
+            assert all(arm["run_id"] is not None for arm in sweep["arms"])
+
+            # Idempotent replay
+            sweep_replay = svc.plan_sweep(
+                idempotency_key="sweep-plan-1",
+                experiment_id=exp_cand_id,
+                dimensions=[{"name": "lr", "low": 1e-4, "high": 5e-3, "log_scale": True}],
+            )
+            assert sweep_replay["sweep_id"] == sweep_id
+
+            listed = svc.list_sweeps(status="active")
+            assert listed["count"] == 1
+            assert listed["sweeps"][0]["sweep_id"] == sweep_id
+
+            # Verify get_research_context surfaces active_sweeps + store_lifecycle
+            ctx, _ = svc.get_research_context(eval_suite_id="uncheatable_code_v1")
+            assert "store_lifecycle" in ctx
+            assert len(ctx["active_sweeps"]) == 1
+            assert ctx["active_sweeps"][0]["sweep_id"] == sweep_id
+            assert ctx["active_sweeps"][0]["n_arms"] == 3
+
+            # Advance sweep at rung 0 -> promotes top 1/3 arm, prunes bottom 2 arms & sends PRUNE steering
+            adv = svc.advance_sweep(
+                idempotency_key="sweep-adv-1",
+                sweep_id=sweep_id,
+                observations={
+                    "arm_00": [100_000.0, 0.52],
+                    "arm_01": [100_000.0, 0.68],
+                    "arm_02": [100_000.0, 0.74],
+                },
+                issue_prune_commands=True,
+            )
+            assert adv["decisions"]["arm_00"] == "promote"
+            assert adv["decisions"]["arm_01"] == "prune"
+            assert adv["decisions"]["arm_02"] == "prune"
+            assert set(adv["newly_pruned_arms"]) == {"arm_01", "arm_02"}
+            assert len(adv["steering_commands_sent"]) == 2
+            assert adv["best_arm_id"] == "arm_00"
+            assert adv["best_loss"] == pytest.approx(0.52)
+
+            pruned_run_id = sweep["arms"][1]["run_id"]
+            prune_cmds = FileSteeringChannel(svc.control_dir, pruned_run_id).poll_commands()
+            assert len(prune_cmds) == 1
+            assert prune_cmds[0].action == SteerActionKind.PRUNE
+
+            # WSD cooldown fork with steering trigger
+            fork = svc.plan_wsd_cooldown_fork(
+                idempotency_key="wsd-fork-1",
+                parent_run_id=active_run_id,
+                fork_step=2500,
+                checkpoint_uri="s3://reishi/ckpts/trunk_s2500.pt",
+                total_trunk_tokens=1_000_000_000,
+                cooldown_frac=0.12,
+                decay_schedule="linear",
+                trigger_steering=True,
+                session_id="mcp-wsd-session",
+            )
+            assert fork["steering_triggered"] is True
+            assert fork["cooldown_tokens"] == 120_000_000
+            assert fork["command_path"] is not None
+            wsd_cmds = FileSteeringChannel(svc.control_dir, active_run_id).poll_commands()
+            assert any(c.action == SteerActionKind.FORK_WSD_COOLDOWN for c in wsd_cmds)
+    finally:
+        orch_db.dispose()
+
+
+def test_daemon_tick_skeptic_literature_drift_operator_eval_and_cache(tmp_path: Path) -> None:
+    env = _seed_populated_env(tmp_path)
+    cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+    exp_cand_id = env["exp_cand_id"]
+    base_run_id = env["base_run_id"]
+
+    try:
+        # Register an operator version for evaluate_operator_metrics
+        op_ver = OperatorEvaluationEngine(orch_db).register_operator_version(
+            OperatorVersionCreate(
+                label="mcp-operator-v1",
+                model_provider="acp_agy",
+                model_name="gemini-pro",
+                prompt_hash="p" * 64,
+                code_git_sha="c" * 40,
+            )
+        )
+        # Seed an experiment & completed winning run linked to op_ver
+        orch_archive = ArchiveRepository(orch_db)
+        win_exp, _ = orch_archive.create_experiment(
+            ExperimentCreate(
+                title="SwiGLU + QK-Norm clean winner",
+                axis=ExperimentAxis.ARCHITECTURE,
+                hypothesis="Improves BPB with lower FLOPs.",
+                minimal_diff_summary="Add QK-Norm to SwiGLU blocks",
+                base_git_sha="deadbeef",
+                config_json={"qk_norm": True, "swiglu": True},
+                operator_version_id=op_ver.operator_version_id,
+                quantitative_prediction={"m_flop": 1.30},
+            )
+        )
+        orch_archive.create_run(
+            RunCreate(
+                run_id="run_clean_winner_001",
+                experiment_id=win_exp.experiment_id,
+                fingerprint_hash="fp_h100_v1",
+                dataset_snapshot_id="ds_v1",
+                runner_adapter="bare_metal_torchrun",
+                hardware_sku="8xH100-SXM5-80GB",
+                tier=RunTier.T3_VALIDATION,
+                schedule_phase=SchedulePhase.DECAYED,
+                n_active_params=150_000_000,
+                n_total_params=150_000_000,
+                target_tokens=1_000_000_000,
+                status=RunStatus.COMPLETED,
+            )
+        )
+        orch_archive.update_run(
+            "run_clean_winner_001",
+            RunSummaryUpdate(
+                realized_tokens=1_000_000_000,
+                direct_flops=1e18,
+                all_in_flops=1.05e18,
+                wallclock_gpu_hours=3.0,
+                final_uncheatable_bpb=0.52,
+                m_flop=1.35,
+                m_wallclock=1.25,
+                is_pareto_frontier=False,
+            ),
+        )
+
+        # Use a DuckDBTelemetryReader with a non-zero TTL to verify refresh & invalidation behavior
+        parquet_root = (base_dir / cfg.analytics_db.local_parquet_root).resolve()
+        ttl_reader = DuckDBTelemetryReader(parquet_root=parquet_root, refresh_ttl_sec=60.0)
+        try:
+            with ReishiMcpService(cfg, base_dir=base_dir, telemetry=ttl_reader) as svc:
+                # 1. Skeptic audit via MCP tool
+                audit = svc.run_skeptic_audit(
+                    idempotency_key="skeptic-1",
+                    run_id="run_clean_winner_001",
+                    min_sqnr_db=18.0,
+                    use_llm_review=False,
+                )
+                assert audit["verdict"] == "approve_promotion"
+                assert audit["checks_json"]["no_hidden_flops"] is True
+                assert audit["checks_json"]["hardware_clean"] is True
+
+                # 2. run_daemon_tick under MCP_OPERATOR: auto_promote_winners creates ApprovalRequest,
+                #    NEVER mutates frontier_anchors or multiplier_waterfall!
+                with orch_db.session() as sess:
+                    anchors_before = int(
+                        sess.execute(
+                            sa.select(sa.func.count()).select_from(FrontierAnchor)
+                        ).scalar_one()
+                    )
+                    wf_before = int(
+                        sess.execute(
+                            sa.select(sa.func.count()).select_from(MultiplierWaterfall)
+                        ).scalar_one()
+                    )
+
+                tick = svc.run_daemon_tick(
+                    idempotency_key="daemon-tick-1",
+                    auto_promote_winners=True,
+                )
+                assert tick["errors"] == []
+                assert tick["promoted_runs"] == []
+                assert len(tick["promotion_requests_created"]) == 1
+
+                with orch_db.session() as sess:
+                    anchors_after = int(
+                        sess.execute(
+                            sa.select(sa.func.count()).select_from(FrontierAnchor)
+                        ).scalar_one()
+                    )
+                    wf_after = int(
+                        sess.execute(
+                            sa.select(sa.func.count()).select_from(MultiplierWaterfall)
+                        ).scalar_one()
+                    )
+                    approval = sess.get(ApprovalRequest, tick["promotion_requests_created"][0])
+                    assert approval is not None
+                    assert approval.request_kind == "frontier_promotion"
+                    assert approval.run_id == "run_clean_winner_001"
+                    assert approval.status == "pending"
+                assert anchors_after == anchors_before
+                assert wf_after == wf_before
+
+                # 3. sync_literature_feed with mocked HTTP transport (no live network)
+                sample_atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/2602.12345v1</id>
+    <title>MuonClip: Bounding Attention Logits for Stable FP8 Pretraining</title>
+    <summary>We combine Muon orthogonalized updates with QK clipping to prevent FP8 loss spikes.</summary>
+    <published>2026-02-10T00:00:00Z</published>
+    <author><name>Jane Researcher</name></author>
+    <link rel="alternate" type="text/html" href="https://arxiv.org/abs/2602.12345"/>
+  </entry>
+</feed>"""
+
+                def _mock_handler(_request: httpx.Request) -> httpx.Response:
+                    return httpx.Response(200, text=sample_atom_xml)
+
+                with ExternalLiteratureIngester(
+                    transport=httpx.MockTransport(_mock_handler)
+                ) as mock_ingester:
+                    lit_sync = svc.sync_literature_feed(
+                        idempotency_key="lit-sync-1",
+                        queries=["cat:cs.LG AND muon"],
+                        max_results_per_query=5,
+                        _ingester=mock_ingester,
+                    )
+                assert lit_sync["items_fetched"] == 1
+                assert lit_sync["feed_items_stored"] == 1
+                assert lit_sync["ideas_enqueued"] == 1
+                lit_replay = svc.sync_literature_feed(idempotency_key="lit-sync-1")
+                assert lit_replay == lit_sync
+
+                # 4. check_transfer_drift (healthy + Goodhart drift alert)
+                healthy_drift = svc.check_transfer_drift(
+                    idempotency_key="drift-ok-1",
+                    proxy_values=[0.80, 0.72, 0.65, 0.58],
+                    downstream_values=[0.30, 0.45, 0.60, 0.78],
+                    frontier_run_id=base_run_id,
+                    persist=True,
+                )
+                assert healthy_drift["drift_detected"] is False
+                assert healthy_drift["alert_id"] is None
+
+                bad_drift = svc.check_transfer_drift(
+                    idempotency_key="drift-bad-1",
+                    proxy_values=[0.80, 0.72, 0.65, 0.58],
+                    downstream_values=[0.78, 0.60, 0.45, 0.30],
+                    frontier_run_id=base_run_id,
+                    persist=True,
+                )
+                assert bad_drift["drift_detected"] is True
+                assert bad_drift["alert_id"] is not None
+
+                # 5. evaluate_operator_metrics
+                op_metrics = svc.evaluate_operator_metrics(
+                    idempotency_key="op-eval-1",
+                    operator_version_id=op_ver.operator_version_id,
+                    api_cost_usd=1.50,
+                    persist=True,
+                )
+                assert op_metrics["total_experiments"] == 1
+                assert op_metrics["frontier_hit_rate"] == pytest.approx(1.0)
+                assert op_metrics["prediction_mae"] == pytest.approx(0.05)
+                with orch_db.session() as sess:
+                    eval_rows = list(
+                        sess.execute(
+                            sa.select(OperatorEval).where(
+                                OperatorEval.operator_version_id == op_ver.operator_version_id
+                            )
+                        ).scalars()
+                    )
+                    assert len(eval_rows) == 1
+
+                # 6. refresh_telemetry_cache (TTL respected vs forced invalidation)
+                no_force = svc.refresh_telemetry_cache(force=False)
+                assert no_force["refreshed"] is False
+                prev_count = no_force["refresh_count"]
+
+                forced = svc.refresh_telemetry_cache(force=True)
+                assert forced["refreshed"] is True
+                assert forced["refresh_count"] == prev_count + 1
+
+                # 7. auto_ingest_artifacts invalidates & forces telemetry refresh immediately even under TTL
+                ingest_res = svc.auto_ingest_artifacts(
+                    idempotency_key="ingest-ttl-1",
+                    files=[
+                        {
+                            "filename": "run_ingested_ttl.jsonl",
+                            "content": json.dumps(
+                                {
+                                    "run_id": "run_ingested_ttl",
+                                    "step": 10,
+                                    "tokens_seen": 100_000,
+                                    "train_bpb": 0.61,
+                                    "val_bpb_overall": 0.62,
+                                }
+                            )
+                            + "\n",
+                            "format": "jsonl",
+                        }
+                    ],
+                    run_id="run_ingested_ttl",
+                    dry_run=False,
+                )
+                assert ingest_res["files_processed"] == 1
+                stats_after = svc.telemetry.get_lifecycle_stats()
+                assert stats_after["refresh_count"] > forced["refresh_count"]
+                q = svc.query_metrics_sql(
+                    "SELECT run_id, step, val_bpb_overall FROM step_metrics "
+                    "WHERE run_id = 'run_ingested_ttl'"
+                )
+                assert q["row_count"] == 1
+                assert q["rows"][0][2] == pytest.approx(0.62)
+                _ = exp_cand_id
+        finally:
+            ttl_reader.close()
+    finally:
+        orch_db.dispose()
+
+
+def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> None:
+    # 1. Verify packages/mcp source never opens ORCHESTRATOR or HUMAN_ADMIN sessions
+    mcp_src_dir = REPO_ROOT / "packages" / "mcp" / "src" / "reishi" / "mcp"
+    for py_file in sorted(mcp_src_dir.rglob("*.py")):
+        source = py_file.read_text(encoding="utf-8")
+        assert "DatabaseRole.ORCHESTRATOR" not in source, f"Forbidden role in {py_file}"
+        assert "DatabaseRole.HUMAN_ADMIN" not in source, f"Forbidden role in {py_file}"
+
+    # 2. Verify all new mutating MCP tools enforce non-empty idempotency_key and wire cleanly
+    env = _seed_populated_env(tmp_path)
+    cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+    exp_cand_id = env["exp_cand_id"]
+    active_run_id = env["active_run_id"]
+
+    try:
+        with ReishiMcpService(cfg, base_dir=base_dir) as svc:
+            mutating_calls: list[tuple[str, Any]] = [
+                ("enqueue_idea", lambda: svc.enqueue_idea(" ", "t", "d")),
+                ("update_idea_status", lambda: svc.update_idea_status("", "id", "deferred")),
+                ("create_research_thread", lambda: svc.create_research_thread("", "t", "kernels", "g")),
+                ("update_run_summary", lambda: svc.update_run_summary("", active_run_id)),
+                (
+                    "register_cluster_node",
+                    lambda: svc.register_cluster_node("", "n1", "bare_metal", "push", "H100", 1),
+                ),
+                (
+                    "plan_sweep",
+                    lambda: svc.plan_sweep(
+                        "", exp_cand_id, [{"name": "lr", "low": 1e-4, "high": 1e-3}]
+                    ),
+                ),
+                ("advance_sweep", lambda: svc.advance_sweep("", "sweep_x")),
+                (
+                    "plan_wsd_cooldown_fork",
+                    lambda: svc.plan_wsd_cooldown_fork("", active_run_id, 10, "s3://c", 1000),
+                ),
+                ("run_daemon_tick", lambda: svc.run_daemon_tick("")),
+                ("run_autopilot_cycle", lambda: svc.run_autopilot_cycle("")),
+                ("run_skeptic_audit", lambda: svc.run_skeptic_audit("", active_run_id)),
+                ("sync_literature_feed", lambda: svc.sync_literature_feed("")),
+                (
+                    "check_transfer_drift",
+                    lambda: svc.check_transfer_drift("", [0.5, 0.4, 0.3], [0.5, 0.6, 0.7]),
+                ),
+                ("evaluate_operator_metrics", lambda: svc.evaluate_operator_metrics("", "op-1")),
+            ]
+            for tool_name, fn in mutating_calls:
+                with pytest.raises(ValueError, match="idempotency_key"):
+                    fn()
+                _ = tool_name
+
+            # 3. Exercise new tools directly through MCPServer.call_tool JSON protocol
+            server = create_mcp_server(cfg, base_dir=base_dir, service=svc)
+
+            def _call_json(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                res = asyncio.run(server.call_tool(name, args))
+                blocks = res.content if hasattr(res, "content") else res
+                txt = [b for b in blocks if isinstance(b, types.TextContent)]
+                assert len(txt) == 1
+                parsed = json.loads(txt[0].text)
+                assert isinstance(parsed, dict)
+                return parsed
+
+            idea = _call_json(
+                "enqueue_idea",
+                {
+                    "idempotency_key": "proto-idea-1",
+                    "title": "Protocol-enqueued idea",
+                    "description": "Test idea via MCPServer.call_tool.",
+                    "axis": "attention",
+                    "priority": 77,
+                },
+            )
+            assert idea["priority"] == 77
+            ideas_list = _call_json("list_ideas", {"axis": "attention"})
+            assert ideas_list["count"] >= 1
+
+            th = _call_json(
+                "create_research_thread",
+                {
+                    "idempotency_key": "proto-thread-1",
+                    "title": "Protocol thread",
+                    "axis": "corpus",
+                    "goal_description": "Optimize corpus weighting.",
+                },
+            )
+            assert th["axis"] == "corpus"
+            assert _call_json("list_research_threads", {"axis": "corpus"})["count"] == 1
+            assert "axis_counts" in _call_json("check_thread_saturation", {})
+            assert _call_json("get_headroom_attribution", {})["data_sufficient"] is True
+            assert _call_json("get_budget_and_pool_status", {"tier": "T1_proxy"})["budget"]["allowed"] is True
+            assert _call_json("list_runs", {"limit": 10})["count"] >= 2
+            assert _call_json("check_calibration_canary", {"fingerprint_hash": "fp_h100_v1"})["canary_required"] is False
+            assert _call_json(
+                "predict_with_surrogate",
+                {"axis": "architecture", "direct_flops": 1e18, "n_active_params": 150_000_000},
+            )["axis"] == "architecture"
+            assert _call_json("list_sweeps", {})["count"] == 0
     finally:
         orch_db.dispose()

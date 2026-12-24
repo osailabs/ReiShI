@@ -55,21 +55,23 @@ ReiShI/
 │   └── analytics/
 │       └── 001_telemetry_tables.sql     # DuckDB/Parquet step, layer, resource & eval schemas + views
 ├── packages/
-│   ├── common/                          # Layer 0 (Implemented): config, enums, provenance, FLOPs, paths
-│   ├── storage/                         # Layer 1 (Implemented): 31-table DB + role isolation, Archive/Incident repos, Parquet/DuckDB, artifacts, embeddings
+│   ├── common/                          # Layer 0: config, zero-export auth/OAuth discovery, enums, provenance, FLOPs, paths
+│   ├── storage/                         # Layer 1: 31-table DB + 3-tier role isolation, Archive/Incident repos, Parquet/DuckDB (+ S3 TTL cache), artifacts, embeddings
 │   ├── sdk/                             # Layer 2: Grokking Radar, precision/NLL/optimizer/layer probes, steering IPC, async session, lazy PyTorch/JAX hooks
 │   ├── eval/                            # Layer 2: BPB/monorepo metrics, proxies, micro-probes, inference/PTQ & 4k-64k parity, suite rotation, sealed_audit
-│   ├── corpus/                          # Layer 2: dedup/tokenizer/packing analytics, flywheel collapse guard, bad-batch forensics
-│   ├── connectors/                      # Layer 2: model1-recipe scanner, HF Hub + publish, GitHub automation, arXiv/release distiller, ACP/local LLM router, leases
-│   ├── orchestrator/                    # Layer 3: RunnerAdapter, bare-metal, Pre-Flight, budgets, reaper, scoring, Headroom, T0_kernel_bench, Surrogate/BO-ASHA, Pool Router, Promotion, Multi-Agent RSI, Transfer-Drift, Operator Replay, ReishiDaemon
-│   ├── mcp/                             # Layer 3: MCP v2 server (33 Layer 0-3 tools) & headless Matplotlib PNG chart renderer
-│   ├── api/                             # Layer 3: FastAPI REST/SSE backend, anomaly forensics, multi-run compare, sealed_audit admin guard, Colab/Kaggle relay & notebooks
-│   └── cli/                             # Layer 4: `reishi init`, `doctor`, `check`, `ingest`, `serve`, `mcp`, `daemon`
+│   ├── corpus/                          # Layer 2: dedup/tokenizer/packing analytics, flywheel collapse guard, bad-batch forensics, RSI dataset exporter (SFT/DPO/ZIP)
+│   ├── connectors/                      # Layer 2: universal multi-format auto-ingester (logs/JSON/YAML/TOML/CSV/S3), model1-recipe scanner, HF Hub + publish, GitHub automation, arXiv/release distiller, ACP/local LLM router, leases
+│   ├── orchestrator/                    # Layer 3: RunnerAdapter, bare-metal, Pre-Flight, budgets, reaper, scoring, Headroom, T0_kernel_bench, Surrogate/BO-ASHA SweepCoordinator, Pool Router, Promotion, Multi-Agent RSI, Transfer-Drift, Operator Replay, ReishiDaemon (with Autopilot)
+│   ├── mcp/                             # Layer 4: MCP v2 server (60 progressive-disclosure read & control tools) & headless Matplotlib PNG chart renderer
+│   ├── api/                             # Layer 4: FastAPI REST/SSE backend, anomaly forensics, multi-run compare, auto-ingest/export, sealed_audit admin guard, Colab/Kaggle relay & notebooks
+│   └── cli/                             # Layer 5: `reishi up`, `wrap`, `setup-mcp`, `autopilot`, `sweep`, `auto-ingest`, `export-dataset`, `auth`, `init`, `doctor`, `check`, `ingest`, `serve`, `mcp`, `daemon`
+├── .github/workflows/ci.yml             # Cross-OS GitHub Actions CI (layering, ruff, mypy --strict, pytest, Web typecheck/test/build)
 ├── notebooks/                           # 1-click Colab/Kaggle ephemeral pull-worker & standalone research workbench `.ipynb` templates
-├── infra/                               # Self-hosted Postgres (`pgvector`) + MinIO + Tailscale Compose stack (`docker-compose.tailnet.yml`)
+├── infra/                               # Self-hosted Postgres (`pgvector`) + RustFS S3 + Tailscale Compose stack (`docker-compose.tailnet.yml`)
 ├── tools/
-│   └── check_layering.py                # Enforces bottom-up package DAG, dep isolation & cross-OS hygiene
+│   └── check_layering.py                # Enforces bottom-up L0–L5 package DAG, dep isolation & cross-OS hygiene
 ├── tests/                               # Cross-OS CPU unit & full-stack integration tests
+├── CONTRIBUTING.md                      # Contributor guide, DAG rules & scientific-integrity invariants
 └── web/                                 # Vite + React + TypeScript + Tailwind + ECharts Dual Centerpiece Web SPA
 ```
 
@@ -78,32 +80,64 @@ ReiShI/
 ## Quickstart (Linux, macOS & Windows)
 
 ```bash
-# 1. Install Python workspace & verify
-uv sync --extra dev
-uv run reishi init --mode local
-uv run reishi doctor
-uv run reishi check
-
-# 2. Optional warm-start backfill from local model1-recipe & Hugging Face OSAILABS
-uv run reishi ingest
-
-# 3. Build the Web SPA (optional, served automatically by `reishi serve`)
+# 1. Install the full Python workspace & Web SPA
+uv sync --all-packages --all-extras
 cd web && npm install && npm run build && cd ..
 
-# 4. Run Dashboard + API, MCP Server, or Orchestrator Daemon
-uv run reishi serve --port 8080          # http://127.0.0.1:8080 (add --admin for human sealed_audit)
-uv run reishi mcp --transport stdio      # or --transport streamable-http --port 8765
-uv run reishi daemon --once              # or continuous background watchdog loop
+# 2. One-command local bootstrap + dashboard + background watchdog daemon
+uv run reishi up
+# Opens http://127.0.0.1:8080 (auto-creates config/reishi.toml, data dirs & 0600 local secrets)
 ```
 
----
+### Zero-Code-Change Tracking for Any Training Script (`reishi wrap`)
 
-## Roadmap
+Wrap any PyTorch, JAX, NanoGPT, Torchtitan, or custom training command with zero SDK edits—ReiShI auto-registers provenance, tees live logs into Parquet telemetry & frontier charts, samples NVML GPU metrics, listens for in-flight `PRUNE` steering commands, and auto-logs OOM/NCCL/NaN incidents:
 
-1. **Phase 1 — Foundation & Truth:** Storage adapters (local-first + Tailscale remote), `reishi-sdk` telemetry/resource profiler + local spool, Pre-Flight Verification Gate, bare-metal `torchrun` adapter, and Layer 0–3 MCP server.
-2. **Phase 2 — Measurement & Memory:** Research Archive CRUD + `pgvector` deduplication, UncheatableEval + Monorepo Evaluator + External Base-Model Registry, Sealed Audit isolation, and Compute-Multiplier / WSD Engine.
-3. **Phase 3 — Visibility & Data Loop:** Dual Centerpiece Web UI (`BPB vs. FLOPs` + `Monorepo Log-PPL`), server-side operator chart renderer, and Corpus Analytics + Meta-Modeling workbench.
-4. **Phase 4 — High-Velocity Autonomy:** Async parallel portfolios, delegated inner-loop sweeps, live in-flight steering/forking, Frontier Headroom Attribution, auto-promotion, and human governance watchdogs.
+```bash
+uv run reishi wrap --title "Muon + QK-Norm 100M" --axis optimizer_schedule -- \
+  python train.py --lr 3e-3 --steps 5000
+```
+
+### Connect AI Agents via MCP (60 Progressive-Disclosure Read & Control Tools)
+
+Configure Claude Code, Cursor, Claude Desktop, or Codex in one command (preview first, add `--write` to merge non-destructively):
+
+```bash
+uv run reishi setup-mcp --client claude-code --write   # or cursor | claude-desktop | codex | generic
+```
+
+ReiShI's MCP server enforces **strict 3-tier DB role isolation** (`MCP_READONLY` + `MCP_OPERATOR` only—`sealed_audit`, `frontier_anchors` writes, `multiplier_waterfall` writes, and `DELETE` on runs/experiments are physically blocked) and mandatory `idempotency_key` deduplication on every mutating tool:
+
+| Control Area | Representative MCP Tools (60 Total) |
+| :--- | :--- |
+| **Layer 0–3 Observation & Charts** | `get_research_context` (with `store_lifecycle` & `active_sweeps`), `get_frontier_state`, `get_run_digest`, `render_frontier_chart`, `compare_runs`, `inspect_resource_profile`, `inspect_precision_health`, `inspect_weight_space`, `inspect_optimizer_dynamics`, `inspect_inference_ptq`, `inspect_kernel_benchmark`, `inspect_anomaly`, `query_corpus`, `query_metrics_sql` |
+| **Archive, Prior-Art, Ideas & Threads** | `check_idea_prior_art`, `search_archive`, `archive_create_experiment`, `archive_update_experiment`, `archive_record_verdict`, `enqueue_idea`, `list_ideas`, `update_idea_status`, `create_research_thread`, `list_research_threads`, `check_thread_saturation`, `record_journal_entry` |
+| **Preflight, Sweeps, Surrogate & Execution** | `run_zero_cost_probe`, `check_code_zone_and_preflight`, `check_calibration_canary`, `predict_with_surrogate`, `plan_sweep`, `list_sweeps`, `advance_sweep`, `submit_experiment`, `list_runs`, `update_run_summary`, `steer_run`, `plan_wsd_cooldown_fork`, `get_headroom_attribution`, `get_budget_and_pool_status`, `register_cluster_node` |
+| **Autopilot, Skeptic, Drift & RSI** | `run_daemon_tick`, `run_autopilot_cycle`, `run_skeptic_audit`, `submit_skeptic_review`, `request_promotion`, `sync_literature_feed`, `query_literature_feed`, `check_transfer_drift`, `evaluate_operator_metrics`, `auto_ingest_artifacts`, `export_rsi_dataset`, `refresh_telemetry_cache` |
+| **Incidents & Infrastructure** | `log_error_event`, `upsert_incident`, `resolve_incident`, `search_incidents`, `list_compute_connectors`, `list_model_providers` |
+
+### Hands-Off Autopilot, Sweeps, Auto-Ingestion & RSI Dataset Export
+
+```bash
+# Run the full autonomous loop (ideation -> prior-art -> dispatch -> sweep ASHA -> Skeptic promotion)
+uv run reishi autopilot --once --json        # or continuous loop without --once
+
+# Plan & advance ASHA / surrogate-guided hyperparameter sweeps
+uv run reishi sweep plan --experiment-id <EXP_ID> --dim lr:1e-4:3e-3:log --dim wd:0.01:0.2 --arms 6
+uv run reishi sweep list
+uv run reishi sweep advance <SWEEP_ID>
+
+# Auto-ingest existing logs/JSON/JSONL/YAML/TOML/CSV or remote S3 artifacts
+uv run reishi auto-ingest ./logs/ --recursive
+
+# Export trainable positive/negative/DPO/SFT RSI datasets (hard-excludes sealed_audit)
+uv run reishi export-dataset --format zip -o reishi_rsi_dataset.zip
+
+# Verify everything locally (layering DAG, ruff, mypy --strict, pytest)
+uv run reishi check
+```
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for development guidelines and architectural invariants.
 
 ---
 

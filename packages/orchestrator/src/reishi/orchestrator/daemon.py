@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import secrets
 import threading
-from datetime import UTC, datetime
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -13,28 +15,83 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import (
+    ConnectorKind,
+    ExecutionLane,
     ExitClassification,
     ExperimentAxis,
     HardwareValidityFlag,
     RunStatus,
     RunTier,
+    SchedulePhase,
     StorageMode,
     Verdict,
 )
 from reishi.common.flops import PowerLawFrontier
 from reishi.common.paths import resolve_path
 from reishi.connectors.auto_ingest import UniversalAutoIngester
+from reishi.connectors.literature_feed import ExternalLiteratureIngester, LiteratureItem
+from reishi.connectors.model_providers import ModelProviderRouter
+from reishi.orchestrator.anti_goodhart import TransferDriftMonitor
+from reishi.orchestrator.bare_metal import BareMetalRunnerAdapter
 from reishi.orchestrator.budget_and_reaper import (
     BudgetEnforcer,
     detect_deadlocked_runs,
     kill_process_tree,
 )
+from reishi.orchestrator.multi_agent import (
+    MultiAgentOrchestrator,
+    ingest_literature_batch_to_archive,
+)
+from reishi.orchestrator.pool_router import HeterogeneousPoolRouter
+from reishi.orchestrator.promotion import PromotionPipeline
+from reishi.orchestrator.protocol import RunSpec
 from reishi.orchestrator.scoring import evaluate_scaling_decision
+from reishi.orchestrator.sweep_runner import SweepCoordinator
 from reishi.sdk.steering import FileSteeringChannel, SteerActionKind, SteerCommand
+from reishi.storage.archive_repo import ArchiveRepository, FrontierSchedulePhase
 from reishi.storage.artifacts import ArtifactStore, create_artifact_store
 from reishi.storage.database import DatabaseManager, DatabaseRole
-from reishi.storage.models import Experiment, FrontierAnchor, OperatorJournal, Run, WatchdogAlert
+from reishi.storage.models import (
+    AgentReview,
+    ApprovalRequest,
+    Experiment,
+    FrontierAnchor,
+    OperatorJournal,
+    Run,
+    WatchdogAlert,
+)
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
+
+_DEFAULT_LITERATURE_QUERIES: tuple[str, ...] = (
+    "cat:cs.LG AND (pretraining OR optimizer OR scaling laws)",
+)
+_ALLOWED_FRONTIER_PHASES: frozenset[str] = frozenset({"decayed", "stable_trunk", "anneal"})
+
+
+@dataclass(frozen=True)
+class _QueuedRunCandidate:
+    run_id: str
+    experiment_id: str
+    tier: str
+    execution_lane: str
+    schedule_phase: str
+    node_id: str | None
+    max_gpu_hours_cap: float | None
+    preflight_report: dict[str, Any]
+    idempotency_key: str | None
+
+
+@dataclass(frozen=True)
+class _PromotionCandidate:
+    run_id: str
+    experiment_id: str
+    hardware_sku: str
+    schedule_phase: str
+    compared_anchor_id: str | None
+    m_flop: float
+    m_wallclock: float | None
+    m_dollar: float | None
+    wallclock_gpu_hours: float
 
 
 class DaemonTickReport(BaseModel):
@@ -51,6 +108,13 @@ class DaemonTickReport(BaseModel):
     auto_ingested_files: int = Field(default=0, ge=0)
     auto_ingested_runs: list[str] = Field(default_factory=list)
     watchdog_alerts: list[str] = Field(default_factory=list)
+    dispatched_runs: list[str] = Field(default_factory=list)
+    autopilot_cycle: dict[str, Any] | None = None
+    promoted_runs: list[str] = Field(default_factory=list)
+    promotion_requests_created: list[str] = Field(default_factory=list)
+    literature_items_ingested: int = Field(default=0, ge=0)
+    sweeps_advanced: list[str] = Field(default_factory=list)
+    transfer_drift_alerts: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 
 
@@ -96,6 +160,16 @@ class ReishiDaemon:
         artifact_store: ArtifactStore | None = None,
         control_root: Path | None = None,
         kill_local_pids: bool = False,
+        enable_autopilot: bool = False,
+        auto_dispatch_queued_runs: bool = False,
+        auto_promote_winners: bool = False,
+        enable_literature_sync: bool = False,
+        auto_advance_sweeps: bool = False,
+        router: ModelProviderRouter | None = None,
+        runner_adapter: BareMetalRunnerAdapter | None = None,
+        sweep_state_dir: Path | None = None,
+        literature_queries: Sequence[str] | None = None,
+        literature_ingester: ExternalLiteratureIngester | None = None,
     ) -> None:
         self._cfg = cfg
         self._base_dir = base_dir
@@ -120,6 +194,23 @@ class ReishiDaemon:
             else resolve_path(cfg.telemetry_sync.spool_dir, base_dir).parent / "control"
         )
         self._kill_local_pids = kill_local_pids
+        self._enable_autopilot = enable_autopilot
+        self._auto_dispatch_queued_runs_enabled = auto_dispatch_queued_runs
+        self._auto_promote_winners_enabled = auto_promote_winners
+        self._enable_literature_sync = enable_literature_sync
+        self._auto_advance_sweeps_enabled = auto_advance_sweeps
+        self._router = router
+        self._runner_adapter = runner_adapter
+        self._sweep_state_dir = (
+            sweep_state_dir.expanduser().resolve() if sweep_state_dir is not None else None
+        )
+        self._literature_queries: tuple[str, ...] = (
+            tuple(literature_queries)
+            if literature_queries is not None
+            else _DEFAULT_LITERATURE_QUERIES
+        )
+        self._literature_ingester = literature_ingester
+        self._archive = ArchiveRepository(self._db)
         self._stop_event = threading.Event()
         self._pruned_run_ids: set[str] = set()
         self._enforcer = BudgetEnforcer(cfg, self._db)
@@ -411,6 +502,519 @@ class ReishiDaemon:
                 alerts.append(alert.alert_id)
         return snapshot
 
+    def _dispatch_queued_runs(
+        self,
+        ref_now: datetime,
+        dispatched_runs: list[str],
+    ) -> None:
+        with self._db.session() as sess:
+            queued_rows = list(
+                sess.execute(
+                    sa.select(Run)
+                    .where(Run.status == RunStatus.QUEUED.value)
+                    .order_by(Run.created_at.asc(), Run.run_id.asc())
+                ).scalars()
+            )
+            candidates = [
+                _QueuedRunCandidate(
+                    run_id=r.run_id,
+                    experiment_id=r.experiment_id,
+                    tier=r.tier,
+                    execution_lane=r.execution_lane,
+                    schedule_phase=r.schedule_phase,
+                    node_id=r.node_id,
+                    max_gpu_hours_cap=r.max_gpu_hours_cap,
+                    preflight_report=dict(r.preflight_report or {}),
+                    idempotency_key=r.idempotency_key,
+                )
+                for r in queued_rows
+            ]
+
+        if not candidates:
+            return
+
+        pool_router = HeterogeneousPoolRouter(self._cfg, self._db)
+        for info in candidates:
+            if info.node_id is not None:
+                continue
+
+            run_id = info.run_id
+            exp_id = info.experiment_id
+            preflight = info.preflight_report
+
+            try:
+                tier_enum = RunTier(info.tier)
+            except ValueError:
+                continue
+
+            cap_raw = info.max_gpu_hours_cap
+            est_raw = preflight.get("estimated_gpu_hours")
+            if cap_raw is not None and cap_raw > 0.0:
+                est_hrs = float(cap_raw)
+            elif (
+                isinstance(est_raw, (int, float))
+                and not isinstance(est_raw, bool)
+                and est_raw > 0.0
+            ):
+                est_hrs = float(est_raw)
+            else:
+                est_hrs = min(1.0, float(self._cfg.budget.max_single_run_gpu_hours))
+
+            budget_res = self._enforcer.check_launch(
+                requested_gpu_hours=est_hrs,
+                requested_arms=1,
+                now=ref_now,
+            )
+            if not budget_res.allowed:
+                continue
+
+            raw_gpu_count = preflight.get("gpu_count")
+            spec_gpu_count = (
+                int(raw_gpu_count)
+                if isinstance(raw_gpu_count, int)
+                and not isinstance(raw_gpu_count, bool)
+                and raw_gpu_count >= 0
+                else 0
+            )
+            decision = pool_router.select_node(
+                tier_enum,
+                requested_gpus=max(1, spec_gpu_count),
+                estimated_gpu_hours=est_hrs,
+                now=ref_now,
+            )
+            if not decision.assigned or decision.node_id is None:
+                continue
+
+            raw_cmd = preflight.get("launch_command")
+            launch_cmd: list[str] = []
+            if (
+                isinstance(raw_cmd, list)
+                and raw_cmd
+                and all(isinstance(part, str) and bool(part) for part in raw_cmd)
+            ):
+                launch_cmd = [str(part) for part in raw_cmd]
+            is_bare_metal = decision.connector_kind in (
+                ConnectorKind.BARE_METAL.value,
+                "bare_metal_torchrun",
+            )
+
+            if self._runner_adapter is not None and launch_cmd and is_bare_metal:
+                raw_wd = preflight.get("working_dir")
+                if isinstance(raw_wd, str) and raw_wd.strip():
+                    working_dir = Path(raw_wd).expanduser().resolve()
+                elif self._base_dir is not None:
+                    working_dir = self._base_dir.expanduser().resolve()
+                else:
+                    working_dir = Path.cwd()
+
+                raw_env = preflight.get("env")
+                spec_env = (
+                    {str(k): str(v) for k, v in raw_env.items()}
+                    if isinstance(raw_env, dict)
+                    else {}
+                )
+                try:
+                    lane_enum = ExecutionLane(info.execution_lane)
+                except ValueError:
+                    lane_enum = ExecutionLane.EXPLORATORY
+                try:
+                    phase_enum = SchedulePhase(info.schedule_phase)
+                except ValueError:
+                    phase_enum = SchedulePhase.DECAYED
+
+                spec = RunSpec(
+                    run_id=run_id,
+                    experiment_id=exp_id,
+                    command=launch_cmd,
+                    working_dir=working_dir,
+                    tier=tier_enum,
+                    execution_lane=lane_enum,
+                    schedule_phase=phase_enum,
+                    gpu_count=spec_gpu_count,
+                    max_gpu_hours=est_hrs if est_hrs > 0.0 else None,
+                    env=spec_env,
+                    idempotency_key=info.idempotency_key,
+                )
+                handle = self._runner_adapter.submit(spec)
+                with self._db.session() as sess:
+                    run = sess.get(Run, run_id)
+                    if run is None:
+                        continue
+                    run.status = RunStatus.RUNNING.value
+                    run.node_id = decision.node_id
+                    run.started_at = ref_now
+                    run.heartbeat_at = ref_now
+                    run.worker_pgid = handle.pgid
+                    run.allocated_gpu_indices = list(handle.allocated_gpu_indices)
+                    sess.add(
+                        OperatorJournal(
+                            session_id="reishi-daemon",
+                            agent_role="orchestrator",
+                            action_type="run_submitted",
+                            summary=(
+                                f"Dispatched and launched run '{run_id}' on node "
+                                f"'{decision.node_id}' (pid={handle.pid})."
+                            ),
+                            rationale=decision.reason,
+                            related_experiment_ids=[exp_id],
+                            related_run_ids=[run_id],
+                        )
+                    )
+                dispatched_runs.append(run_id)
+            else:
+                with self._db.session() as sess:
+                    run = sess.get(Run, run_id)
+                    if run is None or run.node_id is not None:
+                        continue
+                    run.node_id = decision.node_id
+                    sess.add(
+                        OperatorJournal(
+                            session_id="reishi-daemon",
+                            agent_role="orchestrator",
+                            action_type="run_submitted",
+                            summary=(
+                                f"Routed queued run '{run_id}' to node '{decision.node_id}' "
+                                f"({decision.connector_kind})."
+                            ),
+                            rationale=decision.reason,
+                            related_experiment_ids=[exp_id],
+                            related_run_ids=[run_id],
+                        )
+                    )
+                dispatched_runs.append(run_id)
+
+    def _run_autopilot_cycle(self) -> dict[str, Any]:
+        self._telemetry_reader.refresh()
+        orch = MultiAgentOrchestrator(
+            self._cfg,
+            self._db,
+            self._archive,
+            router=self._router,
+        )
+        result = orch.run_autonomous_cycle(
+            self._telemetry_reader,
+            session_id="reishi-daemon",
+        )
+        return result.model_dump(mode="json")
+
+    def _advance_active_sweeps(self, sweeps_advanced: list[str]) -> None:
+        coordinator = SweepCoordinator(
+            self._cfg,
+            self._db,
+            archive=self._archive,
+            telemetry_reader=self._telemetry_reader,
+            control_root=self._control_root,
+            state_dir=self._sweep_state_dir,
+            base_dir=self._base_dir,
+        )
+        for sweep in coordinator.list_sweeps(status="active"):
+            coordinator.advance_sweep(sweep.sweep_id)
+            sweeps_advanced.append(sweep.sweep_id)
+
+    def _maybe_check_transfer_drift(
+        self,
+        frontier_run_id: str,
+        transfer_drift_alerts: list[str],
+        alerts: list[str],
+    ) -> None:
+        with self._db.session() as sess:
+            rows = list(
+                sess.execute(
+                    sa.select(Run)
+                    .where(
+                        Run.status == RunStatus.COMPLETED.value,
+                        Run.final_uncheatable_bpb.is_not(None),
+                    )
+                    .order_by(Run.ended_at.asc(), Run.created_at.asc())
+                ).scalars()
+            )
+
+        rlvr_pairs = [
+            (float(r.final_uncheatable_bpb), float(r.rlvr_verified_pass_rate))
+            for r in rows
+            if r.final_uncheatable_bpb is not None and r.rlvr_verified_pass_rate is not None
+        ]
+        if len(rlvr_pairs) >= 3:
+            monitor = TransferDriftMonitor(self._db)
+            rep = monitor.evaluate_transfer_drift(
+                [p[0] for p in rlvr_pairs],
+                [p[1] for p in rlvr_pairs],
+                proxy_metric="uncheatable_bpb",
+                downstream_suite="exec_code_math_v1",
+                lower_proxy_means_higher_downstream=True,
+                frontier_run_id=frontier_run_id,
+                persist=True,
+            )
+            if rep.drift_detected and rep.alert_id is not None:
+                transfer_drift_alerts.append(rep.alert_id)
+                alerts.append(rep.alert_id)
+
+    def _create_promotion_approval_request(
+        self,
+        *,
+        run_id: str,
+        experiment_id: str,
+        m_flop: float,
+        wallclock_gpu_hours: float,
+        skeptic_summary: str,
+        reason: str,
+        ref_now: datetime,
+        promotion_requests_created: list[str],
+    ) -> None:
+        with self._db.session() as sess:
+            existing = sess.execute(
+                sa.select(ApprovalRequest).where(
+                    ApprovalRequest.run_id == run_id,
+                    ApprovalRequest.request_kind == "frontier_promotion",
+                    ApprovalRequest.status == "pending",
+                )
+            ).scalars().first()
+            if existing is not None:
+                return
+            req = ApprovalRequest(
+                request_kind="frontier_promotion",
+                experiment_id=experiment_id,
+                run_id=run_id,
+                estimated_gpu_hours=wallclock_gpu_hours,
+                summary=(
+                    f"Frontier promotion request for run '{run_id}' "
+                    f"(M_FLOP={m_flop:.3f}x): {reason}"
+                ),
+                evidence_json={
+                    "run_id": run_id,
+                    "experiment_id": experiment_id,
+                    "m_flop": m_flop,
+                    "skeptic_summary": skeptic_summary,
+                    "reason": reason,
+                    "db_role": self._db.role.value,
+                },
+                status="pending",
+                created_at=ref_now,
+                expires_at=ref_now + timedelta(hours=self._cfg.budget.approval_timeout_hours),
+            )
+            sess.add(req)
+            sess.flush()
+            promotion_requests_created.append(req.approval_id)
+
+    def _auto_promote_winners(
+        self,
+        ref_now: datetime,
+        promoted_runs: list[str],
+        promotion_requests_created: list[str],
+        transfer_drift_alerts: list[str],
+        alerts: list[str],
+    ) -> None:
+        with self._db.session() as sess:
+            candidate_rows = list(
+                sess.execute(
+                    sa.select(Run)
+                    .where(
+                        Run.status == RunStatus.COMPLETED.value,
+                        Run.hardware_validity_flag == HardwareValidityFlag.CLEAN.value,
+                        Run.is_pareto_frontier.is_(False),
+                        Run.m_flop.is_not(None),
+                        Run.m_flop > 1.02,
+                    )
+                    .order_by(Run.created_at.asc(), Run.run_id.asc())
+                ).scalars()
+            )
+            candidates = [
+                _PromotionCandidate(
+                    run_id=r.run_id,
+                    experiment_id=r.experiment_id,
+                    hardware_sku=r.hardware_sku,
+                    schedule_phase=r.schedule_phase,
+                    compared_anchor_id=r.compared_anchor_id,
+                    m_flop=float(r.m_flop) if r.m_flop is not None else 0.0,
+                    m_wallclock=float(r.m_wallclock) if r.m_wallclock is not None else None,
+                    m_dollar=float(r.m_dollar) if r.m_dollar is not None else None,
+                    wallclock_gpu_hours=float(r.wallclock_gpu_hours),
+                )
+                for r in candidate_rows
+            ]
+
+        if not candidates:
+            return
+
+        orch = MultiAgentOrchestrator(
+            self._cfg,
+            self._db,
+            self._archive,
+            router=self._router,
+        )
+        can_promote_directly = self._db.role in (
+            DatabaseRole.ORCHESTRATOR,
+            DatabaseRole.HUMAN_ADMIN,
+        )
+        traj_dir = (
+            resolve_path(self._cfg.artifact_store.local_root, self._base_dir).parent
+            / "trajectories"
+        )
+        pipeline = PromotionPipeline(
+            self._cfg,
+            self._db,
+            self._archive,
+            trajectory_dir=traj_dir if self._cfg.rsi.export_verified_rl_trajectories else None,
+        )
+
+        for info in candidates:
+            run_id = info.run_id
+            exp_id = info.experiment_id
+            m_flop = info.m_flop
+            m_wallclock = (
+                info.m_wallclock
+                if info.m_wallclock is not None and info.m_wallclock > 0.0
+                else m_flop
+            )
+            m_dollar = (
+                info.m_dollar if info.m_dollar is not None and info.m_dollar > 0.0 else None
+            )
+
+            with self._db.session() as sess:
+                latest_review = sess.execute(
+                    sa.select(AgentReview)
+                    .where(
+                        AgentReview.run_id == run_id,
+                        AgentReview.experiment_id == exp_id,
+                        AgentReview.reviewer_role == "skeptic",
+                    )
+                    .order_by(AgentReview.created_at.desc())
+                ).scalars().first()
+
+            skeptic_verdict: str
+            skeptic_summary: str
+            if latest_review is None:
+                audit = orch.run_adversarial_skeptic_audit(
+                    run_id,
+                    telemetry_reader=self._telemetry_reader,
+                )
+                skeptic_verdict = audit.verdict
+                skeptic_summary = audit.summary
+            else:
+                skeptic_verdict = latest_review.verdict
+                skeptic_summary = latest_review.summary
+
+            if skeptic_verdict != "approve_promotion":
+                continue
+
+            raw_phase = info.schedule_phase
+            effective_phase: FrontierSchedulePhase = (
+                raw_phase if raw_phase in _ALLOWED_FRONTIER_PHASES else "decayed"  # type: ignore[assignment]
+            )
+            run_sku = info.hardware_sku
+
+            active_anchor: FrontierAnchor | None = None
+            with self._db.session() as sess:
+                anchors = list(
+                    sess.execute(
+                        sa.select(FrontierAnchor)
+                        .where(
+                            FrontierAnchor.is_active.is_(True),
+                            FrontierAnchor.axis_type == "direct_flops",
+                        )
+                        .order_by(FrontierAnchor.promoted_at.desc())
+                    ).scalars()
+                )
+                valid_anchors = [
+                    a for a in anchors if _extract_power_law_frontier(a.curve_fit_params) is not None
+                ]
+                active_anchor = next(
+                    (
+                        a
+                        for a in valid_anchors
+                        if a.hardware_sku == run_sku and a.schedule_phase == effective_phase
+                    ),
+                    None,
+                )
+                if active_anchor is None:
+                    active_anchor = next(
+                        (a for a in valid_anchors if a.hardware_sku == run_sku),
+                        valid_anchors[0] if valid_anchors else None,
+                    )
+
+            if can_promote_directly and active_anchor is not None:
+                parent_anchor_id = (
+                    info.compared_anchor_id
+                    if info.compared_anchor_id is not None
+                    else active_anchor.anchor_id
+                )
+                outcome = pipeline.promote_candidate(
+                    run_id,
+                    eval_suite_id=active_anchor.eval_suite_id,
+                    axis_type="direct_flops",
+                    curve_fit_params=dict(active_anchor.curve_fit_params),
+                    interpolated_surface=dict(active_anchor.interpolated_surface or {}),
+                    noise_model_params=dict(active_anchor.noise_model_params or {"bpb_stderr": 0.01}),
+                    incremental_m_flop=m_flop,
+                    incremental_m_wallclock=m_wallclock,
+                    incremental_m_dollar=m_dollar,
+                    parent_anchor_id=parent_anchor_id,
+                    hardware_sku=run_sku,
+                    schedule_phase=effective_phase,
+                )
+                if outcome.promoted:
+                    promoted_runs.append(run_id)
+                    if outcome.transfer_drift_check_due:
+                        self._maybe_check_transfer_drift(
+                            run_id,
+                            transfer_drift_alerts,
+                            alerts,
+                        )
+                else:
+                    self._create_promotion_approval_request(
+                        run_id=run_id,
+                        experiment_id=exp_id,
+                        m_flop=m_flop,
+                        wallclock_gpu_hours=info.wallclock_gpu_hours,
+                        skeptic_summary=skeptic_summary,
+                        reason=outcome.reason,
+                        ref_now=ref_now,
+                        promotion_requests_created=promotion_requests_created,
+                    )
+            else:
+                reason = (
+                    f"Role '{self._db.role.value}' requires orchestrator/human promotion approval."
+                    if not can_promote_directly
+                    else "No active FrontierAnchor with valid curve_fit_params found for auto-promotion."
+                )
+                self._create_promotion_approval_request(
+                    run_id=run_id,
+                    experiment_id=exp_id,
+                    m_flop=m_flop,
+                    wallclock_gpu_hours=info.wallclock_gpu_hours,
+                    skeptic_summary=skeptic_summary,
+                    reason=reason,
+                    ref_now=ref_now,
+                    promotion_requests_created=promotion_requests_created,
+                )
+
+    def _sync_literature(self, ref_now: datetime) -> int:
+        _ = ref_now
+        if not self._cfg.rsi.enable_external_literature_feed:
+            return 0
+        if not self._literature_queries:
+            return 0
+
+        def _fetch_and_ingest(ingester: ExternalLiteratureIngester) -> int:
+            items: list[LiteratureItem] = []
+            seen_urls: set[str] = set()
+            for query in self._literature_queries:
+                for item in ingester.fetch_arxiv_feed(query):
+                    if item.external_url not in seen_urls:
+                        seen_urls.add(item.external_url)
+                        items.append(item)
+            if not items:
+                return 0
+            batch = ingester.distill_items(items, use_llm=self._router is not None)
+            summary = ingest_literature_batch_to_archive(self._db, self._archive, batch)
+            return summary.feed_items_stored
+
+        if self._literature_ingester is not None:
+            return _fetch_and_ingest(self._literature_ingester)
+
+        with ExternalLiteratureIngester(router=self._router) as ingester:
+            return _fetch_and_ingest(ingester)
+
     def run_once(
         self,
         *,
@@ -429,6 +1033,13 @@ class ReishiDaemon:
         auto_ingested_files = 0
         auto_ingested_runs: list[str] = []
         alerts: list[str] = []
+        dispatched_runs: list[str] = []
+        autopilot_cycle: dict[str, Any] | None = None
+        promoted_runs: list[str] = []
+        promotion_requests_created: list[str] = []
+        literature_items_ingested = 0
+        sweeps_advanced: list[str] = []
+        transfer_drift_alerts: list[str] = []
         errors: list[str] = []
 
         if self._cfg.auto_ingest.enabled:
@@ -481,6 +1092,42 @@ class ReishiDaemon:
         except Exception as exc:
             errors.append(f"prune_losing_runs: {exc}")
 
+        if self._enable_literature_sync and self._cfg.rsi.enable_external_literature_feed:
+            try:
+                literature_items_ingested = self._sync_literature(ref_now)
+            except Exception as exc:
+                errors.append(f"literature_sync: {exc}")
+
+        if self._enable_autopilot:
+            try:
+                autopilot_cycle = self._run_autopilot_cycle()
+            except Exception as exc:
+                errors.append(f"autopilot_cycle: {exc}")
+
+        if self._auto_advance_sweeps_enabled:
+            try:
+                self._advance_active_sweeps(sweeps_advanced)
+            except Exception as exc:
+                errors.append(f"advance_sweeps: {exc}")
+
+        if self._auto_dispatch_queued_runs_enabled:
+            try:
+                self._dispatch_queued_runs(ref_now, dispatched_runs)
+            except Exception as exc:
+                errors.append(f"dispatch_queued_runs: {exc}")
+
+        if self._auto_promote_winners_enabled:
+            try:
+                self._auto_promote_winners(
+                    ref_now,
+                    promoted_runs,
+                    promotion_requests_created,
+                    transfer_drift_alerts,
+                    alerts,
+                )
+            except Exception as exc:
+                errors.append(f"auto_promote_winners: {exc}")
+
         try:
             budget_status = self._check_budget(ref_now, alerts)
         except Exception as exc:
@@ -496,6 +1143,13 @@ class ReishiDaemon:
             auto_ingested_files=auto_ingested_files,
             auto_ingested_runs=auto_ingested_runs,
             watchdog_alerts=alerts,
+            dispatched_runs=dispatched_runs,
+            autopilot_cycle=autopilot_cycle,
+            promoted_runs=promoted_runs,
+            promotion_requests_created=promotion_requests_created,
+            literature_items_ingested=literature_items_ingested,
+            sweeps_advanced=sweeps_advanced,
+            transfer_drift_alerts=transfer_drift_alerts,
             errors=errors,
         )
 

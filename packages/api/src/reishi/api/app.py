@@ -416,10 +416,14 @@ def _build_health_snapshot(
     *,
     reader_lock: threading.Lock,
     human_admin_enabled: bool,
+    force_refresh: bool = False,
 ) -> HealthResponse:
+    row_count_ttl = 30.0 if cfg.profile.mode == StorageMode.REMOTE else 0.0
     with reader_lock:
-        reader.refresh()
-        table_counts = reader.get_table_row_counts()
+        reader.refresh(force=force_refresh)
+        table_counts = reader.get_table_row_counts(
+            max_age_sec=0.0 if force_refresh else row_count_ttl
+        )
     with db.session() as sess:
         exp_count = int(sess.execute(sa.select(sa.func.count()).select_from(Experiment)).scalar_one())
         run_count = int(sess.execute(sa.select(sa.func.count()).select_from(Run)).scalar_one())
@@ -560,14 +564,25 @@ def create_app(
     # -----------------------------------------------------------------------
 
     @app.get("/api/health", response_model=HealthResponse)
-    def get_health() -> HealthResponse:
+    def get_health(
+        force_refresh: Annotated[bool, Query()] = False,
+    ) -> HealthResponse:
         return _build_health_snapshot(
             cfg,
             db,
             reader,
             reader_lock=reader_lock,
             human_admin_enabled=enable_human_admin,
+            force_refresh=force_refresh,
         )
+
+    @app.post("/api/telemetry/refresh")
+    def force_telemetry_refresh() -> dict[str, Any]:
+        with reader_lock:
+            reader.invalidate()
+            refreshed = reader.refresh(force=True)
+            stats = reader.get_lifecycle_stats()
+        return {"refreshed": refreshed, **stats}
 
     # -----------------------------------------------------------------------
     # 2. Centerpiece View 1: Frontier (BPB vs. FLOPs / Wallclock)
@@ -578,6 +593,7 @@ def create_app(
         eval_suite_id: Annotated[str | None, Query()] = None,
         domain: Annotated[str | None, Query()] = None,
         x_axis: Annotated[XAxisType, Query()] = "direct_flops",
+        force_refresh: Annotated[bool, Query()] = False,
     ) -> FrontierViewResponse:
         explicit_suite = eval_suite_id.strip() if eval_suite_id and eval_suite_id.strip() else None
         explicit_domain = domain.strip() if domain and domain.strip() else None
@@ -619,7 +635,7 @@ def create_app(
 
         # Discover which eval suites actually have BPB points in Parquet telemetry.
         with reader_lock:
-            reader.refresh()
+            reader.refresh(force=force_refresh)
             suites_q = reader.query_metrics_sql(
                 "SELECT eval_suite_id, COUNT(*) AS n "
                 "FROM v_frontier_bpb_vs_flops "
@@ -1964,12 +1980,15 @@ def create_app(
     ) -> RelayTelemetryResponse:
         token = _extract_bearer_token(authorization)
         try:
-            return relay_service.upload_telemetry(
+            resp = relay_service.upload_telemetry(
                 token,
                 run_id,
                 payload.table_name,
                 payload.rows,
             )
+            with reader_lock:
+                reader.invalidate()
+            return resp
         except RelayAuthError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         except RelayNotFoundError as exc:
@@ -2117,7 +2136,8 @@ def create_app(
         )
         if not payload.dry_run:
             with reader_lock:
-                reader.refresh()
+                reader.invalidate()
+                reader.refresh(force=True)
         return _to_ingest_response(report)
 
     @app.post("/api/ingest/scan-path", response_model=AutoIngestResponse)
@@ -2155,7 +2175,8 @@ def create_app(
         )
         if not payload.dry_run and report.files_processed > 0:
             with reader_lock:
-                reader.refresh()
+                reader.invalidate()
+                reader.refresh(force=True)
         return _to_ingest_response(report)
 
     @app.post("/api/ingest/scan-s3", response_model=AutoIngestResponse)
@@ -2169,7 +2190,8 @@ def create_app(
         )
         if not payload.dry_run and (report.files_processed > 0 or report.incidents_created_or_linked > 0):
             with reader_lock:
-                reader.refresh()
+                reader.invalidate()
+                reader.refresh(force=True)
         return _to_ingest_response(report)
 
     @app.get("/api/export/summary", response_model=DatasetExportSummaryResponse)

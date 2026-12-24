@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python-checks:
+    name: Python Checks (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync workspace with all extras
+        run: uv sync --all-packages --all-extras
+
+      - name: Check package layering and cross-OS rules
+        run: uv run --no-sync python tools/check_layering.py
+
+      - name: Lint with Ruff
+        run: uv run --no-sync ruff check .
+
+      - name: Type-check with Mypy
+        run: uv run --no-sync mypy packages tools
+
+      - name: Run full Pytest suite
+        run: uv run --no-sync pytest
+
+  web-checks:
+    name: Web Checks (Ubuntu)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm ci
+
+      - name: Type-check web SPA
+        run: npm run typecheck
+
+      - name: Run web unit tests
+        run: npm test
+
+      - name: Build web production bundle
+        run: npm run build
+
+  cross-os-smoke:
+    name: Cross-OS Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync workspace with dev extra
+        run: uv sync --all-packages --extra dev
+
+      - name: Check package layering and cross-OS rules
+        run: uv run --no-sync python tools/check_layering.py
+
+      - name: Run cross-OS smoke tests
+        run: uv run --no-sync pytest tests/test_layering.py tests/test_common_config.py tests/test_cli.py

@@ -17,6 +17,7 @@ import sqlalchemy as sa
 
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import RunStatus, Verdict
+from reishi.orchestrator.sweep_runner import SweepCoordinator
 from reishi.storage.database import DatabaseManager
 from reishi.storage.incident_repo import IncidentRepository
 from reishi.storage.models import (
@@ -239,6 +240,7 @@ def _trim_to_token_budget(payload: dict[str, Any], max_tokens: int) -> dict[str,
         (["recent_verdicts"], 3),
         (["momentum_and_continuity", "recent_journal_notes"], 3),
         (["active_incidents_and_matches"], 3),
+        (["active_sweeps"], 2),
         (["north_star_frontier", "external_equivalents"], 2),
         (["headroom_attribution", "ranked_opportunities"], 2),
         (["momentum_and_continuity", "active_threads"], 3),
@@ -247,6 +249,7 @@ def _trim_to_token_budget(payload: dict[str, Any], max_tokens: int) -> dict[str,
         (["recent_verdicts"], 0),
         (["momentum_and_continuity", "recent_journal_notes"], 0),
         (["active_incidents_and_matches"], 0),
+        (["active_sweeps"], 0),
         (["north_star_frontier", "external_equivalents"], 0),
         (["momentum_and_continuity", "saturation_warnings"], 0),
         (["headroom_attribution", "ranked_opportunities"], 0),
@@ -282,6 +285,7 @@ def build_research_context(
     eval_suite_id: str | None = None,
     max_tokens: int | None = None,
     disk_probe_path: Path | None = None,
+    base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Assemble the Layer 0 decision-ready JSON research snapshot."""
     now = datetime.now(UTC)
@@ -724,6 +728,24 @@ def build_research_context(
                 }
             )
 
+    active_sweeps: list[dict[str, Any]] = []
+    try:
+        sweep_coord = SweepCoordinator(cfg, read_db, base_dir=base_dir)
+        for sw in sweep_coord.list_sweeps(status="active")[:5]:
+            active_sweeps.append(
+                {
+                    "sweep_id": sw.sweep_id,
+                    "experiment_id": sw.experiment_id,
+                    "title": sw.title,
+                    "status": sw.status,
+                    "n_arms": len(sw.arms),
+                    "best_arm_id": sw.best_arm_id,
+                    "best_loss": sw.best_loss,
+                }
+            )
+    except Exception:
+        active_sweeps = []
+
     payload: dict[str, Any] = {
         "as_of": now.isoformat(),
         "bootstrap_mode": bootstrap_mode,
@@ -732,7 +754,9 @@ def build_research_context(
         "headroom_attribution": headroom_attribution,
         "rsi_velocity": rsi_velocity,
         "active_runs": active_runs_out,
+        "active_sweeps": active_sweeps,
         "cluster_and_budget": cluster_and_budget,
+        "store_lifecycle": telemetry.get_lifecycle_stats(),
         "idea_inbox": idea_inbox,
         "momentum_and_continuity": {
             "active_threads": active_threads,

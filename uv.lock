@@ -1910,6 +1910,7 @@ dependencies = [
     { name = "reishi-connectors" },
     { name = "reishi-corpus" },
     { name = "reishi-eval" },
+    { name = "reishi-orchestrator" },
     { name = "reishi-sdk" },
     { name = "reishi-storage" },
 ]
@@ -1923,6 +1924,7 @@ requires-dist = [
     { name = "reishi-connectors", editable = "packages/connectors" },
     { name = "reishi-corpus", editable = "packages/corpus" },
     { name = "reishi-eval", editable = "packages/eval" },
+    { name = "reishi-orchestrator", editable = "packages/orchestrator" },
     { name = "reishi-sdk", editable = "packages/sdk" },
     { name = "reishi-storage", editable = "packages/storage" },
 ]

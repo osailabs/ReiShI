@@ -751,6 +751,466 @@ def create_mcp_server(
             )
         )
 
+    # ------------------------------------------------------------------
+    # Idea Inbox & Research Threads
+    # ------------------------------------------------------------------
+
+    @server.tool(description="Enqueue a candidate research idea with optional prior-art check.")
+    def enqueue_idea(
+        idempotency_key: str,
+        title: str,
+        description: str,
+        axis: str | None = None,
+        priority: int = 50,
+        source: str = "agent",
+        check_prior_art: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.enqueue_idea(
+                idempotency_key=idempotency_key,
+                title=title,
+                description=description,
+                axis=axis,
+                priority=priority,
+                source=source,
+                check_prior_art=check_prior_art,
+            )
+        )
+
+    @server.tool(description="List queued or processed ideas from the idea inbox.")
+    def list_ideas(
+        status: str | None = None,
+        axis: str | None = None,
+        limit: int = 50,
+    ) -> list[types.TextContent]:
+        return _text_block(svc.list_ideas(status=status, axis=axis, limit=limit))
+
+    @server.tool(description="Update lifecycle status, spawned experiment, or prior-art report on an inbox idea.")
+    def update_idea_status(
+        idempotency_key: str,
+        idea_id: str,
+        status: str,
+        spawned_experiment_id: str | None = None,
+        prior_art_report: dict[str, Any] | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.update_idea_status(
+                idempotency_key=idempotency_key,
+                idea_id=idea_id,
+                status=status,
+                spawned_experiment_id=spawned_experiment_id,
+                prior_art_report=prior_art_report,
+            )
+        )
+
+    @server.tool(description="Create a persistent research thread for tracking multi-run hypotheses.")
+    def create_research_thread(
+        idempotency_key: str,
+        title: str,
+        axis: str,
+        goal_description: str,
+        status: str = "active",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.create_research_thread(
+                idempotency_key=idempotency_key,
+                title=title,
+                axis=axis,
+                goal_description=goal_description,
+                status=status,
+            )
+        )
+
+    @server.tool(description="List persistent research threads filtered by status or axis.")
+    def list_research_threads(
+        status: str | None = None,
+        axis: str | None = None,
+        limit: int = 50,
+    ) -> list[types.TextContent]:
+        return _text_block(svc.list_research_threads(status=status, axis=axis, limit=limit))
+
+    @server.tool(description="Detect diminishing-returns research threads and measure axis exploration entropy.")
+    def check_thread_saturation(
+        zero_gain_threshold: float = 1.02,
+        streak_limit: int = 3,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.check_thread_saturation(
+                zero_gain_threshold=zero_gain_threshold,
+                streak_limit=streak_limit,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Headroom, Budget, Pool, Preflight & Run Lifecycle
+    # ------------------------------------------------------------------
+
+    @server.tool(description="Compute cross-arena headroom attribution across all 6 optimization arenas.")
+    def get_headroom_attribution(run_id: str | None = None) -> list[types.TextContent]:
+        return _text_block(svc.get_headroom_attribution(run_id=run_id))
+
+    @server.tool(description="Inspect budget envelope, cluster node pool summary, and optional tier routing decision.")
+    def get_budget_and_pool_status(
+        requested_gpu_hours: float = 0.0,
+        requested_arms: int = 0,
+        tier: str | None = None,
+        requested_gpus: int = 1,
+        preferred_hardware_sku: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.get_budget_and_pool_status(
+                requested_gpu_hours=requested_gpu_hours,
+                requested_arms=requested_arms,
+                tier=tier,
+                requested_gpus=requested_gpus,
+                preferred_hardware_sku=preferred_hardware_sku,
+            )
+        )
+
+    @server.tool(description="List archived runs ordered newest-first with optional filters.")
+    def list_runs(
+        experiment_id: str | None = None,
+        status: str | None = None,
+        tier: str | None = None,
+        limit: int = 50,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.list_runs(
+                experiment_id=experiment_id,
+                status=status,
+                tier=tier,
+                limit=limit,
+            )
+        )
+
+    @server.tool(description="Update mutable summary, compute accounting, and outcome fields on a run.")
+    def update_run_summary(
+        idempotency_key: str,
+        run_id: str,
+        status: str | None = None,
+        exit_classification: str | None = None,
+        exit_reason: str | None = None,
+        realized_tokens: int | None = None,
+        direct_flops: float | None = None,
+        all_in_flops: float | None = None,
+        wallclock_gpu_hours: float | None = None,
+        final_uncheatable_bpb: float | None = None,
+        final_monorepo_pretrain_log_ppl: float | None = None,
+        final_monorepo_eval_log_ppl: float | None = None,
+        m_flop: float | None = None,
+        m_wallclock: float | None = None,
+        checkpoint_uri: str | None = None,
+        checkpoint_sha256: str | None = None,
+        hardware_validity_flag: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.update_run_summary(
+                idempotency_key=idempotency_key,
+                run_id=run_id,
+                status=status,
+                exit_classification=exit_classification,
+                exit_reason=exit_reason,
+                realized_tokens=realized_tokens,
+                direct_flops=direct_flops,
+                all_in_flops=all_in_flops,
+                wallclock_gpu_hours=wallclock_gpu_hours,
+                final_uncheatable_bpb=final_uncheatable_bpb,
+                final_monorepo_pretrain_log_ppl=final_monorepo_pretrain_log_ppl,
+                final_monorepo_eval_log_ppl=final_monorepo_eval_log_ppl,
+                m_flop=m_flop,
+                m_wallclock=m_wallclock,
+                checkpoint_uri=checkpoint_uri,
+                checkpoint_sha256=checkpoint_sha256,
+                hardware_validity_flag=hardware_validity_flag,
+            )
+        )
+
+    @server.tool(description="Register or update a compute cluster node for heterogeneous pool routing.")
+    def register_cluster_node(
+        idempotency_key: str,
+        node_id: str,
+        connector_kind: str,
+        dispatch_mode: str,
+        hardware_sku: str,
+        total_gpus: int,
+        free_gpus: int | None = None,
+        allowed_tiers: list[str] | None = None,
+        gpu_cost_per_hour_usd: float | None = None,
+        free_disk_gb: float | None = None,
+        health_status: str = "healthy",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.register_cluster_node(
+                idempotency_key=idempotency_key,
+                node_id=node_id,
+                connector_kind=connector_kind,
+                dispatch_mode=dispatch_mode,
+                hardware_sku=hardware_sku,
+                total_gpus=total_gpus,
+                free_gpus=free_gpus,
+                allowed_tiers=allowed_tiers,
+                gpu_cost_per_hour_usd=gpu_cost_per_hour_usd,
+                free_disk_gb=free_disk_gb,
+                health_status=health_status,
+            )
+        )
+
+    @server.tool(description="Check whether an environment fingerprint requires a shared calibration canary.")
+    def check_calibration_canary(
+        fingerprint_hash: str,
+        hardware_sku: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.check_calibration_canary(
+                fingerprint_hash=fingerprint_hash,
+                hardware_sku=hardware_sku,
+            )
+        )
+
+    @server.tool(description="Classify changed paths under Three-Zone governance and return preflight/lane plan.")
+    def check_code_zone_and_preflight(
+        changed_paths: list[str],
+        tier: str | None = None,
+        has_kernel_changes: bool = False,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.check_code_zone_and_preflight(
+                changed_paths=changed_paths,
+                tier=tier,
+                has_kernel_changes=has_kernel_changes,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Surrogate Meta-Model, Sweeps & WSD Forks
+    # ------------------------------------------------------------------
+
+    @server.tool(description="Predict expected M_FLOP, MFU, stability, and Expected Improvement via archive surrogate.")
+    def predict_with_surrogate(
+        axis: str,
+        direct_flops: float,
+        n_active_params: int,
+        config_features: dict[str, float] | None = None,
+        incumbent_best_m_flop: float | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.predict_with_surrogate(
+                axis=axis,
+                direct_flops=direct_flops,
+                n_active_params=n_active_params,
+                config_features=config_features,
+                incumbent_best_m_flop=incumbent_best_m_flop,
+            )
+        )
+
+    @server.tool(description="Plan and persist a budget-capped BO/ASHA hyperparameter sweep.")
+    def plan_sweep(
+        idempotency_key: str,
+        experiment_id: str,
+        dimensions: list[dict[str, Any]],
+        n_arms: int = 6,
+        min_resource: float = 100000.0,
+        max_resource: float = 900000.0,
+        reduction_factor: int = 3,
+        tier: str = "opt_lr_sweep",
+        fingerprint_hash: str | None = None,
+        dataset_snapshot_id: str | None = None,
+        n_active_params: int = 10000000,
+        n_total_params: int | None = None,
+        budget_cap_gpu_hours: float | None = None,
+        use_surrogate: bool = True,
+        enqueue_runs: bool = True,
+        seed: int = 42,
+        title: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.plan_sweep(
+                idempotency_key=idempotency_key,
+                experiment_id=experiment_id,
+                dimensions=dimensions,
+                n_arms=n_arms,
+                min_resource=min_resource,
+                max_resource=max_resource,
+                reduction_factor=reduction_factor,
+                tier=tier,
+                fingerprint_hash=fingerprint_hash,
+                dataset_snapshot_id=dataset_snapshot_id,
+                n_active_params=n_active_params,
+                n_total_params=n_total_params,
+                budget_cap_gpu_hours=budget_cap_gpu_hours,
+                use_surrogate=use_surrogate,
+                enqueue_runs=enqueue_runs,
+                seed=seed,
+                title=title,
+            )
+        )
+
+    @server.tool(description="List persisted BO/ASHA hyperparameter sweeps.")
+    def list_sweeps(status: str | None = None) -> list[types.TextContent]:
+        return _text_block(svc.list_sweeps(status=status))
+
+    @server.tool(description="Advance an active BO/ASHA sweep with observations and optional PRUNE steering.")
+    def advance_sweep(
+        idempotency_key: str,
+        sweep_id: str,
+        observations: dict[str, list[float]] | None = None,
+        issue_prune_commands: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.advance_sweep(
+                idempotency_key=idempotency_key,
+                sweep_id=sweep_id,
+                observations=observations,
+                issue_prune_commands=issue_prune_commands,
+            )
+        )
+
+    @server.tool(description="Plan a WSD cooldown evaluation fork and optionally trigger it over FileSteeringChannel.")
+    def plan_wsd_cooldown_fork(
+        idempotency_key: str,
+        parent_run_id: str,
+        fork_step: int,
+        checkpoint_uri: str,
+        total_trunk_tokens: int,
+        cooldown_frac: float = 0.12,
+        decay_schedule: str = "linear",
+        trigger_steering: bool = False,
+        session_id: str = "mcp-session",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.plan_wsd_cooldown_fork(
+                idempotency_key=idempotency_key,
+                parent_run_id=parent_run_id,
+                fork_step=fork_step,
+                checkpoint_uri=checkpoint_uri,
+                total_trunk_tokens=total_trunk_tokens,
+                cooldown_frac=cooldown_frac,
+                decay_schedule=decay_schedule,
+                trigger_steering=trigger_steering,
+                session_id=session_id,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Autopilot, Daemon, Skeptic, Literature, Drift & Second-Order RSI
+    # ------------------------------------------------------------------
+
+    @server.tool(description="Run a single ReishiDaemon tick under MCP_OPERATOR isolation (promotions create ApprovalRequests).")
+    def run_daemon_tick(
+        idempotency_key: str,
+        enable_autopilot: bool = False,
+        auto_dispatch_queued_runs: bool = False,
+        auto_advance_sweeps: bool = False,
+        auto_promote_winners: bool = False,
+        enable_literature_sync: bool = False,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.run_daemon_tick(
+                idempotency_key=idempotency_key,
+                enable_autopilot=enable_autopilot,
+                auto_dispatch_queued_runs=auto_dispatch_queued_runs,
+                auto_advance_sweeps=auto_advance_sweeps,
+                auto_promote_winners=auto_promote_winners,
+                enable_literature_sync=enable_literature_sync,
+            )
+        )
+
+    @server.tool(description="Execute one autonomous Architect -> Prior-Art Gate -> Archive proposal cycle.")
+    def run_autopilot_cycle(
+        idempotency_key: str,
+        base_git_sha: str = "0" * 40,
+        session_id: str = "mcp-autopilot",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.run_autopilot_cycle(
+                idempotency_key=idempotency_key,
+                base_git_sha=base_git_sha,
+                session_id=session_id,
+            )
+        )
+
+    @server.tool(description="Run the adversarial Skeptic audit checks on a candidate run and persist the review.")
+    def run_skeptic_audit(
+        idempotency_key: str,
+        run_id: str,
+        min_sqnr_db: float = 18.0,
+        use_llm_review: bool = False,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.run_skeptic_audit(
+                idempotency_key=idempotency_key,
+                run_id=run_id,
+                min_sqnr_db=min_sqnr_db,
+                use_llm_review=use_llm_review,
+            )
+        )
+
+    @server.tool(description="Fetch, distill, and persist external arXiv literature into the feed and idea inbox.")
+    def sync_literature_feed(
+        idempotency_key: str,
+        queries: list[str] | None = None,
+        max_results_per_query: int = 10,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.sync_literature_feed(
+                idempotency_key=idempotency_key,
+                queries=queries,
+                max_results_per_query=max_results_per_query,
+            )
+        )
+
+    @server.tool(description="Evaluate Anti-Goodhart proxy-to-downstream transfer drift and optionally persist alerts.")
+    def check_transfer_drift(
+        idempotency_key: str,
+        proxy_values: list[float],
+        downstream_values: list[float],
+        proxy_metric: str = "uncheatable_bpb",
+        downstream_suite: str = "exec_code_math_v1",
+        lower_proxy_means_higher_downstream: bool = True,
+        min_abs_spearman: float = 0.60,
+        frontier_run_id: str | None = None,
+        persist: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.check_transfer_drift(
+                idempotency_key=idempotency_key,
+                proxy_values=proxy_values,
+                downstream_values=downstream_values,
+                proxy_metric=proxy_metric,
+                downstream_suite=downstream_suite,
+                lower_proxy_means_higher_downstream=lower_proxy_means_higher_downstream,
+                min_abs_spearman=min_abs_spearman,
+                frontier_run_id=frontier_run_id,
+                persist=persist,
+            )
+        )
+
+    @server.tool(description="Evaluate second-order RSI operator metrics from archive history.")
+    def evaluate_operator_metrics(
+        idempotency_key: str,
+        operator_version_id: str,
+        created_by_filter: str | None = None,
+        api_cost_usd: float = 0.0,
+        persist: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.evaluate_operator_metrics(
+                idempotency_key=idempotency_key,
+                operator_version_id=operator_version_id,
+                created_by_filter=created_by_filter,
+                api_cost_usd=api_cost_usd,
+                persist=persist,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Telemetry Lifecycle Control
+    # ------------------------------------------------------------------
+
+    @server.tool(description="Invalidate and/or refresh the DuckDB Parquet telemetry cache and report lifecycle stats.")
+    def refresh_telemetry_cache(force: bool = True) -> list[types.TextContent]:
+        return _text_block(svc.refresh_telemetry_cache(force=force))
+
     return server
 
 
