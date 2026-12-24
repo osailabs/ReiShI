@@ -14,8 +14,10 @@ from typing import Any, Literal, cast
 from mcp import types
 from mcp.server.mcpserver import MCPServer
 from reishi.common.config import ReishiConfig
+from reishi.connectors.webhooks import WebhookEventKind, WebhookSeverity
 from reishi.mcp.charts import ChartView, FrontierXAxis
 from reishi.mcp.tools import ReishiMcpService
+from reishi.orchestrator.approvals import ApprovalDecision, ApprovalKind, ApprovalStatus
 from reishi.orchestrator.integrity import FeedbackVerdict
 from reishi.orchestrator.integrity_learner import CustomRuleOperator, CustomRuleTarget
 from reishi.storage.incident_repo import ErrorPhase, IncidentSeverity
@@ -464,6 +466,7 @@ def create_mcp_server(
         diagnosis: str,
         failure_mode_tags: list[str] | None = None,
         failed_scale_regime: str | None = None,
+        force_override: bool = False,
     ) -> list[types.TextContent]:
         return _text_block(
             svc.archive_record_verdict(
@@ -473,6 +476,7 @@ def create_mcp_server(
                 diagnosis=diagnosis,
                 failure_mode_tags=failure_mode_tags,
                 failed_scale_regime=failed_scale_regime,
+                force_override=force_override,
             )
         )
 
@@ -1911,6 +1915,98 @@ def create_mcp_server(
                 when_tier=when_tier,
                 rationale=rationale,
                 created_by=created_by,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Approvals Inbox, Graduation PRs & Push Webhook Notifications
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        description="List pending or historical human/operator approval requests (e.g., frontier promotions, T3 runs, Zone C overrides)."
+    )
+    def list_approval_requests(
+        status: ApprovalStatus | None = "pending",
+        request_kind: ApprovalKind | None = None,
+        limit: int = 50,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.list_approval_requests(
+                status=status,
+                request_kind=request_kind,
+                limit=limit,
+            )
+        )
+
+    @server.tool(
+        description="Approve or reject a pending ApprovalRequest and optionally execute frontier promotion or open a graduation PR."
+    )
+    def decide_approval_request(
+        idempotency_key: str,
+        approval_id: str,
+        decision: ApprovalDecision,
+        note: str = "",
+        decided_by: str = "operator",
+        execute_action: bool = True,
+        open_graduation_pr: bool = False,
+        head_branch: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.decide_approval_request(
+                idempotency_key=idempotency_key,
+                approval_id=approval_id,
+                decision=decision,
+                note=note,
+                decided_by=decided_by,
+                execute_action=execute_action,
+                open_graduation_pr=open_graduation_pr,
+                head_branch=head_branch,
+            )
+        )
+
+    @server.tool(
+        description="Open a structured GitHub graduation pull request for a winning run with its deterministic ReiShI Integrity Auditor verification badge."
+    )
+    def open_graduation_pr(
+        idempotency_key: str,
+        run_id: str,
+        experiment_id_or_code: str | None = None,
+        head_branch: str | None = None,
+        base_branch: str | None = None,
+        draft: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.open_graduation_pr(
+                idempotency_key=idempotency_key,
+                run_id=run_id,
+                experiment_id_or_code=experiment_id_or_code,
+                head_branch=head_branch,
+                base_branch=base_branch,
+                draft=draft,
+            )
+        )
+
+    @server.tool(
+        description="Send a signed push notification webhook event (Generic JSON, Discord embed, or Slack blocks) for automation alerts."
+    )
+    def send_notification_webhook(
+        idempotency_key: str,
+        event_kind: WebhookEventKind,
+        title: str,
+        message: str,
+        severity: WebhookSeverity = "info",
+        metadata: dict[str, Any] | None = None,
+        force: bool = False,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.send_notification_webhook(
+                idempotency_key=idempotency_key,
+                event_kind=event_kind,
+                title=title,
+                message=message,
+                severity=severity,
+                metadata=metadata,
+                force=force,
             )
         )
 

@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bell,
   Database,
   Download,
   RefreshCw,
@@ -29,6 +30,7 @@ interface TopStatusBarProps {
   onOpenDatasetExport: () => void;
   integritySummary?: TopIntegritySummary | null;
   onOpenIntegrity?: () => void;
+  onOpenApprovals?: () => void;
 }
 
 export function TopStatusBar({
@@ -40,7 +42,9 @@ export function TopStatusBar({
   onOpenDatasetExport,
   integritySummary,
   onOpenIntegrity,
+  onOpenApprovals,
 }: TopStatusBarProps) {
+  const pendingApprovalsCount = health?.pending_approvals_count ?? 0;
   const trustScoreRounded =
     integritySummary !== undefined && integritySummary !== null
       ? Math.round(integritySummary.overall_trust_score)
@@ -147,6 +151,35 @@ export function TopStatusBar({
               <span>{trustLabel}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={onOpenApprovals}
+            data-testid="open-approvals-btn"
+            title="Open Human-in-the-Loop Approvals Inbox"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              pendingApprovalsCount > 0
+                ? 'border-amber-500/40 bg-amber-500/[0.12] text-amber-200 hover:border-amber-400/60 hover:bg-amber-500/[0.2]'
+                : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/20 hover:bg-white/[0.07] hover:text-white'
+            }`}
+          >
+            <Bell
+              className={`h-3.5 w-3.5 shrink-0 ${
+                pendingApprovalsCount > 0 ? 'text-amber-300' : 'text-slate-400'
+              }`}
+            />
+            <span>Approvals</span>
+            <span
+              data-testid="pending-approvals-count"
+              className={`inline-flex min-w-[1.25rem] items-center justify-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                pendingApprovalsCount > 0
+                  ? 'bg-amber-400/20 text-amber-100'
+                  : 'bg-white/[0.07] text-slate-400'
+              }`}
+            >
+              {pendingApprovalsCount}
+            </span>
+          </button>
 
           <button
             type="button"

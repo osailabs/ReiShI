@@ -281,6 +281,26 @@ class RSIConfig(_StrictModel):
     export_verified_rl_trajectories: bool = True
     transfer_drift_check_every_n_promotions: int = Field(default=3, ge=1)
     min_real_token_frac_synthetic_flywheel: float = Field(default=0.25, ge=0.0, le=1.0)
+    enable_integrity_promotion_gate: bool = True
+    enable_outcome_integrity_calibration: bool = True
+    enable_surrogate_idea_ranking: bool = True
+    strict_integrity_verdict_gate: bool = False
+
+
+class NotificationsConfig(_StrictModel):
+    """Push webhook notifications (Generic JSON, Discord, or Slack)."""
+
+    enabled: bool = False
+    webhook_url: str = ""
+    webhook_url_env: str = "REISHI_WEBHOOK_URL"
+    webhook_secret_env: str = "REISHI_WEBHOOK_SECRET"
+    webhook_format: Literal["auto", "generic", "discord", "slack"] = "auto"
+    notify_on_frontier_promotion: bool = True
+    notify_on_critical_integrity: bool = True
+    notify_on_approval_requested: bool = True
+    notify_on_run_failure: bool = True
+    notify_on_graduation_pr: bool = True
+    timeout_sec: float = Field(default=8.0, gt=0.0, le=60.0)
 
 
 class ScalingConfig(_StrictModel):
@@ -354,6 +374,7 @@ class ReishiConfig(_StrictModel):
     eval: EvalConfig = Field(default_factory=EvalConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     auto_ingest: AutoIngestConfig = Field(default_factory=AutoIngestConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
 
     def resolve_env_secret(self, env_var_name: str | None) -> str | None:
         """Read a secret strictly from `os.environ`; returns None if unset or empty."""

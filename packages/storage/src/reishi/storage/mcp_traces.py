@@ -84,6 +84,7 @@ _OBSERVE_TOOLS: frozenset[str] = frozenset(
         "audit_archive_integrity",
         "audit_run_integrity",
         "audit_experiment_integrity",
+        "list_approval_requests",
     }
 )
 _ARCHIVE_TOOLS: frozenset[str] = frozenset(
@@ -150,6 +151,9 @@ _AUTOPILOT_TOOLS: frozenset[str] = frozenset(
         "evaluate_operator_metrics",
         "record_integrity_feedback",
         "teach_integrity_rule",
+        "decide_approval_request",
+        "open_graduation_pr",
+        "send_notification_webhook",
     }
 )
 

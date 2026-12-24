@@ -43,6 +43,10 @@ from reishi.api.relay import (
 from reishi.api.schemas import (
     ActiveAnchorItem,
     AnomalyForensicsResponse,
+    ApprovalDecisionRequest,
+    ApprovalDecisionResponse,
+    ApprovalListResponse,
+    ApprovalRequestItem,
     AuthStatusResponse,
     AutoIngestFileResultItem,
     AutoIngestResponse,
@@ -84,6 +88,8 @@ from reishi.api.schemas import (
     FrontierSeriesItem,
     FrontierViewResponse,
     GatewayStatusResponse,
+    GraduationPrRequest,
+    GraduationPrResponse,
     HeadroomOverviewResponse,
     HealthResponse,
     IdeaCreateRequest,
@@ -122,6 +128,7 @@ from reishi.api.schemas import (
     NotebookExecuteResult,
     NotebookItem,
     NotebookListResponse,
+    NotificationStatusResponse,
     PriorArtCheckRequest,
     ProvidersResponse,
     ProviderStatusItem,
@@ -151,6 +158,8 @@ from reishi.api.schemas import (
     SealedEvalListResponse,
     TransferDriftCheckItem,
     WaterfallItem,
+    WebhookDeliveryResponse,
+    WebhookTestRequest,
     XAxisType,
 )
 from reishi.common.auth import (
@@ -173,14 +182,17 @@ from reishi.connectors.auto_ingest import (
     UniversalAutoIngester,
 )
 from reishi.connectors.colab_cli import ColabCliError, ColabCliManager
+from reishi.connectors.github_connector import GitHubConnector
 from reishi.connectors.lightning_cli import LightningCliError, LightningCliManager
 from reishi.connectors.ssh_host import RemoteSshHostError, RemoteSshHostManager
+from reishi.connectors.webhooks import WebhookNotifier
 from reishi.corpus.dataset_export import (
     DatasetExportOptions,
     ExportFormat,
     RsiDatasetExporter,
 )
 from reishi.corpus.forensics import BadBatchForensicsIndex
+from reishi.orchestrator.approvals import ApprovalKind, ApprovalService, ApprovalStatus
 from reishi.orchestrator.integrity import IntegrityAuditor
 from reishi.orchestrator.integrity_learner import CustomIntegrityRule
 from reishi.storage.archive_repo import (
@@ -197,6 +209,7 @@ from reishi.storage.incident_repo import (
     IncidentUpsert,
 )
 from reishi.storage.models import (
+    ApprovalRequest,
     CapabilityThreshold,
     ClusterNode,
     EvalSuite,
@@ -496,6 +509,13 @@ def _build_health_snapshot(
         run_count = int(sess.execute(sa.select(sa.func.count()).select_from(Run)).scalar_one())
         inc_count = int(sess.execute(sa.select(sa.func.count()).select_from(Incident)).scalar_one())
         nb_count = int(sess.execute(sa.select(sa.func.count()).select_from(Notebook)).scalar_one())
+        pending_approvals_count = int(
+            sess.execute(
+                sa.select(sa.func.count())
+                .select_from(ApprovalRequest)
+                .where(ApprovalRequest.status == "pending")
+            ).scalar_one()
+        )
 
     return HealthResponse(
         status="ok",
@@ -508,6 +528,7 @@ def _build_health_snapshot(
         run_count=run_count,
         incident_count=inc_count,
         notebook_count=nb_count,
+        pending_approvals_count=pending_approvals_count,
         as_of=_utc_now_iso(),
     )
 
@@ -557,6 +578,8 @@ def create_app(
     colab_manager: ColabCliManager | None = None,
     ssh_host_manager: RemoteSshHostManager | None = None,
     lightning_manager: LightningCliManager | None = None,
+    webhook_notifier: WebhookNotifier | None = None,
+    github_connector: GitHubConnector | None = None,
     enable_response_cache: bool = True,
     response_cache_ttl_sec: float = 15.0,
 ) -> FastAPI:
@@ -658,6 +681,22 @@ def create_app(
         base_dir=base_dir,
         artifact_store=artifact_store,
     )
+    owns_webhook_notifier = webhook_notifier is None
+    notifier = (
+        webhook_notifier
+        if webhook_notifier is not None
+        else WebhookNotifier(cfg, base_dir=base_dir)
+    )
+    approval_service = ApprovalService(
+        cfg,
+        db,
+        archive=archive_repo,
+        telemetry_reader=reader,
+        integrity_auditor=integrity_auditor,
+        webhook_notifier=notifier,
+        github_connector=github_connector,
+        base_dir=base_dir,
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -670,6 +709,8 @@ def create_app(
                 sa.event.remove(
                     db.engine, "after_cursor_execute", _invalidate_cache_on_db_write
                 )
+            if owns_webhook_notifier:
+                notifier.close()
             integrity_auditor.close()
             with reader_lock:
                 reader.close()
@@ -693,6 +734,8 @@ def create_app(
     app.state.ssh_host_manager = ssh_mgr
     app.state.lightning_manager = lightning_mgr
     app.state.integrity_auditor = integrity_auditor
+    app.state.webhook_notifier = notifier
+    app.state.approval_service = approval_service
     app.state.response_cache = api_cache
 
     if cache_active:
@@ -3216,6 +3259,100 @@ def create_app(
                 model.model_dump(mode="json")
             ),
         )
+
+    # -----------------------------------------------------------------------
+    # 18. Approvals Inbox, Graduation PRs & Push Webhook Notifications
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/approvals", response_model=ApprovalListResponse)
+    def list_approvals(
+        status_filter: Annotated[ApprovalStatus | None, Query(alias="status")] = None,
+        request_kind: Annotated[ApprovalKind | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    ) -> ApprovalListResponse:
+        pending_count, items = approval_service.list_approvals(
+            status=status_filter,
+            request_kind=request_kind,
+            limit=limit,
+        )
+        return ApprovalListResponse(
+            pending_count=pending_count,
+            approvals=[
+                ApprovalRequestItem.model_validate(item.model_dump(mode="json"))
+                for item in items
+            ],
+        )
+
+    @app.post(
+        "/api/approvals/{approval_id}/decide",
+        response_model=ApprovalDecisionResponse,
+    )
+    def decide_approval(
+        approval_id: str,
+        payload: ApprovalDecisionRequest,
+    ) -> ApprovalDecisionResponse:
+        with reader_lock:
+            reader.refresh()
+            try:
+                outcome = approval_service.decide_approval(
+                    approval_id,
+                    payload.decision,
+                    decided_by=payload.decided_by,
+                    note=payload.note,
+                    execute_action=payload.execute_action,
+                    open_graduation_pr=payload.open_graduation_pr,
+                    head_branch=payload.head_branch,
+                )
+            except LookupError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=str(exc),
+                ) from exc
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=str(exc),
+                ) from exc
+        return ApprovalDecisionResponse.model_validate(outcome.model_dump(mode="json"))
+
+    @app.get("/api/notifications/status", response_model=NotificationStatusResponse)
+    def get_notification_status() -> NotificationStatusResponse:
+        return NotificationStatusResponse.model_validate(notifier.status())
+
+    @app.post("/api/notifications/test", response_model=WebhookDeliveryResponse)
+    def send_test_notification(
+        payload: WebhookTestRequest | None = None,
+    ) -> WebhookDeliveryResponse:
+        opts = payload if payload is not None else WebhookTestRequest()
+        result = notifier.send_event(
+            "test",
+            title=opts.title,
+            message=opts.message,
+            severity="info",
+            force=True,
+        )
+        return WebhookDeliveryResponse.model_validate(result.model_dump(mode="json"))
+
+    @app.post("/api/graduation-pr", response_model=GraduationPrResponse)
+    def open_graduation_pr(
+        payload: GraduationPrRequest,
+    ) -> GraduationPrResponse:
+        with reader_lock:
+            reader.refresh()
+            try:
+                outcome = approval_service.open_graduation_pr_for_run(
+                    run_id=payload.run_id,
+                    experiment_id_or_code=payload.experiment_id_or_code,
+                    head_branch=payload.head_branch,
+                    base_branch=payload.base_branch,
+                    draft=payload.draft,
+                )
+            except LookupError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=str(exc),
+                ) from exc
+        return GraduationPrResponse.model_validate(outcome.model_dump(mode="json"))
 
     # -----------------------------------------------------------------------
     # Optional SPA Static Fallback (registered AFTER all /api/* routes)

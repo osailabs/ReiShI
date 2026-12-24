@@ -9,6 +9,15 @@ from reishi.orchestrator.anti_goodhart import (
     compute_pearson_correlation,
     compute_spearman_correlation,
 )
+from reishi.orchestrator.approvals import (
+    ApprovalDecision,
+    ApprovalDecisionOutcome,
+    ApprovalKind,
+    ApprovalRequestView,
+    ApprovalService,
+    ApprovalStatus,
+    GraduationPrOutcome,
+)
 from reishi.orchestrator.bare_metal import BareMetalRunnerAdapter
 from reishi.orchestrator.budget_and_reaper import (
     BudgetCheckResult,
@@ -159,6 +168,12 @@ __all__ = [
     "INTEGRITY_MODEL_SCHEMA_VERSION",
     "AdaptiveIntegrityStore",
     "AgentRoleName",
+    "ApprovalDecision",
+    "ApprovalDecisionOutcome",
+    "ApprovalKind",
+    "ApprovalRequestView",
+    "ApprovalService",
+    "ApprovalStatus",
     "ArchiveDecisionPoint",
     "ArchiveIntegrityReport",
     "ArchiveSurrogatePrior",
@@ -187,6 +202,7 @@ __all__ = [
     "ExplorationExploitationReport",
     "FeedbackRecord",
     "FeedbackVerdict",
+    "GraduationPrOutcome",
     "HeadroomReport",
     "HeterogeneousPoolRouter",
     "IntegrityAuditor",

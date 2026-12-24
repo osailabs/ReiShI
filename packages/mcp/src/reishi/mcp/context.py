@@ -17,10 +17,13 @@ import sqlalchemy as sa
 
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import RunStatus, Verdict
+from reishi.orchestrator.integrity import IntegrityAuditor
+from reishi.orchestrator.surrogate import compute_thread_saturation
 from reishi.orchestrator.sweep_runner import SweepCoordinator
 from reishi.storage.database import DatabaseManager
 from reishi.storage.incident_repo import IncidentRepository
 from reishi.storage.models import (
+    ApprovalRequest,
     BudgetPolicy,
     CapabilityThreshold,
     ClusterNode,
@@ -243,6 +246,11 @@ def _trim_to_token_budget(payload: dict[str, Any], max_tokens: int) -> dict[str,
         (["active_sweeps"], 2),
         (["north_star_frontier", "external_equivalents"], 2),
         (["headroom_attribution", "ranked_opportunities"], 2),
+        (["integrity_guard", "active_custom_rules"], 5),
+        (["integrity_guard", "top_unresolved_findings"], 3),
+        (["integrity_guard", "operator_reliability"], 3),
+        (["pending_approvals", "items"], 3),
+        (["thread_saturation", "saturated_threads"], 3),
         (["momentum_and_continuity", "active_threads"], 3),
         (["active_runs"], 3),
         (["idea_inbox"], 0),
@@ -253,6 +261,11 @@ def _trim_to_token_budget(payload: dict[str, Any], max_tokens: int) -> dict[str,
         (["north_star_frontier", "external_equivalents"], 0),
         (["momentum_and_continuity", "saturation_warnings"], 0),
         (["headroom_attribution", "ranked_opportunities"], 0),
+        (["integrity_guard", "operator_reliability"], 0),
+        (["integrity_guard", "active_custom_rules"], 0),
+        (["integrity_guard", "top_unresolved_findings"], 0),
+        (["pending_approvals", "items"], 0),
+        (["thread_saturation", "saturated_threads"], 0),
     ]
 
     trimmed = False
@@ -580,6 +593,38 @@ def build_research_context(
             ).scalars()
         )
 
+        # Pending approval requests
+        pending_count = int(
+            session.execute(
+                sa.select(sa.func.count())
+                .select_from(ApprovalRequest)
+                .where(ApprovalRequest.status == "pending")
+            ).scalar_one()
+        )
+        pending_rows = list(
+            session.execute(
+                sa.select(ApprovalRequest)
+                .where(ApprovalRequest.status == "pending")
+                .order_by(ApprovalRequest.created_at.desc())
+                .limit(5)
+            ).scalars()
+        )
+        pending_approvals: dict[str, Any] = {
+            "pending_count": pending_count,
+            "items": [
+                {
+                    "approval_id": a.approval_id,
+                    "request_kind": a.request_kind,
+                    "run_id": a.run_id,
+                    "experiment_id": a.experiment_id,
+                    "summary": a.summary,
+                    "integrity_blocked": bool((a.evidence_json or {}).get("integrity_blocked")),
+                    "created_at": a.created_at.isoformat(),
+                }
+                for a in pending_rows
+            ],
+        }
+
     # Telemetry queries outside ORM session
     mono_q = telemetry.query_metrics_sql(
         "SELECT run_id, step, pretrain_log_ppl, eval_log_ppl, generalization_gap_log_ppl, "
@@ -746,6 +791,90 @@ def build_research_context(
     except Exception:
         active_sweeps = []
 
+    integrity_guard: dict[str, Any] | None = None
+    try:
+        auditor = IntegrityAuditor(
+            read_db,
+            telemetry_reader=telemetry,
+            cfg=cfg,
+            base_dir=base_dir,
+        )
+        try:
+            report = auditor.audit_archive(
+                include_info=False,
+                persist_alerts=False,
+                learn=False,
+                log_events=False,
+                limit_findings=10,
+            )
+            integrity_guard = {
+                "overall_trust_score": report.overall_trust_score,
+                "critical_count": report.critical_count,
+                "warning_count": report.warning_count,
+                "strict_verdict_gate": bool(cfg.rsi.strict_integrity_verdict_gate),
+                "active_custom_rules": [
+                    {
+                        "rule_id": r.rule_id,
+                        "target": r.target,
+                        "field_name": r.field_name,
+                        "operator": r.operator,
+                        "threshold_value": r.threshold_value,
+                        "severity": r.severity,
+                        "when_axis": r.when_axis,
+                    }
+                    for r in report.learned_model.custom_rules
+                    if r.enabled
+                ][:12],
+                "top_unresolved_findings": [
+                    {
+                        "finding_id": f.finding_id,
+                        "rule_id": f.rule_id,
+                        "severity": f.severity,
+                        "entity_type": f.entity_type,
+                        "entity_id": f.entity_id,
+                        "short_code": f.short_code,
+                        "title": f.title,
+                    }
+                    for f in report.findings[:5]
+                ],
+                "operator_reliability": [
+                    {
+                        "actor": op.actor,
+                        "mean_trust_score": op.mean_trust_score,
+                        "critical_findings": op.critical_findings,
+                        "warning_findings": op.warning_findings,
+                    }
+                    for op in report.operator_reliability[:5]
+                ],
+            }
+        finally:
+            auditor.close()
+    except Exception:
+        integrity_guard = None
+
+    thread_saturation: dict[str, Any] | None = None
+    try:
+        sat_report = compute_thread_saturation(read_db)
+        thread_saturation = {
+            "exploration_ratio": round(sat_report.exploration_ratio, 4),
+            "axis_entropy_bits": round(sat_report.axis_entropy_bits, 4),
+            "saturated_threads": [
+                {
+                    "thread_id": st.thread_id,
+                    "title": st.title,
+                    "axis": st.axis,
+                    "saturation_score": round(st.saturation_score, 4),
+                    "consecutive_zero_gain_runs": st.consecutive_zero_gain_runs,
+                    "reason": st.reason,
+                }
+                for st in sat_report.saturated_threads
+                if st.should_pivot
+            ],
+            "recommended_pivot_axes": list(sat_report.recommended_pivot_axes),
+        }
+    except Exception:
+        thread_saturation = None
+
     payload: dict[str, Any] = {
         "as_of": now.isoformat(),
         "bootstrap_mode": bootstrap_mode,
@@ -765,6 +894,9 @@ def build_research_context(
         },
         "recent_verdicts": recent_verdicts,
         "active_incidents_and_matches": active_incidents_and_matches,
+        "integrity_guard": integrity_guard,
+        "pending_approvals": pending_approvals,
+        "thread_saturation": thread_saturation,
     }
     return _trim_to_token_budget(payload, eff_max_tokens)
 

@@ -12,6 +12,7 @@ import {
 import { ACTIVE_TAB_STORAGE_KEY, syncFetchIdentity } from './api/cache';
 import { reishiApi } from './api/client';
 import type { HealthResponse, IntegrityReportResponse } from './api/types';
+import { ApprovalsDrawer } from './components/ApprovalsDrawer';
 import { AutoIngestModal } from './components/AutoIngestModal';
 import { DatasetExportModal } from './components/DatasetExportModal';
 import { ErrorBanner } from './components/ErrorBanner';
@@ -83,6 +84,7 @@ export function App() {
     reishiApi.peekCache<IntegrityReportResponse>('/api/integrity/report'),
   );
   const [refreshToken, setRefreshToken] = useState(0);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [autoIngestOpen, setAutoIngestOpen] = useState(false);
   const [datasetExportOpen, setDatasetExportOpen] = useState(false);
 
@@ -99,13 +101,13 @@ export function App() {
     setIntegritySummary(res);
   }, []);
 
-  const fetchHealth = useCallback(async () => {
-    if (reishiApi.peekCache<HealthResponse>('/api/health') === null) {
+  const fetchHealth = useCallback(async (opts?: { fresh?: boolean }) => {
+    if (!opts?.fresh && reishiApi.peekCache<HealthResponse>('/api/health') === null) {
       setHealthLoading(true);
     }
     setHealthError(null);
     try {
-      const res = await reishiApi.getHealth();
+      const res = await reishiApi.getHealth({ fresh: opts?.fresh });
       setHealth(res);
       setConnected(res.status === 'ok');
     } catch (err) {
@@ -129,6 +131,12 @@ export function App() {
     setRefreshToken((prev) => prev + 1);
   }, [fetchHealth, fetchIntegritySummary]);
 
+  const handleApprovalDecisionComplete = useCallback(() => {
+    void fetchHealth({ fresh: true });
+    void fetchIntegritySummary();
+    setRefreshToken((prev) => prev + 1);
+  }, [fetchHealth, fetchIntegritySummary]);
+
   return (
     <div className="min-h-screen telemetry-grid-bg text-slate-100">
       <TopStatusBar
@@ -140,6 +148,7 @@ export function App() {
         onOpenDatasetExport={() => setDatasetExportOpen(true)}
         integritySummary={integritySummary}
         onOpenIntegrity={() => setActiveTab('integrity')}
+        onOpenApprovals={() => setApprovalsOpen(true)}
       />
 
       {/* Sleek Editorial Navigation Strip */}
@@ -194,6 +203,11 @@ export function App() {
         {activeTab === 'audit' && <AuditInfraView refreshToken={refreshToken} />}
       </main>
 
+      <ApprovalsDrawer
+        open={approvalsOpen}
+        onClose={() => setApprovalsOpen(false)}
+        onDecisionComplete={handleApprovalDecisionComplete}
+      />
       <AutoIngestModal
         open={autoIngestOpen}
         onClose={() => setAutoIngestOpen(false)}

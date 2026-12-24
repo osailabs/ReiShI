@@ -14,6 +14,9 @@ import {
 } from './cache';
 import type {
   AnomalyForensicsResponse,
+  ApprovalDecisionRequest,
+  ApprovalDecisionResponse,
+  ApprovalListResponse,
   AuthStatusResponse,
   AutoIngestResponse,
   AutoIngestScanPathRequest,
@@ -44,6 +47,8 @@ import type {
   ExperimentsResponse,
   FrontierViewResponse,
   FrontierXAxis,
+  GraduationPrRequest,
+  GraduationPrResponse,
   HeadroomOverviewResponse,
   HealthResponse,
   IdeaInboxResponse,
@@ -67,6 +72,7 @@ import type {
   NotebookGatewayStatus,
   NotebookItem,
   NotebooksResponse,
+  NotificationStatusResponse,
   PriorArtCheckRequest,
   PriorArtCheckResponse,
   ProvidersResponse,
@@ -91,6 +97,8 @@ import type {
   SwitchLightningMachineRequest,
   TeachIntegrityRuleRequest,
   TeachIntegrityRuleResponse,
+  WebhookDeliveryResponse,
+  WebhookTestRequest,
 } from './types';
 
 export class ApiError extends Error {
@@ -696,4 +704,44 @@ export const reishiApi = {
         method: 'DELETE',
       },
     ),
+
+  getApprovals: (
+    params: { status?: string; requestKind?: string; limit?: number; fresh?: boolean } = {},
+  ) =>
+    requestJson<ApprovalListResponse>(
+      `/api/approvals${buildQuery({
+        status: params.status,
+        request_kind: params.requestKind,
+        limit: params.limit,
+      })}`,
+      {},
+      undefined,
+      { bypassCache: params.fresh },
+    ),
+
+  decideApproval: (approvalId: string, body: ApprovalDecisionRequest) =>
+    requestJson<ApprovalDecisionResponse>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/decide`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  getNotificationStatus: (opts?: { fresh?: boolean }) =>
+    requestJson<NotificationStatusResponse>('/api/notifications/status', {}, undefined, {
+      bypassCache: opts?.fresh,
+    }),
+
+  testNotificationWebhook: (body: WebhookTestRequest = {}) =>
+    requestJson<WebhookDeliveryResponse>('/api/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  openGraduationPr: (body: GraduationPrRequest) =>
+    requestJson<GraduationPrResponse>('/api/graduation-pr', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };

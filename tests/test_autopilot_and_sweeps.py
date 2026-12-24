@@ -1083,7 +1083,7 @@ def test_reishi_daemon_transfer_drift_alert_on_due_promotion(tmp_path: Path) -> 
         archive.update_run(
             win_run_id,
             RunSummaryUpdate(
-                final_uncheatable_bpb=0.50,
+                final_uncheatable_bpb=0.4447,
                 rlvr_verified_pass_rate=0.25,
                 ended_at=now + timedelta(seconds=10),
             ),

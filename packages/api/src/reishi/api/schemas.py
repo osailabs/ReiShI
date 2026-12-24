@@ -30,6 +30,7 @@ class HealthResponse(_ApiModel):
     run_count: int
     incident_count: int
     notebook_count: int
+    pending_approvals_count: int = 0
     as_of: str
 
 
@@ -1402,3 +1403,97 @@ class CustomIntegrityRuleDeleteResponse(_ApiModel):
     rule_id: str
     deleted: bool
     learned_model: LearnedProjectModelResponse
+
+
+# ---------------------------------------------------------------------------
+# Approvals Inbox, Graduation PRs & Push Webhook Notifications
+# ---------------------------------------------------------------------------
+
+
+class ApprovalRequestItem(_ApiModel):
+    approval_id: str
+    request_kind: str
+    experiment_id: str | None = None
+    experiment_short_code: str | None = None
+    run_id: str | None = None
+    estimated_gpu_hours: float | None = None
+    summary: str
+    evidence_json: dict[str, Any] = Field(default_factory=dict)
+    integrity_blocked: bool = False
+    status: str
+    decided_by: str | None = None
+    decision_note: str | None = None
+    created_at: str
+    expires_at: str | None = None
+
+
+class ApprovalListResponse(_ApiModel):
+    pending_count: int
+    approvals: list[ApprovalRequestItem]
+
+
+class ApprovalDecisionRequest(_ApiModel):
+    decision: Literal["approved", "rejected"]
+    decided_by: str = "human"
+    note: str = ""
+    execute_action: bool = True
+    open_graduation_pr: bool = False
+    head_branch: str | None = None
+
+
+class GraduationPrResponse(_ApiModel):
+    opened: bool
+    repo: str | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+    head_branch: str | None = None
+    base_branch: str | None = None
+    integrity_trust_status: str | None = None
+    integrity_trust_score: float | None = None
+    error: str | None = None
+
+
+class ApprovalDecisionResponse(_ApiModel):
+    approval: ApprovalRequestItem
+    action_executed: bool = False
+    promoted_anchor_id: str | None = None
+    promotion_reason: str | None = None
+    graduation_pr: GraduationPrResponse | None = None
+    webhook_delivered: bool = False
+
+
+class NotificationStatusResponse(_ApiModel):
+    enabled: bool
+    configured: bool
+    endpoint_masked: str | None = None
+    webhook_format: str
+    resolved_format: str
+    signing_configured: bool
+    webhook_url_env: str
+    events: dict[str, bool]
+    github_auto_open_graduation_prs: bool
+    github_target_recipe_repo: str
+
+
+class WebhookTestRequest(_ApiModel):
+    title: str = "ReiShI Webhook Test"
+    message: str = "Test notification from ReiShI dashboard."
+
+
+class WebhookDeliveryResponse(_ApiModel):
+    event_kind: str
+    delivered: bool
+    skipped_reason: str | None = None
+    status_code: int | None = None
+    format_used: str = "generic"
+    endpoint_masked: str | None = None
+    error: str | None = None
+    sent_at: str
+
+
+class GraduationPrRequest(_ApiModel):
+    run_id: str
+    experiment_id_or_code: str | None = None
+    head_branch: str | None = None
+    base_branch: str | None = None
+    draft: bool = True

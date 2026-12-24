@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Bell,
+  CheckCircle2,
   Cloud,
   Cpu,
   ExternalLink,
   Eye,
   EyeOff,
+  GitPullRequest,
   HardDrive,
   KeyRound,
   Lock,
   RefreshCw,
+  Send,
   Server,
   ShieldCheck,
   Terminal,
@@ -21,12 +25,14 @@ import type {
   ConnectorsResponse,
   DivergenceAlertItem,
   LightningAuthStatus,
+  NotificationStatusResponse,
   ProvidersResponse,
   RelayBootstrapResponse,
   RemoteHostListResponse,
   RemoteHostProbeResponse,
   SealedEvalItem,
   TenstorrentDeviceTelemetryItem,
+  WebhookDeliveryResponse,
 } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -35,6 +41,23 @@ import { formatBpb, formatTimestamp } from '../utils/format';
 
 interface AuditInfraViewProps {
   refreshToken: number;
+}
+
+const CANONICAL_NOTIFICATION_EVENTS = [
+  'frontier_promotion',
+  'critical_integrity',
+  'approval_requested',
+  'run_failure',
+  'graduation_pr',
+] as const;
+
+function formatWebhookFormatLabel(fmt: string | null | undefined): string {
+  const normalized = (fmt ?? '').trim().toLowerCase();
+  if (normalized === 'discord') return 'Discord';
+  if (normalized === 'slack') return 'Slack';
+  if (normalized === 'generic') return 'Generic';
+  if (!normalized) return 'Generic';
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
 }
 
 function formatGbValue(value: number): string {
@@ -100,6 +123,12 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   const [remoteHostsData, setRemoteHostsData] = useState<RemoteHostListResponse | null>(() =>
     reishiApi.peekCache<RemoteHostListResponse>('/api/remote-hosts'),
   );
+  const [notificationStatus, setNotificationStatus] = useState<NotificationStatusResponse | null>(
+    () => reishiApi.peekCache<NotificationStatusResponse>('/api/notifications/status'),
+  );
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [webhookTestResult, setWebhookTestResult] = useState<WebhookDeliveryResponse | null>(null);
+  const [webhookTestError, setWebhookTestError] = useState<string | null>(null);
   const [probingHostId, setProbingHostId] = useState<string | null>(null);
   const [probeResults, setProbeResults] = useState<Record<string, RemoteHostProbeResponse>>({});
   const [probeErrors, setProbeErrors] = useState<Record<string, string>>({});
@@ -155,13 +184,22 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
     }
     setInfraError(null);
     try {
-      const [connRes, provRes, authRes, colabRes, lightningRes, remoteHostsRes] = await Promise.all([
+      const [
+        connRes,
+        provRes,
+        authRes,
+        colabRes,
+        lightningRes,
+        remoteHostsRes,
+        notifRes,
+      ] = await Promise.all([
         reishiApi.getConnectors(),
         reishiApi.getProviders(),
         reishiApi.getAuthStatus().catch(() => null),
         reishiApi.getColabAuthStatus().catch(() => null),
         reishiApi.getLightningAuthStatus().catch(() => null),
         reishiApi.getRemoteHosts().catch(() => null),
+        reishiApi.getNotificationStatus().catch(() => null),
       ]);
       setConnectors(connRes);
       setProviders(provRes);
@@ -169,6 +207,7 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       setColabAuth(colabRes);
       setLightningAuth(lightningRes);
       setRemoteHostsData(remoteHostsRes);
+      setNotificationStatus(notifRes);
       if (colabRes?.authenticated) {
         setColabOAuthPolling(false);
         setColabOAuthUrl(null);
@@ -195,6 +234,23 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       setInfraLoading(false);
     }
   }, []);
+
+  const handleTestNotificationWebhook = async () => {
+    setTestingWebhook(true);
+    setWebhookTestError(null);
+    setWebhookTestResult(null);
+    try {
+      const res = await reishiApi.testNotificationWebhook({
+        title: 'ReiShI Webhook Connectivity Test',
+        message: 'Test push notification triggered from ReiShI Web UI.',
+      });
+      setWebhookTestResult(res);
+    } catch (err) {
+      setWebhookTestError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingWebhook(false);
+    }
+  };
 
   const handleProbeRemoteHost = async (hostId: string) => {
     setProbingHostId(hostId);
@@ -904,6 +960,177 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Push Notifications & Graduation PR Automation */}
+      {notificationStatus && (
+        <div
+          data-testid="notifications-automation-card"
+          className="telemetry-panel p-4"
+        >
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Bell className="h-4 w-4 shrink-0 text-[#93b4ff]" />
+              <div className="min-w-0">
+                <h2 className="text-sm font-medium tracking-tight text-white">
+                  Push Notifications &amp; Graduation PR Automation
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  Outbound Discord/Slack/generic webhook alerts and automated GitHub recipe graduation PRs.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleTestNotificationWebhook()}
+              disabled={testingWebhook}
+              data-testid="send-test-webhook-btn"
+              className="telemetry-btn-subtle shrink-0"
+            >
+              <Send className="h-3.5 w-3.5" />
+              {testingWebhook ? 'Sending Test…' : 'Send Test Notification'}
+            </button>
+          </div>
+
+          <div className="mb-3 flex flex-wrap items-center gap-1.5">
+            <Badge tone={notificationStatus.enabled ? 'emerald' : 'slate'}>
+              {notificationStatus.enabled ? 'Enabled' : 'Disabled'}
+            </Badge>
+            <Badge tone={notificationStatus.configured ? 'cyan' : 'amber'}>
+              {notificationStatus.configured ? 'Configured' : 'Not configured'}
+            </Badge>
+            <Badge tone="blue">
+              Format: {formatWebhookFormatLabel(notificationStatus.resolved_format)}
+            </Badge>
+            <Badge tone={notificationStatus.signing_configured ? 'emerald' : 'slate'}>
+              {notificationStatus.signing_configured ? 'HMAC Signed' : 'HMAC Unsigned'}
+            </Badge>
+            <Badge tone="slate">env: {notificationStatus.webhook_url_env}</Badge>
+          </div>
+
+          <div className="grid gap-3 lg:grid-cols-2">
+            {/* Webhook Endpoint & Event Triggers */}
+            <div className="rounded-xl border border-white/[0.08] bg-[#040507] p-3.5 text-xs">
+              <div className="prime-axis-kicker">WEBHOOK ENDPOINT &amp; TRIGGERS</div>
+              <div className="mt-2 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/50 px-3 py-2 font-mono text-[11px]">
+                  <span className="text-slate-500">Endpoint</span>
+                  <span
+                    className="min-w-0 truncate text-slate-200"
+                    title={notificationStatus.endpoint_masked ?? undefined}
+                  >
+                    {notificationStatus.endpoint_masked ?? 'Not configured'}
+                  </span>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-500">
+                    Event Triggers
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Array.from(
+                      new Set([
+                        ...CANONICAL_NOTIFICATION_EVENTS,
+                        ...Object.keys(notificationStatus.events ?? {}),
+                      ]),
+                    ).map((eventKey) => {
+                      const active = Boolean(notificationStatus.events?.[eventKey]);
+                      return (
+                        <Badge
+                          key={eventKey}
+                          tone={active ? 'emerald' : 'slate'}
+                        >
+                          {active && <CheckCircle2 className="h-3 w-3 shrink-0" />}
+                          {eventKey}
+                        </Badge>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* GitHub Graduation PR Automation */}
+            <div className="rounded-xl border border-white/[0.08] bg-[#040507] p-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="prime-axis-kicker">GITHUB GRADUATION PRs</span>
+                <Badge
+                  tone={
+                    notificationStatus.github_auto_open_graduation_prs ? 'emerald' : 'slate'
+                  }
+                >
+                  <GitPullRequest className="h-3 w-3 shrink-0" />
+                  {notificationStatus.github_auto_open_graduation_prs
+                    ? 'Auto-open ON'
+                    : 'Auto-open OFF'}
+                </Badge>
+              </div>
+              <div className="mt-2 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/50 px-3 py-2 font-mono text-[11px]">
+                  <span className="text-slate-500">Target Recipe Repo</span>
+                  <span
+                    className="min-w-0 truncate text-slate-100"
+                    title={notificationStatus.github_target_recipe_repo || undefined}
+                  >
+                    {notificationStatus.github_target_recipe_repo || 'Not configured'}
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  Frontier promotions verified by the integrity linter can automatically open GitHub graduation PRs or be triggered manually from the Approvals Inbox.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {webhookTestError && (
+            <div
+              data-testid="webhook-test-error"
+              className="mt-3 rounded-lg border border-rose-500/35 bg-rose-950/30 px-3 py-2 font-mono text-[11px] text-rose-200"
+            >
+              Webhook test failed: {webhookTestError}
+            </div>
+          )}
+
+          {webhookTestResult && (
+            <div
+              data-testid="webhook-test-result"
+              className={`mt-3 rounded-lg border px-3.5 py-2.5 text-xs ${
+                webhookTestResult.delivered
+                  ? 'border-emerald-500/35 bg-emerald-500/[0.08] text-emerald-200'
+                  : webhookTestResult.skipped_reason
+                    ? 'border-amber-500/35 bg-amber-500/[0.08] text-amber-200'
+                    : 'border-rose-500/35 bg-rose-950/30 text-rose-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold">
+                    {webhookTestResult.delivered
+                      ? `Delivered${webhookTestResult.status_code != null ? ` (HTTP ${webhookTestResult.status_code})` : ''}`
+                      : webhookTestResult.skipped_reason
+                        ? `Skipped: ${webhookTestResult.skipped_reason}`
+                        : `Failed${webhookTestResult.error ? `: ${webhookTestResult.error}` : ''}`}
+                  </span>
+                  <Badge tone="slate">
+                    {formatWebhookFormatLabel(webhookTestResult.format_used)}
+                  </Badge>
+                  {webhookTestResult.endpoint_masked && (
+                    <span className="text-slate-300">{webhookTestResult.endpoint_masked}</span>
+                  )}
+                </div>
+                <span className="text-[10px] text-slate-400 tabular-nums">
+                  {formatTimestamp(webhookTestResult.sent_at)}
+                </span>
+              </div>
+              {webhookTestResult.error && webhookTestResult.delivered === false && webhookTestResult.skipped_reason && (
+                <div className="mt-1 font-mono text-[10.5px] text-rose-200">
+                  {webhookTestResult.error}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

@@ -277,6 +277,26 @@ enable_external_literature_feed = true
 export_verified_rl_trajectories = true
 transfer_drift_check_every_n_promotions = 3
 min_real_token_frac_synthetic_flywheel = 0.25 # model-collapse safety floor
+enable_integrity_promotion_gate = true # block auto-promotion if run has critical integrity flags
+enable_outcome_integrity_calibration = true # calibrate integrity precision from refuted/invalid verdicts
+enable_surrogate_idea_ranking = true # auto-rank IdeaInbox by surrogate EI & thread saturation
+strict_integrity_verdict_gate = false # true to require force_override when confirming flagged experiments
+
+# ---------------------------------------------------------------------------
+# Push Webhook Notifications (Discord, Slack, or Generic Signed JSON)
+# ---------------------------------------------------------------------------
+[notifications]
+enabled = false
+webhook_url = "" # optional direct URL; prefer REISHI_WEBHOOK_URL env var for secret URLs
+webhook_url_env = "REISHI_WEBHOOK_URL"
+webhook_secret_env = "REISHI_WEBHOOK_SECRET" # optional HMAC-SHA256 signing secret (X-Reishi-Signature)
+webhook_format = "auto" # "auto" | "generic" | "discord" | "slack"
+notify_on_frontier_promotion = true
+notify_on_critical_integrity = true
+notify_on_approval_requested = true
+notify_on_run_failure = true
+notify_on_graduation_pr = true
+timeout_sec = 8.0
 
 # ---------------------------------------------------------------------------
 # Bootstrap, Pruning Grace Period & Evaluation Suites

@@ -176,6 +176,11 @@ EXPECTED_TOOLS = {
     "audit_experiment_integrity",
     "record_integrity_feedback",
     "teach_integrity_rule",
+    # Closed-Loop Approvals, Graduation PRs & Push Webhooks — 4 tools
+    "list_approval_requests",
+    "decide_approval_request",
+    "open_graduation_pr",
+    "send_notification_webhook",
 }
 
 
@@ -806,7 +811,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 87
+            assert len(tools) == 91
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )

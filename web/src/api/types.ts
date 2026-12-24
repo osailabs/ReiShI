@@ -12,6 +12,7 @@ export interface HealthResponse {
   run_count: number;
   incident_count: number;
   notebook_count: number;
+  pending_approvals_count?: number;
   as_of: string;
 }
 
@@ -1296,4 +1297,93 @@ export interface DeleteIntegrityRuleResponse {
   rule_id: string;
   deleted: boolean;
   learned_model: LearnedProjectModel;
+}
+
+export interface ApprovalRequestItem {
+  approval_id: string;
+  request_kind: string;
+  experiment_id: string | null;
+  experiment_short_code: string | null;
+  run_id: string | null;
+  estimated_gpu_hours: number | null;
+  summary: string;
+  evidence_json: Record<string, unknown>;
+  integrity_blocked: boolean;
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | string;
+  decided_by: string | null;
+  decision_note: string | null;
+  created_at: string;
+  expires_at: string | null;
+}
+
+export interface ApprovalListResponse {
+  pending_count: number;
+  approvals: ApprovalRequestItem[];
+}
+
+export interface ApprovalDecisionRequest {
+  decision: 'approved' | 'rejected';
+  decided_by?: string;
+  note?: string;
+  execute_action?: boolean;
+  open_graduation_pr?: boolean;
+  head_branch?: string | null;
+}
+
+export interface GraduationPrRequest {
+  run_id: string;
+  experiment_id_or_code?: string | null;
+  head_branch?: string | null;
+  base_branch?: string | null;
+  draft?: boolean;
+}
+
+export interface GraduationPrResponse {
+  opened: boolean;
+  repo: string | null;
+  pr_number: number | null;
+  pr_url: string | null;
+  head_branch: string | null;
+  base_branch: string | null;
+  integrity_trust_status: string | null;
+  integrity_trust_score: number | null;
+  error: string | null;
+}
+
+export interface ApprovalDecisionResponse {
+  approval: ApprovalRequestItem;
+  action_executed: boolean;
+  promoted_anchor_id: string | null;
+  promotion_reason: string | null;
+  graduation_pr: GraduationPrResponse | null;
+  webhook_delivered: boolean;
+}
+
+export interface NotificationStatusResponse {
+  enabled: boolean;
+  configured: boolean;
+  endpoint_masked: string | null;
+  webhook_format: string;
+  resolved_format: string;
+  signing_configured: boolean;
+  webhook_url_env: string;
+  events: Record<string, boolean>;
+  github_auto_open_graduation_prs: boolean;
+  github_target_recipe_repo: string;
+}
+
+export interface WebhookTestRequest {
+  title?: string;
+  message?: string;
+}
+
+export interface WebhookDeliveryResponse {
+  event_kind: string;
+  delivered: boolean;
+  skipped_reason: string | null;
+  status_code: number | null;
+  format_used: string;
+  endpoint_masked: string | null;
+  error: string | null;
+  sent_at: string;
 }

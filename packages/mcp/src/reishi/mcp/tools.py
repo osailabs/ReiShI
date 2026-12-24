@@ -45,6 +45,7 @@ from reishi.common.paths import classify_code_zone, resolve_path
 from reishi.common.provenance import compute_config_hash
 from reishi.connectors.auto_ingest import IngestArtifactInput, UniversalAutoIngester
 from reishi.connectors.colab_cli import ColabCliManager
+from reishi.connectors.github_connector import GitHubConnector
 from reishi.connectors.lightning_cli import LightningCliManager
 from reishi.connectors.literature_feed import (
     ExternalLiteratureIngester,
@@ -52,11 +53,22 @@ from reishi.connectors.literature_feed import (
     LiteratureItem,
 )
 from reishi.connectors.ssh_host import RemoteSshHostManager
+from reishi.connectors.webhooks import (
+    WebhookEventKind,
+    WebhookNotifier,
+    WebhookSeverity,
+)
 from reishi.corpus.dataset_export import DatasetExportOptions, ExportFormat, RsiDatasetExporter
 from reishi.eval.metrics import ArchiveNoiseModel
 from reishi.mcp.charts import ChartRenderResult, ChartView, FrontierXAxis, render_frontier_chart
 from reishi.mcp.context import build_research_context
 from reishi.orchestrator.anti_goodhart import TransferDriftMonitor
+from reishi.orchestrator.approvals import (
+    ApprovalDecision,
+    ApprovalKind,
+    ApprovalService,
+    ApprovalStatus,
+)
 from reishi.orchestrator.budget_and_reaper import BudgetEnforcer
 from reishi.orchestrator.daemon import ReishiDaemon
 from reishi.orchestrator.headroom import compute_headroom_attribution
@@ -278,6 +290,8 @@ class ReishiMcpService:
         colab_manager: ColabCliManager | None = None,
         ssh_host_manager: RemoteSshHostManager | None = None,
         lightning_manager: LightningCliManager | None = None,
+        webhook_notifier: WebhookNotifier | None = None,
+        github_connector: GitHubConnector | None = None,
     ) -> None:
         self.cfg = cfg
         self.base_dir = base_dir
@@ -290,6 +304,8 @@ class ReishiMcpService:
         self._ssh_host_lock = threading.Lock()
         self._lightning_manager: LightningCliManager | None = lightning_manager
         self._lightning_lock = threading.Lock()
+        self._webhook_notifier: WebhookNotifier | None = webhook_notifier
+        self._github_connector: GitHubConnector | None = github_connector
 
         if read_db is not None and read_db.role not in _ALLOWED_READ_ROLES:
             raise RolePermissionError(
@@ -1510,14 +1526,60 @@ class ReishiMcpService:
         diagnosis: str,
         failure_mode_tags: list[str] | None = None,
         failed_scale_regime: str | None = None,
+        force_override: bool = False,
     ) -> dict[str, Any]:
         idem_key = _require_idempotency_key(idempotency_key)
         cached = self._get_cached_idem("archive_record_verdict", idem_key)
         if cached is not None:
             return cached
+        verdict_enum = Verdict(verdict)
+        if (
+            verdict_enum == Verdict.CONFIRMED
+            and self.cfg.rsi.strict_integrity_verdict_gate
+            and not force_override
+        ):
+            self._refresh_telemetry()
+            auditor = self._get_integrity_auditor(write=False)
+            try:
+                pre_summary = auditor.audit_experiment(
+                    experiment_id,
+                    include_info=False,
+                    log_events=False,
+                )
+            finally:
+                auditor.close()
+            with self.read_db.session() as session:
+                completed_count = int(
+                    session.execute(
+                        sa.select(sa.func.count())
+                        .select_from(Run)
+                        .where(
+                            Run.experiment_id == pre_summary.entity_id,
+                            Run.status == RunStatus.COMPLETED.value,
+                        )
+                    ).scalar_one()
+                )
+            blocking_rules = [
+                f.rule_id
+                for f in pre_summary.findings
+                if f.severity == "critical" and f.dismissed_as is None
+            ]
+            if completed_count == 0 and "CLAIM_CONFIRMED_WITHOUT_WINNING_RUN" not in blocking_rules:
+                blocking_rules.append("CLAIM_CONFIRMED_WITHOUT_WINNING_RUN")
+            if pre_summary.critical_count > 0 or completed_count == 0:
+                unique_rules = list(dict.fromkeys(blocking_rules))
+                rules_txt = ", ".join(unique_rules) if unique_rules else "INTEGRITY_CRITICAL"
+                raise ValueError(
+                    f"Strict integrity verdict gate blocked confirming experiment "
+                    f"'{pre_summary.short_code or experiment_id}' due to blocking rule(s): "
+                    f"[{rules_txt}] (critical_count={pre_summary.critical_count}, "
+                    f"completed_runs={completed_count}). Fix the underlying integrity issue "
+                    f"or pass force_override=True with an explicit justification in diagnosis."
+                )
+
         exp = self.archive_write.record_verdict(
             experiment_id,
-            verdict=Verdict(verdict),
+            verdict=verdict_enum,
             diagnosis=diagnosis,
             failure_mode_tags=failure_mode_tags,
             failed_scale_regime=failed_scale_regime,
@@ -1532,10 +1594,14 @@ class ReishiMcpService:
         }
         with contextlib.suppress(Exception):
             self._refresh_telemetry()
-            summary = self._get_integrity_auditor(write=False).audit_experiment(
-                exp.experiment_id, include_info=False
-            )
-            out["integrity_audit"] = self._compact_integrity_summary(summary)
+            post_auditor = self._get_integrity_auditor(write=False)
+            try:
+                summary = post_auditor.audit_experiment(
+                    exp.experiment_id, include_info=False
+                )
+                out["integrity_audit"] = self._compact_integrity_summary(summary)
+            finally:
+                post_auditor.close()
         return self._store_idem("archive_record_verdict", idem_key, out)
 
     def log_error_event(
@@ -4030,6 +4096,155 @@ class ReishiMcpService:
             "total_custom_rules": len(model.custom_rules),
         }
         return self._store_idem("teach_integrity_rule", idem_key, out)
+
+    # ------------------------------------------------------------------
+    # Approvals Inbox, Graduation PRs & Push Webhook Notifications
+    # ------------------------------------------------------------------
+
+    def list_approval_requests(
+        self,
+        status: ApprovalStatus | None = "pending",
+        request_kind: ApprovalKind | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        svc = ApprovalService(
+            self.cfg,
+            self.read_db,
+            archive=self.archive_read,
+            telemetry_reader=self.telemetry,
+            base_dir=self.base_dir,
+        )
+        pending_count, items = svc.list_approvals(
+            status=status,
+            request_kind=request_kind,
+            limit=limit,
+        )
+        return {
+            "pending_count": pending_count,
+            "approvals": [item.model_dump(mode="json") for item in items],
+        }
+
+    def decide_approval_request(
+        self,
+        idempotency_key: str,
+        approval_id: str,
+        decision: ApprovalDecision,
+        note: str = "",
+        decided_by: str = "operator",
+        execute_action: bool = True,
+        open_graduation_pr: bool = False,
+        head_branch: str | None = None,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("decide_approval_request", idem_key)
+        if cached is not None:
+            return cached
+
+        self._refresh_telemetry()
+        with contextlib.ExitStack() as stack:
+            notifier = self._webhook_notifier
+            if notifier is None:
+                notifier = stack.enter_context(
+                    WebhookNotifier(self.cfg, base_dir=self.base_dir)
+                )
+            auditor = self._get_integrity_auditor(write=False)
+            stack.callback(auditor.close)
+            svc = ApprovalService(
+                self.cfg,
+                self.write_db,
+                archive=self.archive_write,
+                telemetry_reader=self.telemetry,
+                integrity_auditor=auditor,
+                webhook_notifier=notifier,
+                github_connector=self._github_connector,
+                base_dir=self.base_dir,
+            )
+            outcome = svc.decide_approval(
+                approval_id,
+                decision,
+                decided_by=decided_by,
+                note=note,
+                execute_action=execute_action,
+                open_graduation_pr=open_graduation_pr,
+                head_branch=head_branch,
+            )
+        out = outcome.model_dump(mode="json")
+        return self._store_idem("decide_approval_request", idem_key, out)
+
+    def open_graduation_pr(
+        self,
+        idempotency_key: str,
+        run_id: str,
+        experiment_id_or_code: str | None = None,
+        head_branch: str | None = None,
+        base_branch: str | None = None,
+        draft: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("open_graduation_pr", idem_key)
+        if cached is not None:
+            return cached
+
+        self._refresh_telemetry()
+        with contextlib.ExitStack() as stack:
+            notifier = self._webhook_notifier
+            if notifier is None:
+                notifier = stack.enter_context(
+                    WebhookNotifier(self.cfg, base_dir=self.base_dir)
+                )
+            auditor = self._get_integrity_auditor(write=False)
+            stack.callback(auditor.close)
+            svc = ApprovalService(
+                self.cfg,
+                self.read_db,
+                archive=self.archive_read,
+                telemetry_reader=self.telemetry,
+                integrity_auditor=auditor,
+                webhook_notifier=notifier,
+                github_connector=self._github_connector,
+                base_dir=self.base_dir,
+            )
+            outcome = svc.open_graduation_pr_for_run(
+                run_id=run_id,
+                experiment_id_or_code=experiment_id_or_code,
+                head_branch=head_branch,
+                base_branch=base_branch,
+                draft=draft,
+            )
+        out = outcome.model_dump(mode="json")
+        return self._store_idem("open_graduation_pr", idem_key, out)
+
+    def send_notification_webhook(
+        self,
+        idempotency_key: str,
+        event_kind: WebhookEventKind,
+        title: str,
+        message: str,
+        severity: WebhookSeverity = "info",
+        metadata: dict[str, Any] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("send_notification_webhook", idem_key)
+        if cached is not None:
+            return cached
+
+        with contextlib.ExitStack() as stack:
+            notifier = self._webhook_notifier
+            if notifier is None:
+                notifier = stack.enter_context(
+                    WebhookNotifier(self.cfg, base_dir=self.base_dir)
+                )
+            result = notifier.send_event(
+                event_kind,
+                title=title,
+                message=message,
+                severity=severity,
+                metadata=metadata,
+                force=force,
+            )
+        out = result.model_dump(mode="json")
+        return self._store_idem("send_notification_webhook", idem_key, out)
 
 
 __all__ = ["ReishiMcpService"]
