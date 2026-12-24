@@ -781,7 +781,7 @@ class LightningCliManager:
         try:
             proc = self._run_cli(["auth", "status", "-o", "json"], timeout_sec=15.0)
             combined = f"{proc.stdout}\n{proc.stderr}".strip()
-            parsed = _try_parse_json(proc.stdout)
+            parsed = _try_parse_json(proc.stdout) or _try_parse_json(proc.stderr)
             if isinstance(parsed, Mapping) and "error" not in parsed and proc.returncode == 0:
                 authenticated = True
                 username = (
