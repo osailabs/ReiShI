@@ -28,6 +28,7 @@ from reishi.common.enums import (
     SchedulePhase,
 )
 from reishi.connectors.colab_cli import ColabCliManager
+from reishi.connectors.ssh_host import RemoteSshHostManager
 from reishi.corpus.forensics import BadBatchForensicsIndex, BatchDocumentRef
 from reishi.eval.sealed_worker import SealedAuditWorker
 from reishi.storage.archive_repo import (
@@ -2221,5 +2222,578 @@ def test_colab_rest_oauth_sessions_exec_notebook_dispatch_and_stop(tmp_path: Pat
             assert sr["ok"] is True
             assert client.get("/api/colab/sessions").json()["sessions"] == []
             assert "Host reishi-colab-t4-probe" not in ssh_cfg_path.read_text(encoding="utf-8")
+    finally:
+        mgr_db.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Tailscale SSH / Tenstorrent Remote Hosts & Live `ssh:<host>:<session>` Dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_remote_ssh_hosts_probe_sessions_exec_notebook_dispatch_and_stop(tmp_path: Path) -> None:
+    """End-to-end offline TestClient test covering all 6 /api/remote-hosts/* routes & ssh: dispatch."""
+    tt_image = "ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc"
+    cfg = ReishiConfig.model_validate(
+        {
+            "profile": {"mode": "local", "lab_name": "ssh-tt-test-lab", "autonomous_mode": True},
+            "metadata_db": {"local_url": f"sqlite:///{(tmp_path / 'archive.db').as_posix()}"},
+            "analytics_db": {"local_parquet_root": (tmp_path / "parquet").as_posix()},
+            "artifact_store": {"local_root": (tmp_path / "artifacts").as_posix()},
+            "telemetry_sync": {"spool_dir": (tmp_path / "spool").as_posix()},
+            "notebooks": {
+                "enable_embedded_workbench": True,
+                "jupyter_gateway_url": "http://127.0.0.1:59999",
+                "notebook_artifact_prefix": "notebooks/",
+            },
+            "connectors": {
+                "ssh_hosts": {
+                    "devbox": {
+                        "enabled": True,
+                        "ssh_target": "devbox@100.64.0.42",
+                        "port": 22,
+                        "label": "Devbox Blackhole p150a",
+                        "hardware_sku": "1xTT-Blackhole-p150a",
+                        "accelerator_family": "tenstorrent",
+                        "connector_kind": "tenstorrent",
+                        "gpu_count": 1,
+                        "work_dir": "~/reishi_work",
+                        "default_runtime_mode": "docker",
+                        "docker_image": tt_image,
+                        "docker_extra_args": [
+                            "--device=/dev/tenstorrent",
+                            "-v",
+                            "/dev/hugepages-1G:/dev/hugepages-1G",
+                        ],
+                        "tt_smi_bin": "~/.tenstorrent-venv/bin/tt-smi",
+                        "auto_ingest_logs": True,
+                    }
+                }
+            },
+        }
+    )
+
+    mgr_db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=tmp_path)
+    mgr_db.create_schema()
+    mgr_store = create_artifact_store(cfg, base_dir=tmp_path)
+
+    test_png_b64 = base64.b64encode(_COLAB_TEST_PNG).decode("ascii")
+    state: dict[str, Any] = {
+        "sessions": {},
+        "ssh_calls": [],
+        "fail_next_launch": False,
+        "fail_next_kernel": False,
+        "fail_next_stop": False,
+        "pid_counter": 5000,
+    }
+
+    def fake_ssh_runner(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        state["ssh_calls"].append((list(cmd), input))
+        remote_cmd = cmd[-1]
+
+        # 1. Probe host script
+        if "base64.b64decode(sys.argv[1])" in remote_cmd:
+            probe_payload = {
+                "hostname": "tt-devbox",
+                "kernel": "6.8.0-45-generic",
+                "os_pretty": "Ubuntu 24.04.1 LTS",
+                "cpu_model": "AMD EPYC 9354P 32-Core Processor",
+                "cpu_cores": 64,
+                "ram_total_gb": 256.0,
+                "ram_available_gb": 210.5,
+                "disk_total_gb": 3800.0,
+                "disk_free_gb": 2950.25,
+                "tailscale_ip": "100.64.0.42",
+                "docker_available": True,
+                "docker_image_present": True,
+                "tenstorrent_devices": ["/dev/tenstorrent/0"],
+                "tt_smi_json": {
+                    "host_info": {"Driver": "TT-KMD 2.7.0"},
+                    "device_info": [
+                        {
+                            "smbus_telem": {
+                                "BOARD_ID_HIGH": "0x100",
+                                "BOARD_ID_LOW": "0x00001234",
+                                "AICLK": "0x0546",
+                                "TDP": "0x0041",
+                                "TDC": "0x0028",
+                                "ASIC_TEMPERATURE": "0x002c8000",
+                                "FAN_RPM": "0x07d0",
+                                "DDR_STATUS": "0x5555",
+                                "ENABLED_TENSIX_COL": "0x3fff",
+                            }
+                        }
+                    ],
+                },
+                "nvidia_gpus": [],
+                "active_sessions": list(state["sessions"].values()),
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(probe_payload) + "\n", stderr="")
+
+        # 2. List sessions meta.json glob
+        if "glob.glob(os.path.expanduser('~/.reishi_kernels/*/meta.json'))" in remote_cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps(list(state["sessions"].values())) + "\n", stderr=""
+            )
+
+        # 3. Read single session meta.json
+        if 'cat "$HOME/.reishi_kernels/' in remote_cmd and "/meta.json" in remote_cmd:
+            for sname, meta in state["sessions"].items():
+                if f"/.reishi_kernels/{sname}/meta.json" in remote_cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(meta), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        # 4. Deploy kernel/client/meta files
+        if 'KDIR="$HOME/.reishi_kernels/' in remote_cmd and 'base64 -d > "$KDIR/meta.json"' in remote_cmd:
+            # Extract base64 meta payload between "printf %s " and " | base64 -d > \"$KDIR/meta.json\""
+            marker = ' | base64 -d > "$KDIR/meta.json"'
+            before = remote_cmd.split(marker, 1)[0]
+            meta_b64 = before.rsplit("printf %s ", 1)[1].strip().strip("'")
+            meta = json.loads(base64.b64decode(meta_b64).decode("utf-8"))
+            state["sessions"][meta["session_name"]] = meta
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        # 5. Launch docker or host daemon
+        if "docker run -d --name " in remote_cmd or "nohup " in remote_cmd:
+            if state["fail_next_launch"]:
+                state["fail_next_launch"] = False
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="docker: device /dev/tenstorrent busy\n"
+                )
+            state["pid_counter"] += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        # 6. Cleanup on stop_session
+        if 'rm -rf "$KDIR"' in remote_cmd:
+            if state["fail_next_stop"]:
+                state["fail_next_stop"] = False
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+            for sname in list(state["sessions"]):
+                if f'KDIR="$HOME/.reishi_kernels/{sname}"' in remote_cmd:
+                    state["sessions"].pop(sname, None)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        # 7. Persistent kernel Unix-socket client request
+        if "client.py" in remote_cmd:
+            if state["fail_next_kernel"]:
+                state["fail_next_kernel"] = False
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+            req = json.loads(input or "{}")
+            action = req.get("action")
+            if action == "ping":
+                resp = {
+                    "ok": True,
+                    "pong": True,
+                    "pid": state["pid_counter"],
+                    "cwd": "/home/user/reishi_work/tt-api",
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(resp), stderr="")
+            if action == "shutdown":
+                resp = {"ok": True, "shutdown": True, "pid": state["pid_counter"]}
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(resp), stderr="")
+            if action == "exec":
+                code = str(req.get("code") or "")
+                capture_img = bool(req.get("capture_image", True))
+                if "REISHI_REMOTE_SSH_BRIDGE_READY" in code:
+                    resp = {
+                        "ok": True,
+                        "stdout": (
+                            "Host: tt-devbox | Python: /opt/venv/bin/python3 (3.10.12)\n"
+                            "Device: 1xTT-Blackhole-p150a (1 TT device(s), ttnn-ready)\n"
+                            "REISHI_REMOTE_SSH_BRIDGE_READY host=devbox session=tt-api mode=docker run_id=auto\n"
+                        ),
+                        "stderr": "",
+                        "returncode": 0,
+                        "elapsed_ms": 14.2,
+                        "image_png_base64": None,
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(resp), stderr="")
+                if "reishi_log_step(" in code:
+                    resp = {
+                        "ok": True,
+                        "stdout": (
+                            "step=25 | loss=2.120000 | val_bpb=1.095000 | lr=0.0005 | "
+                            "tokens=25600 | flops=3.200000e+15\n"
+                        ),
+                        "stderr": "",
+                        "returncode": 0,
+                        "elapsed_ms": 42.7,
+                        "image_png_base64": test_png_b64 if capture_img else None,
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(resp), stderr="")
+                resp = {
+                    "ok": True,
+                    "stdout": f"REMOTE_TT_KERNEL: {code.strip()}\n",
+                    "stderr": "",
+                    "returncode": 0,
+                    "elapsed_ms": 8.5,
+                    "image_png_base64": test_png_b64 if capture_img else None,
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(resp), stderr="")
+
+        # 8. Shell execution (inside Docker container OR bare host)
+        if remote_cmd.startswith("docker exec "):
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="IN_CONTAINER: ttnn 0.58.0 on Blackhole p150a\n", stderr=""
+            )
+        if "mkdir -p " in remote_cmd and " && cd " in remote_cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="ON_HOST: /dev/tenstorrent/0\n", stderr=""
+            )
+
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"Unexpected SSH cmd: {remote_cmd}")
+
+    ssh_mgr = RemoteSshHostManager(
+        cfg,
+        base_dir=tmp_path,
+        db=mgr_db,
+        artifact_store=mgr_store,
+        subprocess_runner=fake_ssh_runner,
+    )
+    app = create_app(cfg, base_dir=tmp_path, ssh_host_manager=ssh_mgr)
+    assert app.state.ssh_host_manager is ssh_mgr
+
+    try:
+        with TestClient(app) as client:
+            # 1. GET /api/remote-hosts & GET /api/remote-hosts/sessions
+            hosts_resp = client.get("/api/remote-hosts")
+            assert hosts_resp.status_code == 200
+            hdata = hosts_resp.json()
+            assert len(hdata["configured_hosts"]) == 1
+            hc = hdata["configured_hosts"][0]
+            assert hc["host_id"] == "devbox"
+            assert hc["label"] == "Devbox Blackhole p150a"
+            assert hc["ssh_target"] == "devbox@100.64.0.42"
+            assert hc["hardware_sku"] == "1xTT-Blackhole-p150a"
+            assert hc["accelerator_family"] == "tenstorrent"
+            assert hc["connector_kind"] == "tenstorrent"
+            assert hc["default_runtime_mode"] == "docker"
+            assert hc["docker_image"] == tt_image
+            assert hdata["sessions"] == []
+
+            # Route ordering check: /api/remote-hosts/sessions works with optional host_id filter
+            sess_list0 = client.get("/api/remote-hosts/sessions?host_id=devbox")
+            assert sess_list0.status_code == 200
+            assert len(sess_list0.json()["configured_hosts"]) == 1
+            assert client.get("/api/remote-hosts/sessions?host_id=no-such-host").status_code == 422
+
+            # 2. POST /api/remote-hosts/devbox/probe -> Tenstorrent telemetry fields
+            probe_resp = client.post("/api/remote-hosts/devbox/probe")
+            assert probe_resp.status_code == 200
+            pdata = probe_resp.json()
+            assert pdata["host_id"] == "devbox"
+            assert pdata["reachable"] is True
+            assert pdata["connector_kind"] == "tenstorrent"
+            assert pdata["hostname"] == "tt-devbox"
+            assert pdata["tailscale_ip"] == "100.64.0.42"
+            assert pdata["cpu_cores"] == 64
+            assert pdata["ram_total_gb"] == 256.0
+            assert pdata["disk_free_gb"] == 2950.25
+            assert pdata["docker_available"] is True
+            assert pdata["docker_image_present"] is True
+            assert pdata["tenstorrent_devices"] == ["/dev/tenstorrent/0"]
+            assert pdata["tenstorrent_driver"] == "TT-KMD 2.7.0"
+            assert len(pdata["tenstorrent_telemetry"]) == 1
+            tt0 = pdata["tenstorrent_telemetry"][0]
+            assert tt0["device_index"] == 0
+            assert tt0["board_id"] == "10000001234"
+            assert tt0["aiclk_mhz"] == 1350
+            assert tt0["tdp_watts"] == 65
+            assert tt0["tdc_amps"] == 40
+            assert tt0["asic_temp_c"] == 44.5
+            assert tt0["fan_rpm"] == 2000
+            assert tt0["ddr_status"] == "0x5555"
+            assert tt0["enabled_tensix_cols"] == "0x3fff"
+
+            # Invalid / unknown host probe -> 404 for unknown, 422 for malformed host_id
+            assert client.post("/api/remote-hosts/unknown-box/probe").status_code == 404
+            assert client.post("/api/remote-hosts/bad$host/probe").status_code == 422
+
+            # 3. Validation & 502 error mapping on POST /api/remote-hosts/sessions
+            assert (
+                client.post(
+                    "/api/remote-hosts/sessions",
+                    json={"host_id": "unknown-box", "session_name": "tt-api"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/remote-hosts/sessions",
+                    json={"host_id": "devbox", "session_name": "../escape"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/remote-hosts/sessions",
+                    json={"host_id": "devbox", "session_name": "tt-api", "extra_nope": True},
+                ).status_code
+                == 422
+            )
+            state["fail_next_launch"] = True
+            fail_launch = client.post(
+                "/api/remote-hosts/sessions",
+                json={"host_id": "devbox", "session_name": "tt-busy"},
+            )
+            assert fail_launch.status_code == 502
+            assert "/dev/tenstorrent busy" in fail_launch.json()["detail"]
+            state["sessions"].pop("tt-busy", None)
+
+            # 4. POST /api/remote-hosts/sessions -> 201 + live .ipynb with kernel_target="ssh:devbox:tt-api"
+            start_resp = client.post(
+                "/api/remote-hosts/sessions",
+                json={
+                    "host_id": "devbox",
+                    "session_name": "tt-api",
+                    "runtime_mode": "auto",
+                    "bootstrap_export_cell": True,
+                    "create_notebook": True,
+                },
+            )
+            assert start_resp.status_code == 201
+            sitem = start_resp.json()
+            assert sitem["host_id"] == "devbox"
+            assert sitem["session_name"] == "tt-api"
+            assert sitem["ssh_target"] == "devbox@100.64.0.42"
+            assert sitem["ssh_command"] == "ssh devbox@100.64.0.42"
+            assert sitem["kernel_target"] == "ssh:devbox:tt-api"
+            assert sitem["runtime_mode"] == "docker"
+            assert sitem["docker_container"] == "reishi-ssh-devbox-tt-api"
+            assert sitem["docker_image"] == tt_image
+            assert sitem["hardware_sku"] == "1xTT-Blackhole-p150a"
+            assert sitem["accelerator_family"] == "tenstorrent"
+            assert sitem["status"] == "running"
+            assert sitem["bootstrap_ok"] is True
+            assert isinstance(sitem["pid"], int)
+            nb_id = sitem["notebook_id"]
+            assert isinstance(nb_id, str) and len(nb_id) == 36
+
+            # Confirm listed under both /api/remote-hosts and /api/remote-hosts/sessions
+            listed = client.get("/api/remote-hosts").json()
+            assert len(listed["sessions"]) == 1
+            assert listed["sessions"][0]["kernel_target"] == "ssh:devbox:tt-api"
+            assert listed["sessions"][0]["notebook_id"] == nb_id
+
+            nb_detail = client.get(f"/api/notebooks/{nb_id}").json()
+            assert nb_detail["kernel_target"] == "ssh:devbox:tt-api"
+            assert len(nb_detail["cells"]) == 2
+            assert nb_detail["cells"][0]["cell_type"] == "markdown"
+            assert "ssh:devbox:tt-api" in nb_detail["cells"][0]["source"]
+            assert nb_detail["cells"][1]["cell_type"] == "code"
+            assert "REISHI_REMOTE_SSH_BRIDGE_READY" in nb_detail["cells"][1]["source"]
+
+            # 5. POST /api/remote-hosts/devbox/sessions/tt-api/exec (kernel mode) + auto-ingest refresh
+            exec_k = client.post(
+                "/api/remote-hosts/devbox/sessions/tt-api/exec",
+                json={
+                    "mode": "kernel",
+                    "code_or_command": (
+                        "reishi_log_step(25, 2.12, val_bpb=1.095, lr=5e-4, tokens=25600, flops=3.2e15)"
+                    ),
+                    "run_id": "run-tt-blackhole-1",
+                    "append_to_notebook": True,
+                    "capture_image": True,
+                },
+            )
+            assert exec_k.status_code == 200
+            ek = exec_k.json()
+            assert ek["host_id"] == "devbox"
+            assert ek["session_name"] == "tt-api"
+            assert ek["mode"] == "kernel_exec"
+            assert ek["returncode"] == 0
+            assert ek["ingested_steps"] >= 1
+            assert ek["ingested_evals"] >= 1
+            assert ek["notebook_id"] == nb_id
+            assert ek["cell_index"] == 2
+            assert ek["image_png_base64"] == test_png_b64
+
+            # Verify DuckDB reader was immediately invalidated & refreshed
+            tel_resp = client.get("/api/runs/run-tt-blackhole-1/telemetry")
+            assert tel_resp.status_code == 200
+            steps = tel_resp.json()["step_metrics"]
+            assert len(steps) == 1
+            assert steps[0]["step"] == 25
+            assert abs(float(steps[0]["train_loss"]) - 2.12) < 1e-6
+
+            health_after = client.get("/api/health").json()
+            assert health_after["table_row_counts"]["step_metrics"] >= 1
+            assert health_after["table_row_counts"]["eval_results"] >= 1
+
+            # 6. POST /api/remote-hosts/devbox/sessions/tt-api/exec (shell mode: container + host)
+            exec_docker = client.post(
+                "/api/remote-hosts/devbox/sessions/tt-api/exec",
+                json={
+                    "mode": "shell",
+                    "code_or_command": "python3 -c 'import ttnn; print(ttnn.__version__)'",
+                    "in_container": True,
+                    "append_to_notebook": True,
+                },
+            )
+            assert exec_docker.status_code == 200
+            ed = exec_docker.json()
+            assert ed["mode"] == "docker_exec"
+            assert ed["stdout"] == "IN_CONTAINER: ttnn 0.58.0 on Blackhole p150a\n"
+            assert ed["returncode"] == 0
+            assert ed["cell_index"] == 3
+
+            exec_host = client.post(
+                "/api/remote-hosts/devbox/sessions/tt-api/exec",
+                json={
+                    "mode": "shell",
+                    "code_or_command": "ls /dev/tenstorrent",
+                    "in_container": False,
+                    "append_to_notebook": True,
+                },
+            )
+            assert exec_host.status_code == 200
+            eh = exec_host.json()
+            assert eh["mode"] == "ssh_exec"
+            assert eh["stdout"] == "ON_HOST: /dev/tenstorrent/0\n"
+            assert eh["returncode"] == 0
+            assert eh["cell_index"] == 4
+
+            # Error handling on exec: empty shell command -> 422, SSH timeout -> 502
+            assert (
+                client.post(
+                    "/api/remote-hosts/devbox/sessions/tt-api/exec",
+                    json={"mode": "shell", "code_or_command": "   "},
+                ).status_code
+                == 422
+            )
+            state["fail_next_kernel"] = True
+            assert (
+                client.post(
+                    "/api/remote-hosts/devbox/sessions/tt-api/exec",
+                    json={"mode": "kernel", "code_or_command": "print('timeout')"},
+                ).status_code
+                == 502
+            )
+
+            # 7. POST /api/notebooks/{notebook_id}/execute -> dispatches to ssh_host_manager.exec_cell
+            calls_before = len(state["ssh_calls"])
+            nb_exec = client.post(
+                f"/api/notebooks/{nb_id}/execute",
+                json={
+                    "cell_index": 2,
+                    "source": "import ttnn; print('blackhole_ok')",
+                },
+            )
+            assert nb_exec.status_code == 200
+            ned = nb_exec.json()
+            assert ned["returncode"] == 0
+            assert ned["stdout"] == "REMOTE_TT_KERNEL: import ttnn; print('blackhole_ok')\n"
+            assert ned["outputs"][0] == {
+                "output_type": "stream",
+                "name": "stdout",
+                "text": "REMOTE_TT_KERNEL: import ttnn; print('blackhole_ok')\n",
+            }
+            assert any(
+                out.get("output_type") == "display_data"
+                and out.get("data", {}).get("image/png") == test_png_b64
+                for out in ned["outputs"]
+            )
+
+            # Confirm SSH client.py kernel exec call was actually issued (not local python)
+            new_calls = state["ssh_calls"][calls_before:]
+            assert any(
+                "client.py" in argv[-1]
+                and stdin_text is not None
+                and "blackhole_ok" in stdin_text
+                for argv, stdin_text in new_calls
+            )
+
+            # Verify persisted source, execution_count, and outputs in .ipynb
+            nb_after = client.get(f"/api/notebooks/{nb_id}").json()
+            assert nb_after["cells"][2]["source"] == "import ttnn; print('blackhole_ok')"
+            assert nb_after["cells"][2]["execution_count"] >= 2
+            assert nb_after["cells"][2]["outputs"][0]["text"] == ned["stdout"]
+
+            # RemoteSshHostError during notebook workbench execute returns UI-friendly returncode=1
+            state["fail_next_kernel"] = True
+            nb_exec_err = client.post(
+                f"/api/notebooks/{nb_id}/execute",
+                json={"cell_index": 2, "source": "import time; time.sleep(999)"},
+            )
+            assert nb_exec_err.status_code == 200
+            assert nb_exec_err.json()["returncode"] == 1
+            assert "timed out" in nb_exec_err.json()["stderr"].lower()
+
+            # Malformed ssh: kernel_target -> 422
+            bad_nb = client.post(
+                "/api/notebooks",
+                json={
+                    "title": "Malformed SSH Target",
+                    "kernel_target": "ssh:only-host-no-session",
+                    "cells": [{"cell_type": "code", "source": "print(1)"}],
+                },
+            ).json()
+            assert (
+                client.post(
+                    f"/api/notebooks/{bad_nb['notebook_id']}/execute",
+                    json={"cell_index": 0},
+                ).status_code
+                == 422
+            )
+
+            # NotebookWorkbenchService without ssh_host_manager rejects ssh:<host>:<session>
+            unconfigured_svc = NotebookWorkbenchService(
+                app.state.db,
+                cfg,
+                artifact_store=mgr_store,
+                base_dir=tmp_path,
+                ssh_host_manager=None,
+            )
+            with pytest.raises(
+                NotebookValidationError, match="Remote SSH host manager is not configured"
+            ):
+                unconfigured_svc.execute_cell(nb_id, 2)
+
+            # 8. POST /api/remote-hosts/devbox/sessions/tt-api/stop (restart_only=True & False)
+            restart_resp = client.post(
+                "/api/remote-hosts/devbox/sessions/tt-api/stop",
+                json={"restart_only": True},
+            )
+            assert restart_resp.status_code == 200
+            rr = restart_resp.json()
+            assert rr["host_id"] == "devbox"
+            assert rr["session_name"] == "tt-api"
+            assert rr["action"] == "restart_kernel"
+            assert rr["ok"] is True
+            assert len(client.get("/api/remote-hosts").json()["sessions"]) == 1
+
+            # Unknown host on stop -> 422; SSH failure on stop -> 502
+            assert (
+                client.post(
+                    "/api/remote-hosts/unknown-box/sessions/tt-api/stop",
+                    json={"restart_only": False},
+                ).status_code
+                == 422
+            )
+            state["fail_next_stop"] = True
+            assert (
+                client.post(
+                    "/api/remote-hosts/devbox/sessions/tt-api/stop",
+                    json={"restart_only": False},
+                ).status_code
+                == 502
+            )
+
+            stop_resp = client.post(
+                "/api/remote-hosts/devbox/sessions/tt-api/stop",
+                json={"restart_only": False},
+            )
+            assert stop_resp.status_code == 200
+            sr = stop_resp.json()
+            assert sr["host_id"] == "devbox"
+            assert sr["session_name"] == "tt-api"
+            assert sr["action"] == "stop"
+            assert sr["ok"] is True
+            assert client.get("/api/remote-hosts").json()["sessions"] == []
     finally:
         mgr_db.dispose()

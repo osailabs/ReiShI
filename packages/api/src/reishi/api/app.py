@@ -109,6 +109,15 @@ from reishi.api.schemas import (
     RelayRegisterResponse,
     RelayTelemetryRequest,
     RelayTelemetryResponse,
+    RemoteExecRequest,
+    RemoteExecResponse,
+    RemoteHostConfigItem,
+    RemoteHostListResponse,
+    RemoteHostProbeResponse,
+    RemoteSessionItem,
+    RemoteSessionStartRequest,
+    RemoteStopRequest,
+    RemoteStopResponse,
     RunItem,
     RunListResponse,
     RunTelemetryResponse,
@@ -138,6 +147,7 @@ from reishi.connectors.auto_ingest import (
     UniversalAutoIngester,
 )
 from reishi.connectors.colab_cli import ColabCliError, ColabCliManager
+from reishi.connectors.ssh_host import RemoteSshHostError, RemoteSshHostManager
 from reishi.corpus.dataset_export import (
     DatasetExportOptions,
     ExportFormat,
@@ -465,6 +475,7 @@ def create_app(
     static_dist_dir: Path | None = None,
     trusted_proxy_hosts: frozenset[str] = frozenset({"127.0.0.1", "::1"}),
     colab_manager: ColabCliManager | None = None,
+    ssh_host_manager: RemoteSshHostManager | None = None,
 ) -> FastAPI:
     """Build and configure the Layer 3 FastAPI backend for ReiShI."""
     db = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=base_dir)
@@ -499,6 +510,16 @@ def create_app(
             artifact_store=artifact_store,
         )
     )
+    ssh_mgr = (
+        ssh_host_manager
+        if ssh_host_manager is not None
+        else RemoteSshHostManager(
+            cfg,
+            base_dir=base_dir,
+            db=db,
+            artifact_store=artifact_store,
+        )
+    )
 
     def _invalidate_and_refresh_reader() -> None:
         with reader_lock:
@@ -511,6 +532,7 @@ def create_app(
         artifact_store=artifact_store,
         base_dir=base_dir,
         colab_manager=colab_mgr,
+        ssh_host_manager=ssh_mgr,
         on_telemetry_ingested=_invalidate_and_refresh_reader,
     )
 
@@ -538,6 +560,7 @@ def create_app(
     app.state.relay = relay_service
     app.state.notebooks = notebook_service
     app.state.colab_manager = colab_mgr
+    app.state.ssh_host_manager = ssh_mgr
 
     app.add_middleware(
         CORSMiddleware,
@@ -2426,6 +2449,177 @@ def create_app(
                 detail=str(exc),
             ) from exc
         except ColabCliError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+    # -----------------------------------------------------------------------
+    # 15. Tailscale SSH / Remote Accelerator Notebook Hosts (/api/remote-hosts/*)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/remote-hosts", response_model=RemoteHostListResponse)
+    def list_remote_hosts() -> RemoteHostListResponse:
+        data = ssh_mgr.list_sessions()
+        return RemoteHostListResponse(
+            configured_hosts=[
+                RemoteHostConfigItem(**item) for item in data.get("configured_hosts", [])
+            ],
+            sessions=[RemoteSessionItem(**item) for item in data.get("sessions", [])],
+        )
+
+    @app.get("/api/remote-hosts/sessions", response_model=RemoteHostListResponse)
+    def list_remote_host_sessions(
+        host_id: Annotated[str | None, Query()] = None,
+    ) -> RemoteHostListResponse:
+        try:
+            data = ssh_mgr.list_sessions(host_id=host_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        return RemoteHostListResponse(
+            configured_hosts=[
+                RemoteHostConfigItem(**item) for item in data.get("configured_hosts", [])
+            ],
+            sessions=[RemoteSessionItem(**item) for item in data.get("sessions", [])],
+        )
+
+    @app.post(
+        "/api/remote-hosts/sessions",
+        response_model=RemoteSessionItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def start_remote_host_session(payload: RemoteSessionStartRequest) -> RemoteSessionItem:
+        try:
+            info = ssh_mgr.start_session(
+                payload.host_id,
+                payload.session_name,
+                runtime_mode=payload.runtime_mode,
+                docker_image=payload.docker_image,
+                experiment_id=payload.experiment_id,
+                run_id=payload.run_id,
+                bootstrap_export_cell=payload.bootstrap_export_cell,
+                create_notebook=payload.create_notebook,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except RemoteSshHostError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        return RemoteSessionItem(**info.model_dump())
+
+    @app.post("/api/remote-hosts/{host_id}/probe", response_model=RemoteHostProbeResponse)
+    def probe_remote_host(host_id: str) -> RemoteHostProbeResponse:
+        try:
+            probe = ssh_mgr.probe_host(host_id)
+        except ValueError as exc:
+            msg = str(exc)
+            code = (
+                status.HTTP_404_NOT_FOUND
+                if "unknown" in msg.lower()
+                else status.HTTP_422_UNPROCESSABLE_CONTENT
+            )
+            raise HTTPException(status_code=code, detail=msg) from exc
+        except RemoteSshHostError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+        return RemoteHostProbeResponse(**probe.model_dump())
+
+    @app.post(
+        "/api/remote-hosts/{host_id}/sessions/{session_name}/exec",
+        response_model=RemoteExecResponse,
+    )
+    def exec_remote_host_session(
+        host_id: str,
+        session_name: str,
+        payload: RemoteExecRequest,
+    ) -> RemoteExecResponse:
+        try:
+            if payload.mode == "shell":
+                result = ssh_mgr.exec_shell(
+                    host_id,
+                    session_name,
+                    payload.code_or_command,
+                    in_container=payload.in_container,
+                    timeout_sec=payload.timeout_sec,
+                    notebook_id=payload.notebook_id,
+                    append_to_notebook=payload.append_to_notebook,
+                    run_id=payload.run_id,
+                    eval_suite_id=payload.eval_suite_id,
+                    ingest_logs=payload.ingest_logs,
+                )
+            else:
+                result = ssh_mgr.exec_cell(
+                    host_id,
+                    session_name,
+                    payload.code_or_command,
+                    timeout_sec=payload.timeout_sec,
+                    capture_image=payload.capture_image,
+                    notebook_id=payload.notebook_id,
+                    append_to_notebook=payload.append_to_notebook,
+                    run_id=payload.run_id,
+                    eval_suite_id=payload.eval_suite_id,
+                    ingest_logs=payload.ingest_logs,
+                )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except RemoteSshHostError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            _invalidate_and_refresh_reader()
+
+        return RemoteExecResponse(**result.model_dump())
+
+    @app.post(
+        "/api/remote-hosts/{host_id}/sessions/{session_name}/stop",
+        response_model=RemoteStopResponse,
+    )
+    def stop_remote_host_session(
+        host_id: str,
+        session_name: str,
+        payload: RemoteStopRequest | None = None,
+    ) -> RemoteStopResponse:
+        opts = payload if payload is not None else RemoteStopRequest()
+        try:
+            if opts.restart_only:
+                res = ssh_mgr.restart_kernel(host_id, session_name)
+                return RemoteStopResponse(
+                    host_id=str(res.get("host_id", host_id)),
+                    session_name=str(res.get("session_name", session_name)),
+                    action="restart_kernel",
+                    ok=bool(res.get("restarted", True)),
+                    detail=str(res.get("detail", "Kernel restarted.")),
+                )
+            res = ssh_mgr.stop_session(host_id, session_name)
+            return RemoteStopResponse(
+                host_id=str(res.get("host_id", host_id)),
+                session_name=str(res.get("session_name", session_name)),
+                action="stop",
+                ok=bool(res.get("stopped", True)),
+                detail=str(res.get("detail", "Session stopped.")),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except RemoteSshHostError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=str(exc),

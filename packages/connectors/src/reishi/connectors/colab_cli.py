@@ -398,10 +398,10 @@ def build_reishi_export_cell(
     is present), and prints the `REISHI_COLAB_BRIDGE_READY` readiness marker.
     """
     validated_name = validate_session_name(session_name)
-    session_lit = json.dumps(validated_name)
-    run_lit = json.dumps(run_id)
-    exp_lit = json.dumps(experiment_id)
-    relay_lit = json.dumps(relay_url.strip())
+    session_lit = repr(validated_name)
+    run_lit = repr(run_id)
+    exp_lit = repr(experiment_id)
+    relay_lit = repr(relay_url.strip())
 
     return f'''# ReiShI Auto-Export Bridge (zero extra dependencies)
 import datetime as _reishi_dt

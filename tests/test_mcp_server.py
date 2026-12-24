@@ -15,7 +15,7 @@ import pytest
 import sqlalchemy as sa
 from mcp import types
 
-from reishi.common.config import load_config
+from reishi.common.config import RemoteSshHostConfig, load_config
 from reishi.common.enums import (
     ExperimentAxis,
     IncidentCategory,
@@ -27,6 +27,7 @@ from reishi.common.enums import (
 from reishi.common.flops import ModelFlopSpec, direct_flops_per_token
 from reishi.connectors.colab_cli import ColabCliManager
 from reishi.connectors.literature_feed import ExternalLiteratureIngester
+from reishi.connectors.ssh_host import RemoteSshHostManager
 from reishi.mcp import (
     ChartRenderResult,
     ReishiMcpService,
@@ -147,6 +148,14 @@ EXPECTED_TOOLS = {
     "colab_ssh_exec",
     "colab_sync_files",
     "colab_stop_session",
+    # Tailscale / OpenSSH remote accelerator & notebook hosts — 7 tools
+    "remote_host_probe",
+    "remote_host_list_sessions",
+    "remote_host_start_session",
+    "remote_host_run_cell",
+    "remote_host_ssh_exec",
+    "remote_host_sync_files",
+    "remote_host_stop_session",
 }
 
 
@@ -777,7 +786,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 67
+            assert len(tools) == 74
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )
@@ -2012,6 +2021,13 @@ def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> N
             assert svc.write_db.role == DatabaseRole.MCP_OPERATOR
             assert svc._get_colab_manager() is lazy_mgr
 
+            # Verify RemoteSshHostManager is lazily instantiated only on first use and uses MCP_OPERATOR write_db
+            assert svc._ssh_host_manager is None
+            lazy_ssh_mgr = svc._get_ssh_host_manager()
+            assert isinstance(lazy_ssh_mgr, RemoteSshHostManager)
+            assert lazy_ssh_mgr._db is svc.write_db
+            assert svc._get_ssh_host_manager() is lazy_ssh_mgr
+
             mutating_calls: list[tuple[str, Any]] = [
                 ("enqueue_idea", lambda: svc.enqueue_idea(" ", "t", "d")),
                 ("update_idea_status", lambda: svc.update_idea_status("", "id", "deferred")),
@@ -2070,6 +2086,40 @@ def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> N
                 (
                     "colab_stop_session",
                     lambda: svc.colab_stop_session(idempotency_key="", session_name="s1"),
+                ),
+                (
+                    "remote_host_start_session",
+                    lambda: svc.remote_host_start_session(
+                        idempotency_key="", host_id="tt_p150", session_name="s1"
+                    ),
+                ),
+                (
+                    "remote_host_run_cell",
+                    lambda: svc.remote_host_run_cell(
+                        idempotency_key="", host_id="tt_p150", session_name="s1", code="print(1)"
+                    ),
+                ),
+                (
+                    "remote_host_ssh_exec",
+                    lambda: svc.remote_host_ssh_exec(
+                        idempotency_key="", host_id="tt_p150", session_name="s1", command="uptime"
+                    ),
+                ),
+                (
+                    "remote_host_sync_files",
+                    lambda: svc.remote_host_sync_files(
+                        idempotency_key="",
+                        host_id="tt_p150",
+                        direction="upload",
+                        local_path="/tmp/a.py",
+                        remote_path="/home/user/a.py",
+                    ),
+                ),
+                (
+                    "remote_host_stop_session",
+                    lambda: svc.remote_host_stop_session(
+                        idempotency_key="", host_id="tt_p150", session_name="s1"
+                    ),
                 ),
             ]
             for tool_name, fn in mutating_calls:
@@ -2528,3 +2578,595 @@ def test_colab_mcp_tools_end_to_end_and_trace_logging(tmp_path: Path) -> None:
     assert run_cell_trace_resp[0]["omitted_base64_chars"] == len(
         base64.b64encode(_TINY_COLAB_PNG).decode("ascii")
     )
+
+
+def test_remote_ssh_host_mcp_tools_end_to_end_and_trace_logging(tmp_path: Path) -> None:
+    env = _seed_populated_env(tmp_path)
+    base_cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+    exp_cand_id: str = env["exp_cand_id"]
+    active_run_id: str = env["active_run_id"]
+
+    ssh_hosts = {
+        "tt_p150": RemoteSshHostConfig(
+            enabled=True,
+            ssh_target="devbox@tt-blackhole.tailnet.ts.net",
+            label="Tenstorrent Blackhole p150a",
+            hardware_sku="1xTT-Blackhole-p150a",
+            accelerator_family="tenstorrent",
+            gpu_count=1,
+            work_dir="~/reishi_work",
+            default_runtime_mode="docker",
+            docker_image="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest",
+            docker_extra_args=["--device=/dev/tenstorrent"],
+            tt_smi_bin="~/.tenstorrent-venv/bin/tt-smi",
+        ),
+        "cpu_dev": RemoteSshHostConfig(
+            enabled=True,
+            ssh_target="devbox@cpu-worker.tailnet.ts.net",
+            label="Tailscale CPU Worker",
+            hardware_sku="1xCPU-32c",
+            accelerator_family="cpu",
+            gpu_count=1,
+            work_dir="~/reishi_work",
+            default_runtime_mode="host",
+        ),
+    }
+    cfg = base_cfg.model_copy(
+        update={
+            "connectors": base_cfg.connectors.model_copy(update={"ssh_hosts": ssh_hosts}),
+        }
+    )
+
+    store = LocalArtifactStore(tmp_path / "ssh_host_artifacts")
+    write_db = DatabaseManager.from_config(cfg, role=DatabaseRole.MCP_OPERATOR, base_dir=base_dir)
+    parquet_root = (base_dir / cfg.analytics_db.local_parquet_root).resolve()
+    ttl_reader = DuckDBTelemetryReader(parquet_root=parquet_root, refresh_ttl_sec=60.0)
+    trace_logger = McpTraceLogger(cfg, base_dir=base_dir, session_id="sess_remote_ssh_mcp_e2e")
+
+    expected_png_b64 = base64.b64encode(_TINY_COLAB_PNG).decode("ascii")
+    recorded_cmds: list[tuple[list[str], str | None]] = []
+    active_remote_meta: dict[str, list[dict[str, Any]]] = {
+        "devbox@tt-blackhole.tailnet.ts.net": [],
+        "devbox@cpu-worker.tailnet.ts.net": [],
+    }
+    pid_counter = 5000
+
+    def mock_runner(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        **_kw: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal pid_counter
+        recorded_cmds.append((list(cmd), input))
+
+        if cmd[0] == "scp":
+            return subprocess.CompletedProcess(cmd, 0, stdout="scp transfer complete\n", stderr="")
+
+        assert cmd[0] == "ssh"
+        target = cmd[-2]
+        remote_cmd = cmd[-1]
+
+        # 1. Host probe
+        if "exec(base64.b64decode(sys.argv[1]).decode())" in remote_cmd:
+            if "tt-blackhole" in target:
+                probe_payload: dict[str, Any] = {
+                    "hostname": "tt-blackhole-01",
+                    "tailscale_ip": "100.64.0.15",
+                    "os_pretty": "Ubuntu 24.04.1 LTS",
+                    "kernel": "6.8.0-generic",
+                    "cpu_model": "AMD EPYC 9354P",
+                    "cpu_cores": 32,
+                    "ram_total_gb": 128.0,
+                    "ram_available_gb": 112.5,
+                    "disk_total_gb": 2000.0,
+                    "disk_free_gb": 1450.25,
+                    "docker_available": True,
+                    "docker_image_present": True,
+                    "tenstorrent_devices": ["/dev/tenstorrent/0"],
+                    "tt_smi_json": {
+                        "host_info": {"Driver": "TT-KMD 1.31.0"},
+                        "device_info": [
+                            {
+                                "smbus_telem": {
+                                    "BOARD_ID_HIGH": "0x1",
+                                    "BOARD_ID_LOW": "0x0000abcd",
+                                    "AICLK": "0x0546",
+                                    "TDP": "0x0078",
+                                    "TDC": "0x0032",
+                                    "ASIC_TEMPERATURE": "0x0320",
+                                    "FAN_RPM": "0x0bb8",
+                                }
+                            }
+                        ],
+                    },
+                    "nvidia_gpus": [],
+                    "active_sessions": active_remote_meta[target],
+                }
+            else:
+                probe_payload = {
+                    "hostname": "cpu-worker-01",
+                    "tailscale_ip": "100.64.0.22",
+                    "os_pretty": "Ubuntu 24.04.1 LTS",
+                    "kernel": "6.8.0-generic",
+                    "cpu_model": "Intel Xeon",
+                    "cpu_cores": 32,
+                    "ram_total_gb": 64.0,
+                    "ram_available_gb": 50.0,
+                    "disk_total_gb": 500.0,
+                    "disk_free_gb": 320.0,
+                    "docker_available": False,
+                    "docker_image_present": False,
+                    "tenstorrent_devices": [],
+                    "tt_smi_json": None,
+                    "nvidia_gpus": [],
+                    "active_sessions": active_remote_meta[target],
+                }
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps(probe_payload) + "\n", stderr=""
+            )
+
+        # 2. Deploy kernel.py / client.py / meta.json
+        if 'base64 -d > "$KDIR/kernel.py"' in remote_cmd:
+            active_remote_meta[target] = [
+                {
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "runtime_mode": "docker",
+                    "docker_container": "reishi-ssh-tt_p150-tt_exp1",
+                    "docker_image": ssh_hosts["tt_p150"].docker_image,
+                    "work_dir": "/home/user/reishi_work/tt_exp1",
+                    "created_at": datetime.now(UTC).isoformat(),
+                }
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        # 3. Launch docker or host daemon
+        if "docker run -d" in remote_cmd or "nohup" in remote_cmd:
+            pid_counter += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        # 4. Persistent Unix-socket kernel client call (ping / exec / shutdown)
+        if "client.py" in remote_cmd and input is not None:
+            req = json.loads(input)
+            action = req.get("action")
+            if action == "ping":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "pong": True,
+                            "pid": pid_counter,
+                            "cwd": "/home/user/reishi_work/tt_exp1",
+                        }
+                    ),
+                    stderr="",
+                )
+            if action == "shutdown":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"ok": True, "shutdown": True, "pid": pid_counter}),
+                    stderr="",
+                )
+            if action == "exec":
+                code = str(req.get("code") or "")
+                if "REISHI_REMOTE_SSH_BRIDGE_READY" in code:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "ok": True,
+                                "stdout": (
+                                    "Host: tt-blackhole-01 | Python: /opt/venv/bin/python3 (3.12.3)\n"
+                                    "Device: 1xTT-Blackhole-p150a (1 TT device(s), ttnn-ready)\n"
+                                    "REISHI_REMOTE_SSH_BRIDGE_READY host=tt_p150 session=tt_exp1 mode=docker run_id=tt_mcp_run_1\n"
+                                ),
+                                "stderr": "",
+                                "returncode": 0,
+                                "elapsed_ms": 14.2,
+                                "image_png_base64": None,
+                            }
+                        ),
+                        stderr="",
+                    )
+                img_val = expected_png_b64 if req.get("capture_image", True) else None
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "stdout": (
+                                "step=10 | loss=2.45 | val_bpb=1.20 | lr=0.0003 | tokens=262144 | flops=7.5e13 | mfu=0.41 | step_ms=98.0\n"
+                                "step=20 | loss=2.12 | val_bpb=1.06 | lr=0.0003 | tokens=524288 | flops=1.5e14 | mfu=0.44 | step_ms=94.0\n"
+                            ),
+                            "stderr": "",
+                            "returncode": 0,
+                            "elapsed_ms": 42.5,
+                            "image_png_base64": img_val,
+                        }
+                    ),
+                    stderr="",
+                )
+
+        # 5. List sessions via ~/.reishi_kernels/*/meta.json
+        if ".reishi_kernels/*/meta.json" in remote_cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(active_remote_meta[target]) + "\n",
+                stderr="",
+            )
+
+        # 6. Docker / SSH one-shot exec_shell
+        if "docker exec " in remote_cmd and "/bin/bash -lc" in remote_cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "TT Blackhole p150a ok\n"
+                    "step=30 | loss=1.94 | val_bpb=0.99 | lr=0.0003 | tokens=786432 | flops=2.25e14 | mfu=0.46 | step_ms=91.0\n"
+                ),
+                stderr="",
+            )
+
+        # 7. Cleanup on stop_session
+        if 'rm -rf "$KDIR"' in remote_cmd:
+            active_remote_meta[target] = []
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"unexpected cmd: {cmd}")
+
+    mgr = RemoteSshHostManager(
+        cfg,
+        base_dir=base_dir,
+        db=write_db,
+        artifact_store=store,
+        subprocess_runner=mock_runner,
+    )
+
+    try:
+        with ReishiMcpService(
+            cfg,
+            base_dir=base_dir,
+            write_db=write_db,
+            telemetry=ttl_reader,
+            ssh_host_manager=mgr,
+        ) as svc:
+            server = create_mcp_server(
+                cfg,
+                base_dir=base_dir,
+                service=svc,
+                trace_logger=trace_logger,
+            )
+
+            def _call(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], list[types.ImageContent]]:
+                res = asyncio.run(server.call_tool(name, args))
+                blocks = res.content if hasattr(res, "content") else res
+                txt = [b for b in blocks if isinstance(b, types.TextContent)]
+                imgs = [b for b in blocks if isinstance(b, types.ImageContent)]
+                assert len(txt) == 1
+                parsed = json.loads(txt[0].text)
+                assert isinstance(parsed, dict)
+                return parsed, imgs
+
+            # 1a. remote_host_probe(host_id="tt_p150")
+            single_probe, _ = _call("remote_host_probe", {"host_id": "tt_p150"})
+            assert single_probe["host_id"] == "tt_p150"
+            assert single_probe["reachable"] is True
+            assert single_probe["tailscale_ip"] == "100.64.0.15"
+            assert single_probe["docker_available"] is True
+            assert single_probe["docker_image_present"] is True
+            assert single_probe["tenstorrent_driver"] == "TT-KMD 1.31.0"
+            assert len(single_probe["tenstorrent_telemetry"]) == 1
+            assert single_probe["tenstorrent_telemetry"][0]["asic_temp_c"] == pytest.approx(50.0)
+
+            # 1b. remote_host_probe() with host_id=None probes all configured hosts
+            all_probes, _ = _call("remote_host_probe", {})
+            assert all_probes["count"] == 2
+            assert [h["host_id"] for h in all_probes["hosts"]] == ["cpu_dev", "tt_p150"]
+
+            # 2. remote_host_start_session -> Docker kernel + .ipynb + bridge cell + ClusterNode + Journal
+            started, _ = _call(
+                "remote_host_start_session",
+                {
+                    "idempotency_key": "ssh-start-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "runtime_mode": "auto",
+                    "experiment_id": exp_cand_id,
+                    "run_id": active_run_id,
+                    "bootstrap_export_cell": True,
+                    "create_notebook": True,
+                    "session_id": "mcp-remote-ssh-test",
+                },
+            )
+            assert started["host_id"] == "tt_p150"
+            assert started["session_name"] == "tt_exp1"
+            assert started["runtime_mode"] == "docker"
+            assert started["docker_container"] == "reishi-ssh-tt_p150-tt_exp1"
+            assert started["kernel_target"] == "ssh:tt_p150:tt_exp1"
+            assert started["bootstrap_ok"] is True
+            nb_id = started["notebook_id"]
+            assert isinstance(nb_id, str) and nb_id
+
+            # Idempotency deduplication: replay must not execute subprocess_runner again
+            cmds_after_start = len(recorded_cmds)
+            started_replay, _ = _call(
+                "remote_host_start_session",
+                {
+                    "idempotency_key": "ssh-start-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                },
+            )
+            assert started_replay == started
+            assert len(recorded_cmds) == cmds_after_start
+
+            # Verify ClusterNode, Notebook, and OperatorJournal entry
+            with orch_db.session() as sess:
+                node = sess.get(ClusterNode, "ssh-tt_p150")
+                assert node is not None
+                assert node.hardware_sku == "1xTT-Blackhole-p150a"
+                assert node.health_status == "healthy"
+
+                nb = sess.get(Notebook, nb_id)
+                assert nb is not None
+                assert nb.kernel_target == "ssh:tt_p150:tt_exp1"
+                nb_doc = json.loads(store.get_bytes(nb.notebook_uri).decode("utf-8"))
+                assert len(nb_doc["cells"]) == 2
+                assert "REISHI_REMOTE_SSH_BRIDGE_READY" in "".join(
+                    nb_doc["cells"][1]["outputs"][0]["text"]
+                )
+
+                journals = list(
+                    sess.execute(
+                        sa.select(OperatorJournal).where(
+                            OperatorJournal.session_id == "mcp-remote-ssh-test"
+                        )
+                    ).scalars()
+                )
+                assert len(journals) == 1
+                assert journals[0].action_type == "handoff_note"
+                assert "tt_p150:tt_exp1" in journals[0].summary
+
+            # 3. remote_host_list_sessions
+            listed, _ = _call("remote_host_list_sessions", {"host_id": "tt_p150"})
+            assert len(listed["configured_hosts"]) == 1
+            assert listed["configured_hosts"][0]["host_id"] == "tt_p150"
+            assert len(listed["sessions"]) == 1
+            assert listed["sessions"][0]["session_name"] == "tt_exp1"
+            assert listed["sessions"][0]["notebook_id"] == nb_id
+
+            # 4. remote_host_run_cell -> PNG ImageContent + redacted text field + telemetry refresh + .ipynb cell
+            prev_refresh = svc.telemetry.get_lifecycle_stats()["refresh_count"]
+            cell_res, cell_imgs = _call(
+                "remote_host_run_cell",
+                {
+                    "idempotency_key": "ssh-cell-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "code": "reishi_log_step(10, 2.45, val_bpb=1.20)\nreishi_log_step(20, 2.12, val_bpb=1.06)",
+                    "run_id": "tt_mcp_run_1",
+                    "env": {"REISHI_RUN_ID": "tt_mcp_run_1"},
+                    "capture_image": True,
+                },
+            )
+            assert cell_res["mode"] == "kernel_exec"
+            assert cell_res["returncode"] == 0
+            assert cell_res["ingested_steps"] == 2
+            assert cell_res["ingested_evals"] >= 1
+            assert cell_res["notebook_id"] == nb_id
+            assert cell_res["cell_index"] == 2
+            assert cell_res["image_png_base64"] == (
+                f"<image_content:{len(expected_png_b64)}_base64_chars>"
+            )
+            assert len(cell_imgs) == 1
+            assert cell_imgs[0].mime_type == "image/png"
+            assert base64.b64decode(cell_imgs[0].data) == _TINY_COLAB_PNG
+
+            # Idempotent replay of remote_host_run_cell still returns ImageContent without re-running subprocess
+            cmds_after_cell = len(recorded_cmds)
+            cell_replay, cell_replay_imgs = _call(
+                "remote_host_run_cell",
+                {
+                    "idempotency_key": "ssh-cell-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "code": "reishi_log_step(10, 2.45, val_bpb=1.20)\nreishi_log_step(20, 2.12, val_bpb=1.06)",
+                },
+            )
+            assert cell_replay == cell_res
+            assert len(cell_replay_imgs) == 1
+            assert base64.b64decode(cell_replay_imgs[0].data) == _TINY_COLAB_PNG
+            assert len(recorded_cmds) == cmds_after_cell
+
+            # DuckDB telemetry cache must have been invalidated & refreshed despite 60s TTL
+            assert svc.telemetry.get_lifecycle_stats()["refresh_count"] > prev_refresh
+            q_steps = svc.query_metrics_sql(
+                "SELECT step, train_loss FROM step_metrics "
+                "WHERE run_id = 'tt_mcp_run_1' ORDER BY step"
+            )
+            assert [int(r[0]) for r in q_steps["rows"]] == [10, 20]
+
+            # 5. remote_host_ssh_exec -> docker_exec + ingests step 30 + refreshes DuckDB + appends cell 3
+            prev_refresh_ssh = svc.telemetry.get_lifecycle_stats()["refresh_count"]
+            ssh_res, _ = _call(
+                "remote_host_ssh_exec",
+                {
+                    "idempotency_key": "ssh-exec-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "command": "python3 train_tt.py --step 30",
+                    "run_id": "tt_mcp_run_1",
+                },
+            )
+            assert ssh_res["mode"] == "docker_exec"
+            assert ssh_res["returncode"] == 0
+            assert ssh_res["ingested_steps"] == 1
+            assert ssh_res["notebook_id"] == nb_id
+            assert ssh_res["cell_index"] == 3
+            assert svc.telemetry.get_lifecycle_stats()["refresh_count"] > prev_refresh_ssh
+
+            cmds_after_exec = len(recorded_cmds)
+            ssh_replay, _ = _call(
+                "remote_host_ssh_exec",
+                {
+                    "idempotency_key": "ssh-exec-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "command": "python3 train_tt.py --step 30",
+                },
+            )
+            assert ssh_replay == ssh_res
+            assert len(recorded_cmds) == cmds_after_exec
+
+            q_steps_after_ssh = svc.query_metrics_sql(
+                "SELECT step FROM step_metrics WHERE run_id = 'tt_mcp_run_1' ORDER BY step"
+            )
+            assert [int(r[0]) for r in q_steps_after_ssh["rows"]] == [10, 20, 30]
+
+            # Verify .ipynb now has 4 cells (header, bridge, cell with display_data PNG, docker exec cell)
+            with orch_db.session() as sess:
+                nb_updated = sess.get(Notebook, nb_id)
+                assert nb_updated is not None
+                nb_doc2 = json.loads(store.get_bytes(nb_updated.notebook_uri).decode("utf-8"))
+                assert len(nb_doc2["cells"]) == 4
+                assert any(
+                    o.get("output_type") == "display_data" for o in nb_doc2["cells"][2]["outputs"]
+                )
+                assert "".join(nb_doc2["cells"][3]["source"]).startswith(
+                    "# %% [docker:reishi-ssh-tt_p150-tt_exp1]"
+                )
+
+            # 6. remote_host_sync_files (upload + download + idempotency replay)
+            local_script = tmp_path / "train_tt.py"
+            local_script.write_text("print('ttnn')\n", encoding="utf-8")
+            up_res, _ = _call(
+                "remote_host_sync_files",
+                {
+                    "idempotency_key": "ssh-up-1",
+                    "host_id": "tt_p150",
+                    "direction": "upload",
+                    "local_path": str(local_script),
+                    "remote_path": "~/reishi_work/tt_exp1/train_tt.py",
+                },
+            )
+            assert up_res["ok"] is True
+            assert up_res["direction"] == "upload"
+            assert up_res["host_id"] == "tt_p150"
+
+            cmds_after_up = len(recorded_cmds)
+            up_replay, _ = _call(
+                "remote_host_sync_files",
+                {
+                    "idempotency_key": "ssh-up-1",
+                    "host_id": "tt_p150",
+                    "direction": "upload",
+                    "local_path": str(local_script),
+                    "remote_path": "~/reishi_work/tt_exp1/train_tt.py",
+                },
+            )
+            assert up_replay == up_res
+            assert len(recorded_cmds) == cmds_after_up
+
+            local_ckpt = tmp_path / "tt_model.pt"
+            down_res, _ = _call(
+                "remote_host_sync_files",
+                {
+                    "idempotency_key": "ssh-down-1",
+                    "host_id": "tt_p150",
+                    "direction": "download",
+                    "local_path": str(local_ckpt),
+                    "remote_path": "~/reishi_work/tt_exp1/model.pt",
+                },
+            )
+            assert down_res["ok"] is True
+            assert down_res["direction"] == "download"
+
+            # 7. remote_host_stop_session (restart_only=True, then restart_only=False + idempotency)
+            restart_res, _ = _call(
+                "remote_host_stop_session",
+                {
+                    "idempotency_key": "ssh-restart-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "restart_only": True,
+                    "session_id": "mcp-remote-ssh-test",
+                },
+            )
+            assert restart_res["restarted"] is True
+            assert restart_res["runtime_mode"] == "docker"
+
+            stop_res, _ = _call(
+                "remote_host_stop_session",
+                {
+                    "idempotency_key": "ssh-stop-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "restart_only": False,
+                    "session_id": "mcp-remote-ssh-test",
+                },
+            )
+            assert stop_res["stopped"] is True
+            assert stop_res["docker_container_removed"] is True
+
+            cmds_after_stop = len(recorded_cmds)
+            stop_replay, _ = _call(
+                "remote_host_stop_session",
+                {
+                    "idempotency_key": "ssh-stop-1",
+                    "host_id": "tt_p150",
+                    "session_name": "tt_exp1",
+                    "restart_only": False,
+                },
+            )
+            assert stop_replay == stop_res
+            assert len(recorded_cmds) == cmds_after_stop
+
+            with orch_db.session() as sess:
+                journals_after = list(
+                    sess.execute(
+                        sa.select(OperatorJournal).where(
+                            OperatorJournal.session_id == "mcp-remote-ssh-test"
+                        )
+                    ).scalars()
+                )
+                assert len(journals_after) == 3
+                assert any("Restarted kernel for remote SSH session" in j.summary for j in journals_after)
+                assert any("Stopped remote SSH session" in j.summary for j in journals_after)
+    finally:
+        trace_logger.close()
+        ttl_reader.close()
+        write_db.dispose()
+        orch_db.dispose()
+
+    # Verify all 7 remote_host_* MCP tools were trace-logged with exact categories & stripped PNG
+    traces = read_mcp_traces(cfg, base_dir=base_dir, include_remote=False)
+    by_tool: dict[str, list[Any]] = {}
+    for rec in traces:
+        by_tool.setdefault(rec.tool_name, []).append(rec)
+
+    assert by_tool["remote_host_probe"][0].tool_category == "observe"
+    assert by_tool["remote_host_list_sessions"][0].tool_category == "observe"
+    for exec_tool in (
+        "remote_host_start_session",
+        "remote_host_run_cell",
+        "remote_host_ssh_exec",
+        "remote_host_sync_files",
+        "remote_host_stop_session",
+    ):
+        assert by_tool[exec_tool][0].tool_category == "execution"
+        assert by_tool[exec_tool][0].status == "ok"
+        assert by_tool[exec_tool][0].idempotency_key is not None
+
+    run_cell_trace_resp = by_tool["remote_host_run_cell"][0].response
+    assert isinstance(run_cell_trace_resp, list)
+    assert run_cell_trace_resp[0]["type"] == "image"
+    assert run_cell_trace_resp[0]["omitted_base64_chars"] == len(expected_png_b64)

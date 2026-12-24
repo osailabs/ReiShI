@@ -18,6 +18,7 @@ from reishi.common.config import (
     AuthConfig,
     AutoIngestConfig,
     ReishiConfig,
+    RemoteSshHostConfig,
     default_config_path,
     load_config,
 )
@@ -103,6 +104,7 @@ __all__ = [
     "PowerLawFrontier",
     "ProviderKind",
     "ReishiConfig",
+    "RemoteSshHostConfig",
     "ResolvedCredential",
     "RunStatus",
     "RunTier",

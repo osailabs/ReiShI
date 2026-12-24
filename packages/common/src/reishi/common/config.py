@@ -15,7 +15,7 @@ from reishi.common.auth import (
     ResolvedCredential,
     resolve_credential,
 )
-from reishi.common.enums import ProviderKind, RunTier, StorageMode
+from reishi.common.enums import ConnectorKind, ProviderKind, RunTier, StorageMode
 
 
 class _StrictModel(BaseModel):
@@ -101,10 +101,44 @@ class KaggleConnectorConfig(_StrictModel):
     checkpoint_interval_sec: int = Field(default=600, gt=0)
 
 
+class RemoteSshHostConfig(_StrictModel):
+    """Colab-style persistent notebook & training host accessed over Tailscale/OpenSSH."""
+
+    enabled: bool = True
+    ssh_target: str = Field(min_length=1)
+    port: int = Field(default=22, ge=1, le=65535)
+    label: str = ""
+    hardware_sku: str = "1xCPU"
+    accelerator_family: Literal["tenstorrent", "nvidia_gpu", "amd_gpu", "cpu"] = "cpu"
+    connector_kind: ConnectorKind = ConnectorKind.BARE_METAL
+    gpu_count: int = Field(default=1, ge=1)
+    work_dir: str = "~/reishi_work"
+    python_bin: str = "python3"
+    default_runtime_mode: Literal["host", "docker"] = "host"
+    docker_image: str = ""
+    docker_python_bin: str = "/opt/venv/bin/python3"
+    docker_extra_args: list[str] = Field(default_factory=list)
+    docker_home_mount_target: str = "/home/user"
+    tt_smi_bin: str = ""
+    allowed_tiers: list[RunTier] = Field(
+        default_factory=lambda: [
+            RunTier.T0_KERNEL_BENCH,
+            RunTier.T0_PROBE,
+            RunTier.OPT_LR_SWEEP,
+            RunTier.T1_PROXY,
+            RunTier.T2_SWEEP,
+            RunTier.WEIGHT_META_TRAIN,
+        ]
+    )
+    auto_ingest_logs: bool = True
+    ssh_connect_timeout_sec: int = Field(default=10, ge=1, le=120)
+
+
 class ConnectorsConfig(_StrictModel):
     ephemeral_relay: EphemeralRelayConfig = Field(default_factory=EphemeralRelayConfig)
     colab: ColabConnectorConfig = Field(default_factory=ColabConnectorConfig)
     kaggle: KaggleConnectorConfig = Field(default_factory=KaggleConnectorConfig)
+    ssh_hosts: dict[str, RemoteSshHostConfig] = Field(default_factory=dict)
 
 
 class ModelProviderEntry(_StrictModel):

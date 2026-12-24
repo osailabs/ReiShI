@@ -11,6 +11,7 @@ import {
   Plus,
   Radio,
   RotateCw,
+  Server,
   Square,
   Terminal,
 } from 'lucide-react';
@@ -23,6 +24,9 @@ import type {
   NotebookExecuteResult,
   NotebookGatewayStatus,
   NotebookItem,
+  RemoteHostConfigItem,
+  RemoteRuntimeModeOption,
+  RemoteSessionItem,
 } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -119,6 +123,51 @@ function mergeColabSession(
   return next;
 }
 
+function mergeRemoteSession(
+  existing: RemoteSessionItem[],
+  item: RemoteSessionItem,
+): RemoteSessionItem[] {
+  const idx = existing.findIndex(
+    (s) => s.host_id === item.host_id && s.session_name === item.session_name,
+  );
+  if (idx === -1) return [item, ...existing];
+  const next = [...existing];
+  next[idx] = { ...existing[idx], ...item };
+  return next;
+}
+
+function parseSshKernelTarget(
+  kernelTarget: string | undefined,
+): { hostId: string; sessionName: string } | null {
+  if (!kernelTarget || !kernelTarget.startsWith('ssh:')) return null;
+  const rest = kernelTarget.slice('ssh:'.length);
+  const sep = rest.indexOf(':');
+  if (sep <= 0 || sep === rest.length - 1) return null;
+  const hostId = rest.slice(0, sep).trim();
+  const sessionName = rest.slice(sep + 1).trim();
+  if (!hostId || !sessionName) return null;
+  return { hostId, sessionName };
+}
+
+function formatRemoteRuntimePill(
+  runtimeMode: string | undefined,
+  dockerImage: string | null | undefined,
+): string {
+  if (runtimeMode === 'docker') {
+    if (dockerImage && dockerImage.trim() !== '') {
+      if (dockerImage.toLowerCase().includes('tt-metalium')) {
+        return 'Docker: tt-metalium';
+      }
+      const withoutDigest = dockerImage.split('@')[0] ?? dockerImage;
+      const lastSegment = withoutDigest.split('/').pop() ?? withoutDigest;
+      const imageName = lastSegment.split(':')[0] ?? lastSegment;
+      return `Docker: ${imageName || dockerImage}`;
+    }
+    return 'Docker: accelerator';
+  }
+  return 'Host Python';
+}
+
 export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const [notebooks, setNotebooks] = useState<NotebookItem[]>([]);
   const [gateway, setGateway] = useState<NotebookGatewayStatus | null>(null);
@@ -156,6 +205,19 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const [launchingColab, setLaunchingColab] = useState(false);
   const [colabLaunchError, setColabLaunchError] = useState<string | null>(null);
 
+  // Tailscale SSH / Remote Accelerator Host state
+  const [remoteHosts, setRemoteHosts] = useState<RemoteHostConfigItem[]>([]);
+  const [remoteSessions, setRemoteSessions] = useState<RemoteSessionItem[]>([]);
+  const [showLaunchSsh, setShowLaunchSsh] = useState(false);
+  const [sshHostId, setSshHostId] = useState('');
+  const [sshSessionName, setSshSessionName] = useState('tt-research-1');
+  const [sshRuntimeMode, setSshRuntimeMode] = useState<RemoteRuntimeModeOption>('auto');
+  const [launchingSsh, setLaunchingSsh] = useState(false);
+  const [sshLaunchError, setSshLaunchError] = useState<string | null>(null);
+  const [restartingSshKernel, setRestartingSshKernel] = useState(false);
+  const [stoppingSshRuntime, setStoppingSshRuntime] = useState(false);
+  const [sshActionNotice, setSshActionNotice] = useState<string | null>(null);
+
   // Active Colab session strip & Live Follow
   const [liveFollow, setLiveFollow] = useState(false);
   const [restartingKernel, setRestartingKernel] = useState(false);
@@ -190,16 +252,39 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
     }
   }, []);
 
+  const refreshRemoteHosts = useCallback(async (ensureSession?: RemoteSessionItem) => {
+    const remoteRes = await reishiApi.getRemoteHosts().catch(() => null);
+    if (remoteRes) {
+      setRemoteHosts(remoteRes.configured_hosts);
+      setSshHostId((prev) => {
+        if (prev && remoteRes.configured_hosts.some((h) => h.host_id === prev)) return prev;
+        return remoteRes.configured_hosts[0]?.host_id ?? '';
+      });
+      setRemoteSessions(
+        ensureSession
+          ? mergeRemoteSession(remoteRes.sessions, ensureSession)
+          : remoteRes.sessions,
+      );
+    } else if (ensureSession) {
+      setRemoteSessions((prev) => mergeRemoteSession(prev, ensureSession));
+    }
+  }, []);
+
   const fetchListAndGateway = useCallback(
-    async (preferredNotebookId?: string, ensureSession?: ColabSessionItem) => {
+    async (
+      preferredNotebookId?: string,
+      ensureSession?: ColabSessionItem,
+      ensureRemoteSession?: RemoteSessionItem,
+    ) => {
       setLoading(true);
       setError(null);
       try {
-        const [nbRes, gwRes, colabAuthRes, colabSessRes] = await Promise.all([
+        const [nbRes, gwRes, colabAuthRes, colabSessRes, remoteHostsRes] = await Promise.all([
           reishiApi.getNotebooks(),
           reishiApi.getNotebookGatewayStatus().catch(() => null),
           reishiApi.getColabAuthStatus().catch(() => null),
           reishiApi.getColabSessions().catch(() => null),
+          reishiApi.getRemoteHosts().catch(() => null),
         ]);
         setNotebooks(nbRes.items);
         if (gwRes) setGateway(gwRes);
@@ -225,6 +310,22 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
           );
         } else if (ensureSession) {
           setColabSessions((prev) => mergeColabSession(prev, ensureSession));
+        }
+        if (remoteHostsRes) {
+          setRemoteHosts(remoteHostsRes.configured_hosts);
+          setSshHostId((prev) => {
+            if (prev && remoteHostsRes.configured_hosts.some((h) => h.host_id === prev)) {
+              return prev;
+            }
+            return remoteHostsRes.configured_hosts[0]?.host_id ?? '';
+          });
+          setRemoteSessions(
+            ensureRemoteSession
+              ? mergeRemoteSession(remoteHostsRes.sessions, ensureRemoteSession)
+              : remoteHostsRes.sessions,
+          );
+        } else if (ensureRemoteSession) {
+          setRemoteSessions((prev) => mergeRemoteSession(prev, ensureRemoteSession));
         }
         setSelectedId((prev) => {
           if (
@@ -254,6 +355,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
     setDetailLoading(true);
     setError(null);
     setColabActionNotice(null);
+    setSshActionNotice(null);
     dirtyCellsRef.current.clear();
     focusedCellRef.current = null;
     try {
@@ -261,7 +363,9 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       setDetail(res);
       setCellSources(res.cells.map((c) => c.source));
       setCellResults({});
-      setLiveFollow(Boolean(res.kernel_target?.startsWith('colab:')));
+      setLiveFollow(
+        Boolean(res.kernel_target?.startsWith('colab:') || res.kernel_target?.startsWith('ssh:')),
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setDetail(null);
@@ -528,6 +632,78 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
     }
   };
 
+  const handleLaunchSshRuntime = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetHostId = sshHostId || remoteHosts[0]?.host_id || '';
+    const cleanedName = sshSessionName.trim();
+    if (!targetHostId || !cleanedName) return;
+    setLaunchingSsh(true);
+    setSshLaunchError(null);
+    setError(null);
+    try {
+      const created = await reishiApi.startRemoteHostSession({
+        host_id: targetHostId,
+        session_name: cleanedName,
+        runtime_mode: sshRuntimeMode,
+        bootstrap_export_cell: true,
+        create_notebook: true,
+      });
+      setShowLaunchSsh(false);
+      const targetNotebookId = created.notebook_id ?? undefined;
+      await fetchListAndGateway(targetNotebookId, undefined, created);
+      if (targetNotebookId) {
+        if (targetNotebookId === selectedId) {
+          await fetchDetail(targetNotebookId);
+        } else {
+          setSelectedId(targetNotebookId);
+        }
+        setLiveFollow(true);
+      }
+    } catch (err) {
+      setSshLaunchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLaunchingSsh(false);
+    }
+  };
+
+  const handleRestartSshKernel = async (hostId: string, sessionName: string) => {
+    setRestartingSshKernel(true);
+    setSshActionNotice(null);
+    setError(null);
+    try {
+      const res = await reishiApi.stopRemoteHostSession(hostId, sessionName, {
+        restart_only: true,
+      });
+      setSshActionNotice(res.detail || `Kernel restarted for ${hostId}:${sessionName}.`);
+      await refreshRemoteHosts();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRestartingSshKernel(false);
+    }
+  };
+
+  const handleStopSshRuntime = async (hostId: string, sessionName: string) => {
+    setStoppingSshRuntime(true);
+    setSshActionNotice(null);
+    setError(null);
+    try {
+      const res = await reishiApi.stopRemoteHostSession(hostId, sessionName, {
+        restart_only: false,
+      });
+      setLiveFollow(false);
+      setSshActionNotice(res.detail || `Runtime ${hostId}:${sessionName} stopped.`);
+      setRemoteSessions((prev) =>
+        prev.filter((s) => !(s.host_id === hostId && s.session_name === sessionName)),
+      );
+      await refreshRemoteHosts();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStoppingSshRuntime(false);
+    }
+  };
+
   const handleCreateNotebook = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
@@ -604,6 +780,36 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
   const activeSshCommand = activeColabSessionName
     ? activeColabSession?.ssh_command || `ssh reishi-colab-${activeColabSessionName}`
     : null;
+
+  const activeSshTarget = parseSshKernelTarget(detail?.kernel_target);
+  const activeRemoteSession = activeSshTarget
+    ? remoteSessions.find(
+        (s) =>
+          (s.host_id === activeSshTarget.hostId &&
+            s.session_name === activeSshTarget.sessionName) ||
+          (detail?.notebook_id && s.notebook_id === detail.notebook_id),
+      ) ?? null
+    : null;
+  const activeRemoteHostConfig = activeSshTarget
+    ? remoteHosts.find((h) => h.host_id === activeSshTarget.hostId) ?? null
+    : null;
+  const activeRemoteHardware =
+    activeRemoteSession?.hardware_sku || activeRemoteHostConfig?.hardware_sku || null;
+  const activeRemoteRuntimeMode =
+    activeRemoteSession?.runtime_mode || activeRemoteHostConfig?.default_runtime_mode || 'host';
+  const activeRemoteDockerImage =
+    activeRemoteSession?.docker_image ?? activeRemoteHostConfig?.docker_image ?? null;
+  const activeRemoteSshCommand = activeSshTarget
+    ? activeRemoteSession?.ssh_command ||
+      (activeRemoteHostConfig?.ssh_target
+        ? activeRemoteHostConfig.port && activeRemoteHostConfig.port !== 22
+          ? `ssh -p ${activeRemoteHostConfig.port} ${activeRemoteHostConfig.ssh_target}`
+          : `ssh ${activeRemoteHostConfig.ssh_target}`
+        : `ssh ${activeSshTarget.hostId}`)
+    : null;
+  const selectedSshHostConfig =
+    remoteHosts.find((h) => h.host_id === sshHostId) ?? remoteHosts[0] ?? null;
+
   const effectiveOAuthUrl = colabOAuthUrl ?? colabAuth?.oauth_auth_url ?? null;
   const colabUsageSummary = colabAuth?.usage_summary ?? colabSessionsUsage ?? null;
 
@@ -653,7 +859,20 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
             <button
               type="button"
               onClick={() => {
+                setShowLaunchSsh((v) => !v);
+                setShowLaunchColab(false);
+                setShowCreate(false);
+              }}
+              className="telemetry-btn-subtle"
+            >
+              <Server className="h-3.5 w-3.5" />
+              Launch Tailscale SSH
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setShowLaunchColab((v) => !v);
+                setShowLaunchSsh(false);
                 setShowCreate(false);
               }}
               className="telemetry-btn-subtle"
@@ -666,6 +885,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
               onClick={() => {
                 setShowCreate((v) => !v);
                 setShowLaunchColab(false);
+                setShowLaunchSsh(false);
               }}
               className="telemetry-btn-primary"
             >
@@ -756,6 +976,176 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
           <div className="mt-2 font-mono text-[11px] text-rose-300">{colabOAuthError}</div>
         )}
       </div>
+
+      {/* Inline Launch Tailscale SSH Runtime Panel */}
+      {showLaunchSsh && (
+        <form
+          onSubmit={handleLaunchSshRuntime}
+          data-testid="launch-ssh-panel"
+          className="telemetry-panel space-y-3 border-emerald-400/25 p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h3 className="text-xs font-semibold text-white">
+                Launch Tailscale SSH Accelerator Runtime
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                Starts a persistent Python kernel over Tailscale SSH (Docker accelerator container or host Python), bootstraps the ReiShI telemetry export bridge, and opens a Live Follow notebook.
+              </p>
+            </div>
+            {selectedSshHostConfig && (
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <Badge tone="emerald" className="max-w-full overflow-hidden">
+                  <Cpu className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{selectedSshHostConfig.hardware_sku}</span>
+                </Badge>
+                <Badge tone="violet">
+                  default: {selectedSshHostConfig.default_runtime_mode}
+                </Badge>
+              </div>
+            )}
+          </div>
+
+          {remoteHosts.length === 0 ? (
+            <div
+              data-testid="launch-ssh-empty-hint"
+              className="space-y-2.5 rounded-lg border border-white/[0.08] bg-[#040507] p-3 text-xs text-slate-300"
+            >
+              <div className="font-medium text-slate-100">
+                No Tailscale SSH hosts configured yet
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Define one or more remote hosts under{' '}
+                <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] text-[#b4ccff]">
+                  [connectors.ssh_hosts.&lt;id&gt;]
+                </code>{' '}
+                in{' '}
+                <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] text-[#b4ccff]">
+                  config/reishi.toml
+                </code>{' '}
+                (e.g. a Tenstorrent Blackhole devbox or bare-metal GPU host), then refresh.
+              </p>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowLaunchSsh(false);
+                    setSshLaunchError(null);
+                  }}
+                  className="telemetry-btn-secondary"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="min-w-[240px] flex-1">
+                  <label
+                    htmlFor="ssh-host-select"
+                    className="mb-1 block font-mono text-[10px] uppercase text-slate-400"
+                  >
+                    Remote Host
+                  </label>
+                  <select
+                    id="ssh-host-select"
+                    value={sshHostId || remoteHosts[0]?.host_id || ''}
+                    onChange={(e) => setSshHostId(e.target.value)}
+                    className="telemetry-input w-full font-mono text-xs"
+                  >
+                    {remoteHosts.map((host) => (
+                      <option key={host.host_id} value={host.host_id}>
+                        {`${host.host_id} — ${host.hardware_sku} (${host.ssh_target})`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="min-w-[180px] flex-1">
+                  <label
+                    htmlFor="ssh-session-name"
+                    className="mb-1 block font-mono text-[10px] uppercase text-slate-400"
+                  >
+                    Session Name
+                  </label>
+                  <input
+                    id="ssh-session-name"
+                    type="text"
+                    required
+                    value={sshSessionName}
+                    onChange={(e) => setSshSessionName(e.target.value)}
+                    placeholder="tt-research-1"
+                    className="telemetry-input w-full font-mono text-xs"
+                  />
+                </div>
+
+                <div className="min-w-[220px]">
+                  <label
+                    htmlFor="ssh-runtime-mode"
+                    className="mb-1 block font-mono text-[10px] uppercase text-slate-400"
+                  >
+                    Runtime Mode
+                  </label>
+                  <select
+                    id="ssh-runtime-mode"
+                    value={sshRuntimeMode}
+                    onChange={(e) =>
+                      setSshRuntimeMode(e.target.value as RemoteRuntimeModeOption)
+                    }
+                    className="telemetry-input w-full font-mono text-xs"
+                  >
+                    <option value="auto">Auto (Host Default)</option>
+                    <option value="docker">Docker (tt-metalium / Accelerator)</option>
+                    <option value="host">Host Python</option>
+                  </select>
+                </div>
+              </div>
+
+              {selectedSshHostConfig && (
+                <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10.5px] text-slate-400">
+                  <span className="truncate" title={selectedSshHostConfig.work_dir}>
+                    work_dir: {selectedSshHostConfig.work_dir}
+                  </span>
+                  {selectedSshHostConfig.docker_image && (
+                    <span
+                      className="min-w-0 max-w-full truncate text-slate-500"
+                      title={selectedSshHostConfig.docker_image}
+                    >
+                      image: {selectedSshHostConfig.docker_image}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {sshLaunchError && (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 font-mono text-[11px] text-rose-200">
+                  {sshLaunchError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="submit" disabled={launchingSsh} className="telemetry-btn-primary">
+                  <Server className="h-3.5 w-3.5" />
+                  {launchingSsh
+                    ? 'Starting SSH Runtime…'
+                    : 'Start SSH Runtime & Auto-Attach Notebook'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowLaunchSsh(false);
+                    setSshLaunchError(null);
+                  }}
+                  className="telemetry-btn-secondary"
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
+          )}
+        </form>
+      )}
 
       {/* Inline Launch Colab Runtime Panel */}
       {showLaunchColab && (
@@ -959,21 +1349,51 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
               {notebooks.map((nb) => {
                 const active = nb.notebook_id === selectedId;
                 const isColab = Boolean(nb.kernel_target?.startsWith('colab:'));
+                const sshTarget = parseSshKernelTarget(nb.kernel_target);
+                const isSsh = Boolean(sshTarget);
+                const matchedSshSession = sshTarget
+                  ? remoteSessions.find(
+                      (s) =>
+                        s.host_id === sshTarget.hostId &&
+                        s.session_name === sshTarget.sessionName,
+                    )
+                  : null;
+                const matchedSshHost = sshTarget
+                  ? remoteHosts.find((h) => h.host_id === sshTarget.hostId)
+                  : null;
+                const sshHardware =
+                  matchedSshSession?.hardware_sku ?? matchedSshHost?.hardware_sku ?? null;
                 return (
                   <button
                     key={nb.notebook_id}
                     type="button"
                     onClick={() => setSelectedId(nb.notebook_id)}
-                    className={`w-full px-3.5 py-3 text-left transition ${
+                    className={`w-full min-w-0 px-3.5 py-3 text-left transition ${
                       active
                         ? 'border-l-2 border-[#93b4ff] bg-[#93b4ff]/[0.08]'
                         : 'hover:bg-white/[0.025]'
                     }`}
                   >
                     <div className="truncate text-xs font-semibold text-slate-100">{nb.title}</div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                    <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
+                      {isColab && <Badge tone="blue">Colab</Badge>}
+                      {isSsh && <Badge tone="violet">SSH</Badge>}
+                      {isSsh && sshHardware && (
+                        <Badge tone="emerald" className="max-w-full overflow-hidden">
+                          <span className="truncate" title={sshHardware}>
+                            {sshHardware}
+                          </span>
+                        </Badge>
+                      )}
                       {nb.kernel_target && (
-                        <Badge tone={isColab ? 'emerald' : 'blue'}>{nb.kernel_target}</Badge>
+                        <Badge
+                          tone={isColab ? 'emerald' : isSsh ? 'cyan' : 'blue'}
+                          className="max-w-full overflow-hidden"
+                        >
+                          <span className="truncate" title={nb.kernel_target}>
+                            {nb.kernel_target}
+                          </span>
+                        </Badge>
                       )}
                       {typeof nb.cell_count === 'number' && (
                         <span className="font-mono text-[10px] text-slate-500">
@@ -988,7 +1408,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
           </div>
 
           {/* Active Notebook Cells */}
-          <div className="space-y-4 xl:col-span-9">
+          <div className="min-w-0 space-y-4 xl:col-span-9">
             {detailLoading ? (
               <div className="telemetry-panel flex h-48 items-center justify-center font-mono text-xs text-slate-400">
                 Loading notebook cells…
@@ -996,11 +1416,17 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
             ) : detail ? (
               <>
                 <div className="telemetry-panel flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-100">{detail.title}</h3>
-                    <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-slate-400">
-                      <span>{detail.notebook_id}</span>
-                      {detail.kernel_target && <Badge tone="cyan">{detail.kernel_target}</Badge>}
+                  <div className="min-w-0 flex-1">
+                    <h3 className="truncate text-sm font-semibold text-slate-100">
+                      {detail.title}
+                    </h3>
+                    <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-2 font-mono text-[10px] text-slate-400">
+                      <span className="truncate">{detail.notebook_id}</span>
+                      {detail.kernel_target && (
+                        <Badge tone="cyan" className="max-w-full overflow-hidden">
+                          <span className="truncate">{detail.kernel_target}</span>
+                        </Badge>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1127,6 +1553,147 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                         className="rounded-md border border-[#34d399]/25 bg-[#34d399]/[0.07] px-3 py-1.5 font-mono text-[11px] text-[#34d399]"
                       >
                         {colabActionNotice}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Active Tailscale SSH / Tenstorrent Session Strip */}
+                {activeSshTarget && (
+                  <div
+                    data-testid="active-ssh-strip"
+                    className="telemetry-panel space-y-2.5 border-emerald-400/25 bg-[#070a10] px-4 py-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <Badge tone="violet" className="max-w-full overflow-hidden">
+                          <Server className="h-3 w-3 shrink-0" />
+                          <span className="truncate">
+                            {activeSshTarget.hostId} : {activeSshTarget.sessionName}
+                          </span>
+                        </Badge>
+                        {activeRemoteHardware && (
+                          <Badge tone="emerald" className="max-w-full overflow-hidden">
+                            <Cpu className="h-3 w-3 shrink-0" />
+                            <span className="truncate" title={activeRemoteHardware}>
+                              {activeRemoteHardware}
+                            </span>
+                          </Badge>
+                        )}
+                        <Badge
+                          tone={activeRemoteRuntimeMode === 'docker' ? 'cyan' : 'slate'}
+                          className="max-w-full overflow-hidden"
+                        >
+                          <span
+                            className="truncate"
+                            title={activeRemoteDockerImage ?? activeRemoteRuntimeMode}
+                          >
+                            {formatRemoteRuntimePill(
+                              activeRemoteRuntimeMode,
+                              activeRemoteDockerImage,
+                            )}
+                          </span>
+                        </Badge>
+                        {activeRemoteSession?.status ? (
+                          <Badge
+                            tone={
+                              activeRemoteSession.status === 'running' ||
+                              activeRemoteSession.status === 'ready'
+                                ? 'emerald'
+                                : 'amber'
+                            }
+                          >
+                            {activeRemoteSession.status}
+                          </Badge>
+                        ) : (
+                          <Badge tone="slate">detached</Badge>
+                        )}
+                        {activeRemoteSshCommand && (
+                          <div className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#040507] px-2.5 py-1 font-mono text-[11px] text-slate-200">
+                            <Terminal className="h-3 w-3 shrink-0 text-[#93b4ff]" />
+                            <code
+                              data-testid="ssh-host-command"
+                              className="truncate"
+                              title={activeRemoteSshCommand}
+                            >
+                              {activeRemoteSshCommand}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySshCommand(activeRemoteSshCommand)}
+                              aria-label="Copy SSH command"
+                              className="ml-1 inline-flex shrink-0 items-center gap-1 text-[10px] text-slate-400 transition hover:text-white"
+                            >
+                              {copiedSsh ? (
+                                <>
+                                  <Check className="h-3 w-3 text-[#34d399]" />
+                                  <span className="text-[#34d399]">Copied</span>
+                                </>
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          aria-pressed={liveFollow}
+                          onClick={() => setLiveFollow((v) => !v)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                            liveFollow
+                              ? 'border-[#34d399]/40 bg-[#34d399]/10 text-[#34d399] hover:bg-[#34d399]/15'
+                              : 'border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/20 hover:text-white'
+                          }`}
+                        >
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              liveFollow ? 'animate-pulse bg-[#34d399]' : 'bg-slate-500'
+                            }`}
+                          />
+                          Live Follow
+                        </button>
+                        <button
+                          type="button"
+                          disabled={restartingSshKernel || stoppingSshRuntime}
+                          onClick={() =>
+                            void handleRestartSshKernel(
+                              activeSshTarget.hostId,
+                              activeSshTarget.sessionName,
+                            )
+                          }
+                          className="telemetry-btn-secondary"
+                        >
+                          <RotateCw
+                            className={`h-3.5 w-3.5 ${restartingSshKernel ? 'animate-spin' : ''}`}
+                          />
+                          {restartingSshKernel ? 'Restarting…' : 'Restart Kernel'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={stoppingSshRuntime || restartingSshKernel}
+                          onClick={() =>
+                            void handleStopSshRuntime(
+                              activeSshTarget.hostId,
+                              activeSshTarget.sessionName,
+                            )
+                          }
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:border-rose-400/50 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <Square className="h-3 w-3" />
+                          {stoppingSshRuntime ? 'Stopping…' : 'Stop Runtime'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {sshActionNotice && (
+                      <div
+                        data-testid="ssh-action-notice"
+                        className="rounded-md border border-[#34d399]/25 bg-[#34d399]/[0.07] px-3 py-1.5 font-mono text-[11px] text-[#34d399]"
+                      >
+                        {sshActionNotice}
                       </div>
                     )}
                   </div>
@@ -1283,7 +1850,7 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                                     ? `Out [${cell.execution_count}]`
                                     : 'Cell Output'}
                                 </span>
-                                {liveFollow && activeColabSessionName && (
+                                {liveFollow && (activeColabSessionName || activeSshTarget) && (
                                   <span className="text-[#34d399]">live synced</span>
                                 )}
                               </div>

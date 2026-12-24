@@ -791,3 +791,145 @@ export interface ColabStopSessionResponse {
   ok: boolean;
   detail: string;
 }
+
+export type RemoteRuntimeMode = 'host' | 'docker';
+export type RemoteRuntimeModeOption = 'auto' | RemoteRuntimeMode;
+
+export interface RemoteHostConfigItem {
+  host_id: string;
+  label: string;
+  ssh_target: string;
+  port: number;
+  hardware_sku: string;
+  accelerator_family: string;
+  connector_kind: string;
+  default_runtime_mode: RemoteRuntimeMode | string;
+  docker_image: string | null;
+  gpu_count: number;
+  work_dir: string;
+  allowed_tiers: string[];
+}
+
+export interface RemoteSessionItem {
+  host_id: string;
+  session_name: string;
+  ssh_target: string;
+  ssh_command: string;
+  kernel_target: string;
+  runtime_mode: RemoteRuntimeMode;
+  docker_container?: string | null;
+  docker_image?: string | null;
+  hardware_sku: string;
+  accelerator_family: string;
+  status: string;
+  work_dir: string;
+  notebook_id?: string | null;
+  linked_experiment_id?: string | null;
+  linked_run_id?: string | null;
+  bootstrap_ok?: boolean | null;
+  pid?: number | null;
+  created_at?: string | null;
+}
+
+export interface RemoteHostListResponse {
+  configured_hosts: RemoteHostConfigItem[];
+  sessions: RemoteSessionItem[];
+}
+
+export interface TenstorrentDeviceTelemetryItem {
+  device_index: number;
+  board_id?: string | null;
+  aiclk_mhz?: number | null;
+  tdp_watts?: number | null;
+  tdc_amps?: number | null;
+  asic_temp_c?: number | null;
+  fan_rpm?: number | null;
+  ddr_status?: string | null;
+  enabled_tensix_cols?: number | null;
+}
+
+export interface RemoteHostProbeResponse {
+  host_id: string;
+  label: string;
+  ssh_target: string;
+  port: number;
+  reachable: boolean;
+  hostname?: string | null;
+  tailscale_ip?: string | null;
+  os_pretty?: string | null;
+  kernel?: string | null;
+  cpu_model?: string | null;
+  cpu_cores?: number | null;
+  ram_total_gb?: number | null;
+  ram_available_gb?: number | null;
+  disk_total_gb?: number | null;
+  disk_free_gb?: number | null;
+  hardware_sku: string;
+  accelerator_family: string;
+  connector_kind: string;
+  default_runtime_mode: RemoteRuntimeMode | string;
+  docker_image?: string | null;
+  docker_available: boolean;
+  docker_image_present: boolean;
+  tenstorrent_devices: string[];
+  tenstorrent_driver: string | null;
+  tenstorrent_telemetry: TenstorrentDeviceTelemetryItem[];
+  nvidia_gpus: string[];
+  active_sessions: string[];
+  latency_ms?: number | null;
+  detail: string;
+}
+
+export interface StartRemoteSessionRequest {
+  host_id: string;
+  session_name: string;
+  runtime_mode?: RemoteRuntimeModeOption;
+  docker_image?: string | null;
+  experiment_id?: string | null;
+  run_id?: string | null;
+  bootstrap_export_cell?: boolean;
+  create_notebook?: boolean;
+}
+
+export interface ExecRemoteSessionRequest {
+  mode?: 'kernel' | 'shell';
+  code_or_command: string;
+  in_container?: boolean | null;
+  notebook_id?: string | null;
+  run_id?: string | null;
+  eval_suite_id?: string | null;
+  timeout_sec?: number;
+  ingest_logs?: boolean | null;
+  append_to_notebook?: boolean;
+  capture_image?: boolean;
+}
+
+export interface RemoteExecResponse {
+  host_id: string;
+  session_name: string;
+  mode: string;
+  runtime_mode?: RemoteRuntimeMode | string;
+  source: string;
+  stdout: string;
+  stderr: string;
+  returncode: number;
+  elapsed_ms: number;
+  image_png_base64?: string | null;
+  ingested_steps: number;
+  ingested_evals: number;
+  ingested_incidents: number;
+  notebook_id?: string | null;
+  cell_index?: number | null;
+}
+
+export interface StopRemoteSessionRequest {
+  restart_only?: boolean;
+}
+
+export interface RemoteStopSessionResponse {
+  host_id: string;
+  session_name: string;
+  action: string;
+  ok: boolean;
+  detail: string;
+}

@@ -80,6 +80,37 @@ default_weekly_gpu_quota_hours = 30.0
 checkpoint_interval_sec = 600
 
 # ---------------------------------------------------------------------------
+# Tailscale / OpenSSH Colab-Style Remote Notebook & Accelerator Hosts
+# Uncomment and customize to drive remote devboxes, GPU workstations, or
+# Tenstorrent (e.g. Blackhole p150a + tt-metalium Docker) hosts like Colab!
+# ---------------------------------------------------------------------------
+# [connectors.ssh_hosts.devbox]
+# enabled = true
+# ssh_target = "devbox@devbox"
+# label = "Tailscale Devbox (Tenstorrent Blackhole p150a)"
+# hardware_sku = "1xTT-Blackhole-p150a"
+# accelerator_family = "tenstorrent"
+# connector_kind = "tenstorrent"
+# gpu_count = 1
+# work_dir = "~/reishi_work"
+# python_bin = "python3"
+# default_runtime_mode = "docker" # "docker" (tt-metalium container) | "host"
+# docker_image = "ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc"
+# docker_python_bin = "/opt/venv/bin/python3"
+# docker_extra_args = [
+#   "--privileged",
+#   "--log-driver", "none",
+#   "--device=/dev/tenstorrent:/dev/tenstorrent",
+#   "--volume=/dev/hugepages-1G:/dev/hugepages-1G",
+#   "--network=host",
+#   "--security-opt", "label=disable",
+# ]
+# docker_home_mount_target = "/home/user"
+# tt_smi_bin = "~/.tenstorrent-venv/bin/tt-smi"
+# allowed_tiers = ["T0_kernel_bench", "T0_probe", "opt_lr_sweep", "T1_proxy", "T2_sweep", "weight_meta_train"]
+# auto_ingest_logs = true
+
+# ---------------------------------------------------------------------------
 # Pluggable AI Model & Frontier Subscription Providers (ACP/AGY + Local APIs)
 # ---------------------------------------------------------------------------
 [model_providers.acp_agy]

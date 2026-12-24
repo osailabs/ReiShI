@@ -77,6 +77,8 @@ _OBSERVE_TOOLS: frozenset[str] = frozenset(
         "refresh_telemetry_cache",
         "colab_auth_status",
         "colab_list_sessions",
+        "remote_host_probe",
+        "remote_host_list_sessions",
     }
 )
 _ARCHIVE_TOOLS: frozenset[str] = frozenset(
@@ -118,6 +120,11 @@ _EXECUTION_TOOLS: frozenset[str] = frozenset(
         "colab_ssh_exec",
         "colab_sync_files",
         "colab_stop_session",
+        "remote_host_start_session",
+        "remote_host_run_cell",
+        "remote_host_ssh_exec",
+        "remote_host_sync_files",
+        "remote_host_stop_session",
     }
 )
 _SWEEP_TOOLS: frozenset[str] = frozenset({"plan_sweep", "list_sweeps", "advance_sweep"})

@@ -22,6 +22,7 @@ import type {
   DatasetExportFormat,
   DatasetExportSummaryResponse,
   ExecColabSessionRequest,
+  ExecRemoteSessionRequest,
   ExperimentItem,
   ExperimentsResponse,
   FrontierViewResponse,
@@ -43,13 +44,20 @@ import type {
   ProvidersResponse,
   RelayBootstrapRequest,
   RelayBootstrapResponse,
+  RemoteExecResponse,
+  RemoteHostListResponse,
+  RemoteHostProbeResponse,
+  RemoteSessionItem,
+  RemoteStopSessionResponse,
   ResolveIncidentPayload,
   RunsResponse,
   RunTelemetryResponse,
   SealedAuditAlertsResponse,
   SealedAuditResultsResponse,
   StartColabSessionRequest,
+  StartRemoteSessionRequest,
   StopColabSessionRequest,
+  StopRemoteSessionRequest,
 } from './types';
 
 export class ApiError extends Error {
@@ -268,6 +276,53 @@ export const reishiApi = {
   stopColabSession: (sessionName: string, body: StopColabSessionRequest = {}) =>
     requestJson<ColabStopSessionResponse>(
       `/api/colab/sessions/${encodeURIComponent(sessionName)}/stop`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  getRemoteHosts: () => requestJson<RemoteHostListResponse>('/api/remote-hosts'),
+
+  probeRemoteHost: (hostId: string) =>
+    requestJson<RemoteHostProbeResponse>(
+      `/api/remote-hosts/${encodeURIComponent(hostId)}/probe`,
+      {
+        method: 'POST',
+      },
+    ),
+
+  getRemoteHostSessions: (hostId?: string) =>
+    requestJson<RemoteHostListResponse>(
+      `/api/remote-hosts/sessions${buildQuery({ host_id: hostId })}`,
+    ),
+
+  startRemoteHostSession: (body: StartRemoteSessionRequest) =>
+    requestJson<RemoteSessionItem>('/api/remote-hosts/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  execRemoteHostSession: (
+    hostId: string,
+    sessionName: string,
+    body: ExecRemoteSessionRequest,
+  ) =>
+    requestJson<RemoteExecResponse>(
+      `/api/remote-hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionName)}/exec`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  stopRemoteHostSession: (
+    hostId: string,
+    sessionName: string,
+    body: StopRemoteSessionRequest = {},
+  ) =>
+    requestJson<RemoteStopSessionResponse>(
+      `/api/remote-hosts/${encodeURIComponent(hostId)}/sessions/${encodeURIComponent(sessionName)}/stop`,
       {
         method: 'POST',
         body: JSON.stringify(body),

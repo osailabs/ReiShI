@@ -48,6 +48,7 @@ from reishi.connectors.literature_feed import (
     LiteratureIngestBatch,
     LiteratureItem,
 )
+from reishi.connectors.ssh_host import RemoteSshHostManager
 from reishi.corpus.dataset_export import DatasetExportOptions, ExportFormat, RsiDatasetExporter
 from reishi.eval.metrics import ArchiveNoiseModel
 from reishi.mcp.charts import ChartRenderResult, ChartView, FrontierXAxis, render_frontier_chart
@@ -262,6 +263,7 @@ class ReishiMcpService:
         write_db: DatabaseManager | None = None,
         telemetry: DuckDBTelemetryReader | None = None,
         colab_manager: ColabCliManager | None = None,
+        ssh_host_manager: RemoteSshHostManager | None = None,
     ) -> None:
         self.cfg = cfg
         self.base_dir = base_dir
@@ -270,6 +272,8 @@ class ReishiMcpService:
         self._owns_telemetry = telemetry is None
         self._colab_manager: ColabCliManager | None = colab_manager
         self._colab_lock = threading.Lock()
+        self._ssh_host_manager: RemoteSshHostManager | None = ssh_host_manager
+        self._ssh_host_lock = threading.Lock()
 
         if read_db is not None and read_db.role not in _ALLOWED_READ_ROLES:
             raise RolePermissionError(
@@ -319,6 +323,18 @@ class ReishiMcpService:
                         artifact_store=create_artifact_store(self.cfg, base_dir=self.base_dir),
                     )
         return self._colab_manager
+
+    def _get_ssh_host_manager(self) -> RemoteSshHostManager:
+        if self._ssh_host_manager is None:
+            with self._ssh_host_lock:
+                if self._ssh_host_manager is None:
+                    self._ssh_host_manager = RemoteSshHostManager(
+                        self.cfg,
+                        base_dir=self.base_dir,
+                        db=self.write_db,
+                        artifact_store=create_artifact_store(self.cfg, base_dir=self.base_dir),
+                    )
+        return self._ssh_host_manager
 
     def _get_cached_idem(self, op: str, key: str) -> dict[str, Any] | None:
         with self._idem_lock:
@@ -3320,6 +3336,234 @@ class ReishiMcpService:
                 )
             )
         return self._store_idem("colab_stop_session", idem_key, out)
+
+    # ------------------------------------------------------------------
+    # Tailscale / OpenSSH Remote Accelerator & Persistent Notebook Hosts
+    # ------------------------------------------------------------------
+
+    def remote_host_probe(self, *, host_id: str | None = None) -> dict[str, Any]:
+        mgr = self._get_ssh_host_manager()
+        if host_id is not None:
+            return mgr.probe_host(host_id).model_dump(mode="json")
+        probes = [mgr.probe_host(hid) for hid in sorted(mgr.configured_hosts())]
+        return {
+            "count": len(probes),
+            "hosts": [p.model_dump(mode="json") for p in probes],
+        }
+
+    def remote_host_list_sessions(self, *, host_id: str | None = None) -> dict[str, Any]:
+        return self._get_ssh_host_manager().list_sessions(host_id=host_id)
+
+    def remote_host_start_session(
+        self,
+        *,
+        idempotency_key: str,
+        host_id: str,
+        session_name: str,
+        runtime_mode: Literal["auto", "host", "docker"] = "auto",
+        docker_image: str | None = None,
+        experiment_id: str | None = None,
+        run_id: str | None = None,
+        bootstrap_export_cell: bool = True,
+        create_notebook: bool = True,
+        session_id: str = "mcp-remote-ssh",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("remote_host_start_session", idem_key)
+        if cached is not None:
+            return cached
+
+        mgr = self._get_ssh_host_manager()
+        info = mgr.start_session(
+            host_id,
+            session_name,
+            runtime_mode=runtime_mode,
+            docker_image=docker_image,
+            experiment_id=experiment_id,
+            run_id=run_id,
+            bootstrap_export_cell=bootstrap_export_cell,
+            create_notebook=create_notebook,
+            created_by="operator",
+        )
+        rationale_parts = [
+            f"Provisioned remote SSH runtime via MCP (mode={info.runtime_mode}, ssh={info.ssh_command})"
+        ]
+        if info.docker_container:
+            rationale_parts.append(f"container={info.docker_container}")
+        if info.notebook_id:
+            rationale_parts.append(f"notebook_id={info.notebook_id}")
+        if info.bootstrap_ok is not None:
+            rationale_parts.append(f"bootstrap_ok={info.bootstrap_ok}")
+        self.archive_write.record_journal_entry(
+            JournalEntryCreate(
+                session_id=session_id.strip() or "mcp-remote-ssh",
+                action_type="handoff_note",
+                summary=(
+                    f"Started remote SSH session '{info.host_id}:{info.session_name}' "
+                    f"({info.hardware_sku}, {info.runtime_mode})."
+                ),
+                rationale="; ".join(rationale_parts) + ".",
+                related_experiment_ids=[experiment_id] if experiment_id else [],
+                related_run_ids=[run_id] if run_id else [],
+            )
+        )
+        return self._store_idem(
+            "remote_host_start_session", idem_key, info.model_dump(mode="json")
+        )
+
+    def remote_host_run_cell(
+        self,
+        *,
+        idempotency_key: str,
+        host_id: str,
+        session_name: str,
+        code: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 300.0,
+        env: dict[str, str] | None = None,
+        capture_image: bool = True,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("remote_host_run_cell", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_ssh_host_manager().exec_cell(
+            host_id,
+            session_name,
+            code,
+            timeout_sec=timeout_sec,
+            env=env,
+            capture_image=capture_image,
+            notebook_id=notebook_id,
+            append_to_notebook=append_to_notebook,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            ingest_logs=ingest_logs,
+        )
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            self.telemetry.invalidate()
+            self.telemetry.refresh(force=True)
+        return self._store_idem(
+            "remote_host_run_cell", idem_key, result.model_dump(mode="json")
+        )
+
+    def remote_host_ssh_exec(
+        self,
+        *,
+        idempotency_key: str,
+        host_id: str,
+        session_name: str,
+        command: str,
+        in_container: bool | None = None,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 300.0,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("remote_host_ssh_exec", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_ssh_host_manager().exec_shell(
+            host_id,
+            session_name,
+            command,
+            in_container=in_container,
+            timeout_sec=timeout_sec,
+            notebook_id=notebook_id,
+            append_to_notebook=append_to_notebook,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            ingest_logs=ingest_logs,
+        )
+        if result.ingested_steps > 0 or result.ingested_evals > 0:
+            self.telemetry.invalidate()
+            self.telemetry.refresh(force=True)
+        return self._store_idem(
+            "remote_host_ssh_exec", idem_key, result.model_dump(mode="json")
+        )
+
+    def remote_host_sync_files(
+        self,
+        *,
+        idempotency_key: str,
+        host_id: str,
+        direction: Literal["upload", "download"],
+        local_path: str,
+        remote_path: str,
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("remote_host_sync_files", idem_key)
+        if cached is not None:
+            return cached
+
+        result = self._get_ssh_host_manager().sync_files(
+            host_id,
+            direction,
+            local_path,
+            remote_path,
+        )
+        return self._store_idem(
+            "remote_host_sync_files", idem_key, result.model_dump(mode="json")
+        )
+
+    def remote_host_stop_session(
+        self,
+        *,
+        idempotency_key: str,
+        host_id: str,
+        session_name: str,
+        restart_only: bool = False,
+        session_id: str = "mcp-remote-ssh",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("remote_host_stop_session", idem_key)
+        if cached is not None:
+            return cached
+
+        mgr = self._get_ssh_host_manager()
+        if restart_only:
+            out = mgr.restart_kernel(host_id, session_name)
+            self.archive_write.record_journal_entry(
+                JournalEntryCreate(
+                    session_id=session_id.strip() or "mcp-remote-ssh",
+                    action_type="handoff_note",
+                    summary=(
+                        f"Restarted kernel for remote SSH session "
+                        f"'{out['host_id']}:{out['session_name']}'."
+                    ),
+                    rationale=(
+                        f"Restarted persistent {out['runtime_mode']} kernel via MCP "
+                        f"remote_host_stop_session(restart_only=True)."
+                    ),
+                )
+            )
+        else:
+            out = mgr.stop_session(host_id, session_name)
+            self.archive_write.record_journal_entry(
+                JournalEntryCreate(
+                    session_id=session_id.strip() or "mcp-remote-ssh",
+                    action_type="handoff_note",
+                    summary=(
+                        f"Stopped remote SSH session "
+                        f"'{out['host_id']}:{out['session_name']}'."
+                    ),
+                    rationale=(
+                        f"Stopped remote SSH session via MCP "
+                        f"(runtime_mode={out['runtime_mode']}, "
+                        f"docker_container_removed={out['docker_container_removed']})."
+                    ),
+                )
+            )
+        return self._store_idem("remote_host_stop_session", idem_key, out)
 
 
 __all__ = ["ReishiMcpService"]

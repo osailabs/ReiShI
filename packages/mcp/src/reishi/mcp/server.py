@@ -1442,6 +1442,176 @@ def create_mcp_server(
             )
         )
 
+    # ------------------------------------------------------------------
+    # Tailscale / OpenSSH Remote Accelerator & Persistent Notebook Hosts
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        description="Probe live hardware, RAM, disk, Docker, and Tenstorrent/NVIDIA accelerator telemetry over Tailscale/OpenSSH and register ClusterNodes."
+    )
+    def remote_host_probe(
+        host_id: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(svc.remote_host_probe(host_id=host_id))
+
+    @server.tool(
+        description="List configured Tailscale/OpenSSH hosts and active persistent remote notebook sessions enriched with ReiShI Notebook IDs."
+    )
+    def remote_host_list_sessions(
+        host_id: str | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(svc.remote_host_list_sessions(host_id=host_id))
+
+    @server.tool(
+        description="Start a persistent Colab-style Python kernel (host or Docker container) on a Tailscale/OpenSSH host, bootstrap the ReiShI export bridge, create a live .ipynb mirror, and register the ClusterNode."
+    )
+    def remote_host_start_session(
+        idempotency_key: str,
+        host_id: str,
+        session_name: str,
+        runtime_mode: Literal["auto", "host", "docker"] = "auto",
+        docker_image: str | None = None,
+        experiment_id: str | None = None,
+        run_id: str | None = None,
+        bootstrap_export_cell: bool = True,
+        create_notebook: bool = True,
+        session_id: str = "mcp-remote-ssh",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.remote_host_start_session(
+                idempotency_key=idempotency_key,
+                host_id=host_id,
+                session_name=session_name,
+                runtime_mode=runtime_mode,
+                docker_image=docker_image,
+                experiment_id=experiment_id,
+                run_id=run_id,
+                bootstrap_export_cell=bootstrap_export_cell,
+                create_notebook=create_notebook,
+                session_id=session_id,
+            )
+        )
+
+    @server.tool(
+        description="Execute Python code on a persistent remote SSH/Docker kernel, capture matplotlib PNGs, auto-ingest telemetry/incidents, refresh DuckDB cache, and mirror output to the session .ipynb."
+    )
+    def remote_host_run_cell(
+        idempotency_key: str,
+        host_id: str,
+        session_name: str,
+        code: str,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 300.0,
+        env: dict[str, str] | None = None,
+        capture_image: bool = True,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> list[types.ImageContent | types.TextContent]:
+        payload = svc.remote_host_run_cell(
+            idempotency_key=idempotency_key,
+            host_id=host_id,
+            session_name=session_name,
+            code=code,
+            notebook_id=notebook_id,
+            run_id=run_id,
+            eval_suite_id=eval_suite_id,
+            timeout_sec=timeout_sec,
+            env=env,
+            capture_image=capture_image,
+            ingest_logs=ingest_logs,
+            append_to_notebook=append_to_notebook,
+        )
+        blocks: list[types.ImageContent | types.TextContent] = []
+        img_b64 = payload.get("image_png_base64")
+        if isinstance(img_b64, str) and img_b64:
+            blocks.append(
+                types.ImageContent(
+                    type="image",
+                    data=img_b64,
+                    mime_type="image/png",
+                )
+            )
+            payload = {
+                **payload,
+                "image_png_base64": f"<image_content:{len(img_b64)}_base64_chars>",
+            }
+        blocks.append(types.TextContent(type="text", text=_json_text(payload)))
+        return blocks
+
+    @server.tool(
+        description="Execute a non-interactive shell/training command over Tailscale/OpenSSH (or inside the active Docker container), auto-ingest telemetry/incidents, refresh DuckDB cache, and mirror to .ipynb."
+    )
+    def remote_host_ssh_exec(
+        idempotency_key: str,
+        host_id: str,
+        session_name: str,
+        command: str,
+        in_container: bool | None = None,
+        notebook_id: str | None = None,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        timeout_sec: float = 300.0,
+        ingest_logs: bool | None = None,
+        append_to_notebook: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.remote_host_ssh_exec(
+                idempotency_key=idempotency_key,
+                host_id=host_id,
+                session_name=session_name,
+                command=command,
+                in_container=in_container,
+                notebook_id=notebook_id,
+                run_id=run_id,
+                eval_suite_id=eval_suite_id,
+                timeout_sec=timeout_sec,
+                ingest_logs=ingest_logs,
+                append_to_notebook=append_to_notebook,
+            )
+        )
+
+    @server.tool(
+        description="Upload or download files and directories between the local workspace and a Tailscale/OpenSSH remote host via scp."
+    )
+    def remote_host_sync_files(
+        idempotency_key: str,
+        host_id: str,
+        direction: Literal["upload", "download"],
+        local_path: str,
+        remote_path: str,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.remote_host_sync_files(
+                idempotency_key=idempotency_key,
+                host_id=host_id,
+                direction=direction,
+                local_path=local_path,
+                remote_path=remote_path,
+            )
+        )
+
+    @server.tool(
+        description="Stop a persistent remote SSH/Docker session (removing any Docker container and kernel state) or restart only its Python kernel."
+    )
+    def remote_host_stop_session(
+        idempotency_key: str,
+        host_id: str,
+        session_name: str,
+        restart_only: bool = False,
+        session_id: str = "mcp-remote-ssh",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.remote_host_stop_session(
+                idempotency_key=idempotency_key,
+                host_id=host_id,
+                session_name=session_name,
+                restart_only=restart_only,
+                session_id=session_id,
+            )
+        )
+
     return server
 
 

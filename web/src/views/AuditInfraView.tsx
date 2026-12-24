@@ -8,8 +8,10 @@ import {
   HardDrive,
   KeyRound,
   Lock,
+  RefreshCw,
   Server,
   ShieldCheck,
+  Terminal,
 } from 'lucide-react';
 import { ApiError, reishiApi } from '../api/client';
 import type {
@@ -19,7 +21,10 @@ import type {
   DivergenceAlertItem,
   ProvidersResponse,
   RelayBootstrapResponse,
+  RemoteHostListResponse,
+  RemoteHostProbeResponse,
   SealedEvalItem,
+  TenstorrentDeviceTelemetryItem,
 } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -28,6 +33,37 @@ import { formatBpb, formatTimestamp } from '../utils/format';
 
 interface AuditInfraViewProps {
   refreshToken: number;
+}
+
+function formatGbValue(value: number): string {
+  return Math.abs(value - Math.round(value)) < 0.05 ? String(Math.round(value)) : value.toFixed(1);
+}
+
+function formatTenstorrentTelemetryBadge(
+  driver: string | null,
+  dev: TenstorrentDeviceTelemetryItem,
+  totalDevices: number,
+): string {
+  const parts: string[] = [];
+  if (driver && driver.trim() !== '') {
+    parts.push(driver.toUpperCase().startsWith('TT-KMD') ? driver : `TT-KMD ${driver}`);
+  }
+  if (totalDevices > 1) {
+    parts.push(`#${dev.device_index}`);
+  }
+  if (dev.aiclk_mhz != null) {
+    parts.push(`${Math.round(dev.aiclk_mhz)} MHz`);
+  }
+  if (dev.asic_temp_c != null) {
+    parts.push(`${dev.asic_temp_c.toFixed(1)}°C`);
+  }
+  if (dev.tdp_watts != null) {
+    parts.push(`${Math.round(dev.tdp_watts)}W`);
+  }
+  if (dev.fan_rpm != null) {
+    parts.push(`${Math.round(dev.fan_rpm)} RPM`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : `Tenstorrent #${dev.device_index}`;
 }
 
 export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
@@ -48,6 +84,10 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
   const [providers, setProviders] = useState<ProvidersResponse | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [colabAuth, setColabAuth] = useState<ColabAuthStatus | null>(null);
+  const [remoteHostsData, setRemoteHostsData] = useState<RemoteHostListResponse | null>(null);
+  const [probingHostId, setProbingHostId] = useState<string | null>(null);
+  const [probeResults, setProbeResults] = useState<Record<string, RemoteHostProbeResponse>>({});
+  const [probeErrors, setProbeErrors] = useState<Record<string, string>>({});
   const [colabOAuthStarting, setColabOAuthStarting] = useState(false);
   const [colabOAuthPolling, setColabOAuthPolling] = useState(false);
   const [colabOAuthUrl, setColabOAuthUrl] = useState<string | null>(null);
@@ -92,16 +132,18 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
     setInfraLoading(true);
     setInfraError(null);
     try {
-      const [connRes, provRes, authRes, colabRes] = await Promise.all([
+      const [connRes, provRes, authRes, colabRes, remoteHostsRes] = await Promise.all([
         reishiApi.getConnectors(),
         reishiApi.getProviders(),
         reishiApi.getAuthStatus().catch(() => null),
         reishiApi.getColabAuthStatus().catch(() => null),
+        reishiApi.getRemoteHosts().catch(() => null),
       ]);
       setConnectors(connRes);
       setProviders(provRes);
       setAuthStatus(authRes);
       setColabAuth(colabRes);
+      setRemoteHostsData(remoteHostsRes);
       if (colabRes?.authenticated) {
         setColabOAuthPolling(false);
         setColabOAuthUrl(null);
@@ -118,6 +160,26 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       setInfraLoading(false);
     }
   }, []);
+
+  const handleProbeRemoteHost = async (hostId: string) => {
+    setProbingHostId(hostId);
+    setProbeErrors((prev) => {
+      const next = { ...prev };
+      delete next[hostId];
+      return next;
+    });
+    try {
+      const res = await reishiApi.probeRemoteHost(hostId);
+      setProbeResults((prev) => ({ ...prev, [hostId]: res }));
+    } catch (err) {
+      setProbeErrors((prev) => ({
+        ...prev,
+        [hostId]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setProbingHostId((cur) => (cur === hostId ? null : cur));
+    }
+  };
 
   const handleStartColabOAuth = async () => {
     setColabOAuthStarting(true);
@@ -665,6 +727,298 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
             )}
           </div>
         ) : null}
+      </div>
+
+      {/* Tailscale SSH & Accelerator Hosts */}
+      <div data-testid="remote-ssh-hosts-panel" className="telemetry-panel p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <Terminal className="h-4 w-4 shrink-0 text-emerald-400" />
+            <div className="min-w-0">
+              <h2 className="truncate text-sm font-medium tracking-tight text-white">
+                Tailscale SSH &amp; Accelerator Hosts
+              </h2>
+              <p className="truncate text-[11px] text-slate-400">
+                Persistent remote accelerator nodes reached over Tailscale SSH with live kernel sessions and container runtimes.
+              </p>
+            </div>
+          </div>
+          {remoteHostsData && remoteHostsData.configured_hosts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge tone="cyan">
+                {remoteHostsData.configured_hosts.length} host
+                {remoteHostsData.configured_hosts.length === 1 ? '' : 's'}
+              </Badge>
+              <Badge tone={remoteHostsData.sessions.length > 0 ? 'emerald' : 'slate'}>
+                {remoteHostsData.sessions.length} active session
+                {remoteHostsData.sessions.length === 1 ? '' : 's'}
+              </Badge>
+            </div>
+          )}
+        </div>
+
+        {!remoteHostsData || remoteHostsData.configured_hosts.length === 0 ? (
+          <EmptyState
+            title="No Tailscale SSH Hosts Configured"
+            description="Add [connectors.ssh_hosts.<id>] entries in config/reishi.toml to probe Tenstorrent, NVIDIA, or CPU hosts and launch live SSH notebooks."
+          />
+        ) : (
+          <div className="space-y-3">
+            {remoteHostsData.configured_hosts.map((host) => {
+              const probe = probeResults[host.host_id];
+              const probeError = probeErrors[host.host_id];
+              const isProbing = probingHostId === host.host_id;
+              const hostSessions = remoteHostsData.sessions.filter(
+                (s) => s.host_id === host.host_id,
+              );
+              const activeSessionCount = Math.max(
+                hostSessions.length,
+                probe?.active_sessions.length ?? 0,
+              );
+
+              const cpuRamParts: string[] = [];
+              if (probe?.cpu_cores != null) {
+                cpuRamParts.push(`${probe.cpu_cores} cores`);
+              }
+              if (probe?.ram_available_gb != null && probe?.ram_total_gb != null) {
+                cpuRamParts.push(
+                  `${formatGbValue(probe.ram_available_gb)} / ${formatGbValue(probe.ram_total_gb)} GB free`,
+                );
+              } else if (probe?.ram_total_gb != null) {
+                cpuRamParts.push(`${formatGbValue(probe.ram_total_gb)} GB RAM`);
+              }
+              const cpuRamSummary = cpuRamParts.length > 0 ? cpuRamParts.join(' · ') : '—';
+
+              const storageSummary =
+                probe?.disk_free_gb != null && probe?.disk_total_gb != null
+                  ? `${formatGbValue(probe.disk_free_gb)} / ${formatGbValue(probe.disk_total_gb)} GB free`
+                  : probe?.disk_free_gb != null
+                    ? `${formatGbValue(probe.disk_free_gb)} GB free`
+                    : '—';
+
+              const effectiveDockerImage = probe?.docker_image ?? host.docker_image;
+              const isTenstorrentHost = Boolean(
+                (effectiveDockerImage ?? '').toLowerCase().includes('tt-metalium') ||
+                  (probe?.accelerator_family ?? host.accelerator_family)
+                    .toLowerCase()
+                    .includes('tenstorrent') ||
+                  (probe?.tenstorrent_telemetry.length ?? 0) > 0 ||
+                  (probe?.tenstorrent_devices.length ?? 0) > 0,
+              );
+
+              return (
+                <div
+                  key={host.host_id}
+                  data-testid={`remote-host-card-${host.host_id}`}
+                  className="rounded-xl border border-white/[0.08] bg-[#040507] p-3.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="truncate font-mono text-xs font-semibold text-white">
+                          {host.host_id}
+                        </span>
+                        {host.label && host.label !== host.host_id && (
+                          <span className="truncate text-[11px] text-slate-400" title={host.label}>
+                            {host.label}
+                          </span>
+                        )}
+                        <Badge tone="emerald" className="max-w-full overflow-hidden">
+                          <Cpu className="h-3 w-3 shrink-0" />
+                          <span className="truncate" title={host.hardware_sku}>
+                            {host.hardware_sku}
+                          </span>
+                        </Badge>
+                        <Badge tone={host.default_runtime_mode === 'docker' ? 'cyan' : 'slate'}>
+                          {host.default_runtime_mode}
+                        </Badge>
+                        <Badge tone={activeSessionCount > 0 ? 'emerald' : 'slate'}>
+                          {activeSessionCount} active session{activeSessionCount === 1 ? '' : 's'}
+                        </Badge>
+                        {probe && (
+                          <Badge tone={probe.reachable ? 'emerald' : 'rose'}>
+                            {probe.reachable
+                              ? `reachable${probe.latency_ms != null ? ` · ${Math.round(probe.latency_ms)} ms` : ''}`
+                              : 'unreachable'}
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
+                        <span className="truncate" title={host.ssh_target}>
+                          {host.ssh_target}
+                          {host.port && host.port !== 22 ? `:${host.port}` : ''}
+                        </span>
+                        {host.docker_image && (
+                          <span
+                            className="min-w-0 max-w-full truncate text-slate-500"
+                            title={host.docker_image}
+                          >
+                            image: {host.docker_image}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isProbing}
+                      onClick={() => void handleProbeRemoteHost(host.host_id)}
+                      className="telemetry-btn-subtle shrink-0"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${isProbing ? 'animate-spin' : ''}`} />
+                      {isProbing ? 'Probing…' : 'Probe Host'}
+                    </button>
+                  </div>
+
+                  {probeError && (
+                    <div className="mt-2.5 rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 font-mono text-[11px] text-rose-200">
+                      {probeError}
+                    </div>
+                  )}
+
+                  {probe && (
+                    <div
+                      data-testid={`remote-host-probe-${host.host_id}`}
+                      className="mt-3 space-y-2.5 border-t border-white/[0.07] pt-3"
+                    >
+                      {!probe.reachable && (
+                        <div className="rounded-lg border border-rose-500/30 bg-rose-950/25 px-3 py-2 font-mono text-[11px] text-rose-200">
+                          {probe.detail || 'Remote SSH host probe failed.'}
+                        </div>
+                      )}
+
+                      <div className="grid gap-2.5 sm:grid-cols-3">
+                        <div className="telemetry-kpi-card min-w-0 p-2.5">
+                          <div className="font-mono text-[10px] uppercase text-slate-500">
+                            Tailscale IP &amp; Hostname
+                          </div>
+                          <div
+                            className="mt-1 truncate font-mono text-xs font-semibold text-white tabular-nums"
+                            title={probe.tailscale_ip ?? undefined}
+                          >
+                            {probe.tailscale_ip ?? '—'}
+                          </div>
+                          <div
+                            className="mt-0.5 truncate font-mono text-[10.5px] text-slate-400"
+                            title={
+                              [probe.hostname, probe.os_pretty].filter(Boolean).join(' · ') ||
+                              undefined
+                            }
+                          >
+                            {probe.hostname ?? host.ssh_target}
+                            {probe.os_pretty ? ` · ${probe.os_pretty}` : ''}
+                          </div>
+                        </div>
+
+                        <div className="telemetry-kpi-card min-w-0 p-2.5">
+                          <div className="font-mono text-[10px] uppercase text-slate-500">
+                            CPU &amp; RAM
+                          </div>
+                          <div
+                            className="mt-1 truncate font-mono text-xs font-semibold text-white tabular-nums"
+                            title={cpuRamSummary}
+                          >
+                            {cpuRamSummary}
+                          </div>
+                          <div
+                            className="mt-0.5 truncate font-mono text-[10.5px] text-slate-400"
+                            title={probe.cpu_model ?? undefined}
+                          >
+                            {probe.cpu_model ?? (probe.kernel ? `kernel ${probe.kernel}` : 'Host CPU')}
+                          </div>
+                        </div>
+
+                        <div className="telemetry-kpi-card min-w-0 p-2.5">
+                          <div className="font-mono text-[10px] uppercase text-slate-500">
+                            Storage
+                          </div>
+                          <div
+                            className="mt-1 truncate font-mono text-xs font-semibold text-white tabular-nums"
+                            title={storageSummary}
+                          >
+                            {storageSummary}
+                          </div>
+                          <div
+                            className="mt-0.5 truncate font-mono text-[10.5px] text-slate-400"
+                            title={probe.kernel ?? host.work_dir}
+                          >
+                            {probe.kernel ? `kernel ${probe.kernel}` : host.work_dir}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        {probe.tenstorrent_telemetry.map((dev) => {
+                          const labelText = formatTenstorrentTelemetryBadge(
+                            probe.tenstorrent_driver,
+                            dev,
+                            probe.tenstorrent_telemetry.length,
+                          );
+                          return (
+                            <Badge
+                              key={`${host.host_id}-tt-${dev.device_index}`}
+                              tone="violet"
+                              className="max-w-full overflow-hidden"
+                            >
+                              <Cpu className="h-3 w-3 shrink-0" />
+                              <span className="truncate" title={labelText}>
+                                {labelText}
+                              </span>
+                            </Badge>
+                          );
+                        })}
+
+                        {probe.tenstorrent_telemetry.length === 0 &&
+                          probe.tenstorrent_devices.length > 0 && (
+                            <Badge tone="violet" className="max-w-full overflow-hidden">
+                              <Cpu className="h-3 w-3 shrink-0" />
+                              <span className="truncate">
+                                {probe.tenstorrent_driver
+                                  ? `TT-KMD ${probe.tenstorrent_driver} · `
+                                  : ''}
+                                {probe.tenstorrent_devices.join(', ')}
+                              </span>
+                            </Badge>
+                          )}
+
+                        {probe.docker_available && probe.docker_image_present ? (
+                          <Badge tone="emerald">
+                            {isTenstorrentHost ? 'tt-metalium Docker Ready' : 'Docker Image Ready'}
+                          </Badge>
+                        ) : probe.docker_available && effectiveDockerImage ? (
+                          <Badge tone="amber">Docker Ready (Image Missing)</Badge>
+                        ) : null}
+
+                        {probe.nvidia_gpus.map((gpu, gpuIdx) => (
+                          <Badge
+                            key={`${host.host_id}-nv-${gpuIdx}`}
+                            tone="emerald"
+                            className="max-w-full overflow-hidden"
+                          >
+                            <Cpu className="h-3 w-3 shrink-0" />
+                            <span className="truncate" title={gpu}>
+                              {gpu}
+                            </span>
+                          </Badge>
+                        ))}
+                      </div>
+
+                      {probe.reachable && probe.detail && (
+                        <div
+                          className="truncate font-mono text-[10.5px] text-slate-500"
+                          title={probe.detail}
+                        >
+                          {probe.detail}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Model Providers & Role Routing */}

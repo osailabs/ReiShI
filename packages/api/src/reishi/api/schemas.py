@@ -932,3 +932,146 @@ class ColabStopResponse(_ApiModel):
     action: str
     ok: bool
     detail: str
+
+
+# ---------------------------------------------------------------------------
+# Tailscale SSH / Remote Accelerator Notebook Hosts (/api/remote-hosts/*)
+# ---------------------------------------------------------------------------
+
+
+class TenstorrentDeviceTelemetryItem(_ApiModel):
+    device_index: int = 0
+    board_id: str | None = None
+    aiclk_mhz: int | None = None
+    tdp_watts: int | None = None
+    tdc_amps: int | None = None
+    asic_temp_c: float | None = None
+    fan_rpm: int | None = None
+    ddr_status: str | None = None
+    enabled_tensix_cols: str | None = None
+
+
+class RemoteHostConfigItem(_ApiModel):
+    host_id: str
+    label: str
+    ssh_target: str
+    port: int = 22
+    hardware_sku: str
+    accelerator_family: str
+    connector_kind: str
+    default_runtime_mode: str
+    docker_image: str = ""
+    gpu_count: int = 1
+    work_dir: str = "~/reishi_work"
+    allowed_tiers: list[str] = Field(default_factory=list)
+
+
+class RemoteHostProbeResponse(_ApiModel):
+    host_id: str
+    label: str = ""
+    ssh_target: str
+    port: int = 22
+    reachable: bool
+    hostname: str | None = None
+    tailscale_ip: str | None = None
+    os_pretty: str | None = None
+    kernel: str | None = None
+    cpu_model: str | None = None
+    cpu_cores: int | None = None
+    ram_total_gb: float | None = None
+    ram_available_gb: float | None = None
+    disk_total_gb: float | None = None
+    disk_free_gb: float | None = None
+    hardware_sku: str
+    accelerator_family: str
+    connector_kind: str
+    default_runtime_mode: str
+    docker_image: str = ""
+    docker_available: bool = False
+    docker_image_present: bool = False
+    tenstorrent_devices: list[str] = Field(default_factory=list)
+    tenstorrent_driver: str | None = None
+    tenstorrent_telemetry: list[TenstorrentDeviceTelemetryItem] = Field(default_factory=list)
+    nvidia_gpus: list[str] = Field(default_factory=list)
+    active_sessions: list[str] = Field(default_factory=list)
+    latency_ms: float = 0.0
+    detail: str = ""
+
+
+class RemoteSessionItem(_ApiModel):
+    host_id: str
+    session_name: str
+    ssh_target: str
+    ssh_command: str
+    kernel_target: str
+    runtime_mode: Literal["host", "docker"]
+    docker_container: str | None = None
+    docker_image: str | None = None
+    hardware_sku: str
+    accelerator_family: str
+    status: str = "running"
+    work_dir: str = ""
+    notebook_id: str | None = None
+    linked_experiment_id: str | None = None
+    linked_run_id: str | None = None
+    bootstrap_ok: bool | None = None
+    pid: int | None = None
+    created_at: str | None = None
+
+
+class RemoteHostListResponse(_ApiModel):
+    configured_hosts: list[RemoteHostConfigItem] = Field(default_factory=list)
+    sessions: list[RemoteSessionItem] = Field(default_factory=list)
+
+
+class RemoteSessionStartRequest(_ApiModel):
+    host_id: str = Field(min_length=1)
+    session_name: str = Field(min_length=1)
+    runtime_mode: Literal["auto", "host", "docker"] = "auto"
+    docker_image: str | None = None
+    experiment_id: str | None = None
+    run_id: str | None = None
+    bootstrap_export_cell: bool = True
+    create_notebook: bool = True
+
+
+class RemoteExecRequest(_ApiModel):
+    mode: Literal["kernel", "shell"] = "kernel"
+    code_or_command: str
+    in_container: bool | None = None
+    notebook_id: str | None = None
+    run_id: str | None = None
+    eval_suite_id: str | None = None
+    timeout_sec: float = Field(default=300.0, gt=0.0)
+    ingest_logs: bool | None = None
+    append_to_notebook: bool = True
+    capture_image: bool = True
+
+
+class RemoteExecResponse(_ApiModel):
+    host_id: str
+    session_name: str
+    mode: str
+    source: str
+    stdout: str
+    stderr: str
+    returncode: int
+    elapsed_ms: float
+    image_png_base64: str | None = None
+    ingested_steps: int = 0
+    ingested_evals: int = 0
+    ingested_incidents: int = 0
+    notebook_id: str | None = None
+    cell_index: int | None = None
+
+
+class RemoteStopRequest(_ApiModel):
+    restart_only: bool = False
+
+
+class RemoteStopResponse(_ApiModel):
+    host_id: str
+    session_name: str
+    action: str
+    ok: bool
+    detail: str
