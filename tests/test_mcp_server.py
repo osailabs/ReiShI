@@ -170,6 +170,12 @@ EXPECTED_TOOLS = {
     "lightning_exec",
     "lightning_sync_files",
     "lightning_stop_studio",
+    # Deterministic Integrity Linter & Adaptive Learning Engine — 5 tools
+    "audit_archive_integrity",
+    "audit_run_integrity",
+    "audit_experiment_integrity",
+    "record_integrity_feedback",
+    "teach_integrity_rule",
 }
 
 
@@ -800,7 +806,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 82
+            assert len(tools) == 87
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )
@@ -2177,6 +2183,28 @@ def test_role_isolation_idempotency_and_mcp_protocol_wiring(tmp_path: Path) -> N
                 (
                     "lightning_stop_studio",
                     lambda: svc.lightning_stop_studio(idempotency_key="", studio_name="exp-l4"),
+                ),
+                (
+                    "record_integrity_feedback",
+                    lambda: svc.record_integrity_feedback(
+                        idempotency_key="",
+                        finding_id="int_abc",
+                        rule_id="M_FLOP_OVERSTATED_VS_ANCHOR",
+                        entity_type="run",
+                        entity_id=active_run_id,
+                        verdict="confirmed_catch",
+                    ),
+                ),
+                (
+                    "teach_integrity_rule",
+                    lambda: svc.teach_integrity_rule(
+                        idempotency_key="",
+                        rule_id="min_wallclock",
+                        title="Require positive wallclock",
+                        field_name="wallclock_gpu_hours",
+                        operator="gt",
+                        threshold_value=0.0,
+                    ),
                 ),
             ]
             for tool_name, fn in mutating_calls:
@@ -3831,3 +3859,263 @@ def test_lightning_studio_mcp_tools_end_to_end_and_trace_logging(tmp_path: Path)
     assert isinstance(run_cell_trace_resp, list)
     assert run_cell_trace_resp[0]["type"] == "image"
     assert run_cell_trace_resp[0]["omitted_base64_chars"] == len(expected_png_b64)
+
+
+def test_integrity_linter_and_learning_mcp_tools(tmp_path: Path) -> None:
+    env = _seed_populated_env(tmp_path)
+    cfg = env["cfg"]
+    base_dir = env["base_dir"]
+    orch_db: DatabaseManager = env["orch_db"]
+    exp_cand_id: str = env["exp_cand_id"]
+    active_run_id: str = env["active_run_id"]
+    trace_logger = McpTraceLogger(cfg, base_dir=base_dir, session_id="sess_integrity_mcp")
+
+    try:
+        with ReishiMcpService(cfg, base_dir=base_dir) as svc:
+            server = create_mcp_server(
+                cfg,
+                base_dir=base_dir,
+                service=svc,
+                trace_logger=trace_logger,
+            )
+
+            def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                res = asyncio.run(server.call_tool(name, args))
+                blocks = res.content if hasattr(res, "content") else res
+                txt = [b for b in blocks if isinstance(b, types.TextContent)]
+                assert len(txt) == 1
+                parsed = json.loads(txt[0].text)
+                assert isinstance(parsed, dict)
+                return parsed
+
+            # 1. Inline self-check hook on update_run_summary automatically catches overstated M_FLOP
+            #    and impossible all_in_flops < direct_flops!
+            upd_run = _call(
+                "update_run_summary",
+                {
+                    "idempotency_key": "int-upd-bogus-1",
+                    "run_id": active_run_id,
+                    "status": "completed",
+                    "realized_tokens": 1_800_000_000,
+                    "direct_flops": 1.6e18,
+                    "all_in_flops": 1.2e18,  # impossible: < direct_flops
+                    "wallclock_gpu_hours": 2.5,
+                    "final_uncheatable_bpb": 0.58,
+                    "m_flop": 9.5,  # grossly overstated vs active FrontierAnchor
+                },
+            )
+            assert "integrity_audit" in upd_run
+            run_inline = upd_run["integrity_audit"]
+            assert run_inline["trust_status"] == "suspect"
+            assert run_inline["critical_count"] >= 2
+            run_inline_rules = {f["rule_id"] for f in run_inline["top_findings"]}
+            assert "PHYS_ALL_IN_LT_DIRECT_FLOPS" in run_inline_rules
+            assert "M_FLOP_OVERSTATED_VS_ANCHOR" in run_inline_rules
+
+            # 2. Inline self-check hook on get_run_digest surfaces the integrity summary
+            digest = _call("get_run_digest", {"run_id": active_run_id})
+            assert "integrity_audit" in digest
+            assert digest["integrity_audit"]["trust_status"] == "suspect"
+            assert digest["integrity_audit"]["critical_count"] >= 2
+
+            # 3. Inline self-check hook on archive_record_verdict catches bogus prose claims
+            #    ("zero NaNs" despite recorded loss_anomaly + overstated M_FLOP=25.0x vs 9.5x)
+            verdict_res = _call(
+                "archive_record_verdict",
+                {
+                    "idempotency_key": "int-verdict-bogus-1",
+                    "experiment_id": exp_cand_id,
+                    "verdict": "confirmed",
+                    "diagnosis": (
+                        "Completely stable training with zero NaNs and achieved M_FLOP=25.0x!"
+                    ),
+                },
+            )
+            assert "integrity_audit" in verdict_res
+            exp_inline = verdict_res["integrity_audit"]
+            assert exp_inline["trust_status"] == "suspect"
+            assert exp_inline["critical_count"] >= 2
+            exp_inline_rules = {f["rule_id"] for f in exp_inline["top_findings"]}
+            assert "CLAIM_ZERO_NAN_CONTRADICTION" in exp_inline_rules
+            assert "CLAIM_MULTIPLIER_CONTRADICTS_RUNS" in exp_inline_rules
+
+            # 4. audit_run_integrity & audit_experiment_integrity (by UUID and short_code)
+            run_audit = _call(
+                "audit_run_integrity",
+                {"run_id": active_run_id, "include_info": True},
+            )
+            assert run_audit["entity_type"] == "run"
+            assert run_audit["entity_id"] == active_run_id
+            assert run_audit["trust_status"] == "suspect"
+            assert run_audit["critical_count"] >= 2
+            overstated_finding = next(
+                f for f in run_audit["findings"] if f["rule_id"] == "M_FLOP_OVERSTATED_VS_ANCHOR"
+            )
+
+            exp_short_code = verdict_res["short_code"]
+            exp_audit = _call(
+                "audit_experiment_integrity",
+                {"experiment_id_or_code": exp_short_code, "include_info": True},
+            )
+            assert exp_audit["entity_type"] == "experiment"
+            assert exp_audit["entity_id"] == exp_cand_id
+            assert exp_audit["trust_status"] == "suspect"
+            zero_nan_finding = next(
+                f for f in exp_audit["findings"] if f["rule_id"] == "CLAIM_ZERO_NAN_CONTRADICTION"
+            )
+
+            # 5. audit_archive_integrity with learn=True and persist_alerts=True
+            arch_report = _call(
+                "audit_archive_integrity",
+                {
+                    "include_info": False,
+                    "include_dismissed": False,
+                    "persist_alerts": True,
+                    "learn": True,
+                    "limit_findings": 100,
+                },
+            )
+            assert arch_report["total_experiments_audited"] >= 2
+            assert arch_report["total_runs_audited"] >= 2
+            assert arch_report["critical_count"] >= 4
+            assert arch_report["suspect_count"] >= 2
+            assert arch_report["overall_trust_score"] < 100.0
+            assert len(arch_report["persisted_alert_ids"]) >= 1
+            assert arch_report["learned_model"]["total_scans_learned"] >= 1
+
+            # 6. record_integrity_feedback: confirmed_catch boosts precision; false_positive dismisses
+            fb_tp = _call(
+                "record_integrity_feedback",
+                {
+                    "idempotency_key": "int-fb-tp-1",
+                    "finding_id": overstated_finding["finding_id"],
+                    "rule_id": overstated_finding["rule_id"],
+                    "entity_type": "run",
+                    "entity_id": active_run_id,
+                    "verdict": "confirmed_catch",
+                    "note": "Verified overstated multiplier against anchor.",
+                    "recorded_by": "skeptic-agent",
+                },
+            )
+            assert fb_tp["feedback"]["verdict"] == "confirmed_catch"
+            assert fb_tp["rule_calibration"]["true_positives"] == 1
+            assert fb_tp["rule_calibration"]["precision"] > 0.75
+            assert fb_tp["dismissed_findings_count"] == 0
+
+            # Idempotent replay returns identical record without incrementing TP again
+            fb_tp_replay = _call(
+                "record_integrity_feedback",
+                {
+                    "idempotency_key": "int-fb-tp-1",
+                    "finding_id": overstated_finding["finding_id"],
+                    "rule_id": overstated_finding["rule_id"],
+                    "entity_type": "run",
+                    "entity_id": active_run_id,
+                    "verdict": "confirmed_catch",
+                },
+            )
+            assert fb_tp_replay == fb_tp
+
+            fb_fp = _call(
+                "record_integrity_feedback",
+                {
+                    "idempotency_key": "int-fb-fp-1",
+                    "finding_id": zero_nan_finding["finding_id"],
+                    "rule_id": zero_nan_finding["rule_id"],
+                    "entity_type": "experiment",
+                    "entity_id": exp_cand_id,
+                    "verdict": "false_positive",
+                    "note": "Intentional test dismissal.",
+                },
+            )
+            assert fb_fp["rule_calibration"]["false_positives"] == 1
+            assert fb_fp["rule_calibration"]["precision"] < 0.75
+            assert fb_fp["dismissed_findings_count"] == 1
+
+            arch_after_dismiss = _call(
+                "audit_archive_integrity",
+                {"include_dismissed": False, "learn": False},
+            )
+            assert arch_after_dismiss["dismissed_count"] == 1
+            assert all(
+                f["finding_id"] != zero_nan_finding["finding_id"]
+                for f in arch_after_dismiss["findings"]
+            )
+            arch_with_dismissed = _call(
+                "audit_archive_integrity",
+                {"include_dismissed": True, "learn": False},
+            )
+            dismissed_entry = next(
+                f
+                for f in arch_with_dismissed["findings"]
+                if f["finding_id"] == zero_nan_finding["finding_id"]
+            )
+            assert dismissed_entry["dismissed_as"] == "false_positive"
+
+            # 7. teach_integrity_rule: teach a project-specific rule and verify immediate enforcement
+            taught = _call(
+                "teach_integrity_rule",
+                {
+                    "idempotency_key": "int-rule-1",
+                    "rule_id": "require_min_wallclock_10h",
+                    "title": "Completed T1 runs must exceed 10 GPU-hours",
+                    "field_name": "wallclock_gpu_hours",
+                    "operator": "gte",
+                    "threshold_value": 10.0,
+                    "target": "run",
+                    "severity": "warning",
+                    "when_tier": "T1_proxy",
+                    "rationale": "Prevent under-cooked proxy claims.",
+                    "created_by": "lead-scientist",
+                },
+            )
+            assert taught["rule"]["rule_id"] == "require_min_wallclock_10h"
+            assert taught["total_custom_rules"] == 1
+
+            taught_replay = _call(
+                "teach_integrity_rule",
+                {
+                    "idempotency_key": "int-rule-1",
+                    "rule_id": "require_min_wallclock_10h",
+                    "title": "Completed T1 runs must exceed 10 GPU-hours",
+                    "field_name": "wallclock_gpu_hours",
+                    "operator": "gte",
+                    "threshold_value": 10.0,
+                },
+            )
+            assert taught_replay == taught
+
+            run_audit_after_rule = _call(
+                "audit_run_integrity",
+                {"run_id": active_run_id, "include_info": False},
+            )
+            custom_matches = [
+                f
+                for f in run_audit_after_rule["findings"]
+                if f["rule_id"] == "CUSTOM_require_min_wallclock_10h"
+            ]
+            assert len(custom_matches) == 1
+            assert custom_matches[0]["category"] == "custom_rule"
+            assert custom_matches[0]["layer"] == "learned"
+    finally:
+        trace_logger.close()
+        orch_db.dispose()
+
+    # Verify MCP trace classification for all 5 new integrity tools
+    traces = read_mcp_traces(cfg, base_dir=base_dir, include_remote=False)
+    by_tool: dict[str, list[Any]] = {}
+    for rec in traces:
+        by_tool.setdefault(rec.tool_name, []).append(rec)
+
+    for obs_tool in (
+        "audit_archive_integrity",
+        "audit_run_integrity",
+        "audit_experiment_integrity",
+    ):
+        assert by_tool[obs_tool][0].tool_category == "observe"
+        assert by_tool[obs_tool][0].status == "ok"
+
+    for auto_tool in ("record_integrity_feedback", "teach_integrity_rule"):
+        assert by_tool[auto_tool][0].tool_category == "autopilot"
+        assert by_tool[auto_tool][0].status == "ok"
+        assert by_tool[auto_tool][0].idempotency_key is not None

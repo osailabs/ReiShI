@@ -81,6 +81,9 @@ _OBSERVE_TOOLS: frozenset[str] = frozenset(
         "remote_host_list_sessions",
         "lightning_auth_status",
         "lightning_list_studios",
+        "audit_archive_integrity",
+        "audit_run_integrity",
+        "audit_experiment_integrity",
     }
 )
 _ARCHIVE_TOOLS: frozenset[str] = frozenset(
@@ -145,6 +148,8 @@ _AUTOPILOT_TOOLS: frozenset[str] = frozenset(
         "sync_literature_feed",
         "check_transfer_drift",
         "evaluate_operator_metrics",
+        "record_integrity_feedback",
+        "teach_integrity_rule",
     }
 )
 

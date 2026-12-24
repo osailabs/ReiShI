@@ -4,12 +4,13 @@ import {
   Archive,
   BookOpen,
   LineChart,
+  ScanSearch,
   ShieldAlert,
   ShieldCheck,
   TrendingDown,
 } from 'lucide-react';
 import { reishiApi } from './api/client';
-import type { HealthResponse } from './api/types';
+import type { HealthResponse, IntegrityReportResponse } from './api/types';
 import { AutoIngestModal } from './components/AutoIngestModal';
 import { DatasetExportModal } from './components/DatasetExportModal';
 import { ErrorBanner } from './components/ErrorBanner';
@@ -18,6 +19,7 @@ import { ArchiveView } from './views/ArchiveView';
 import { AuditInfraView } from './views/AuditInfraView';
 import { FrontierView } from './views/FrontierView';
 import { IncidentsView } from './views/IncidentsView';
+import { IntegrityView } from './views/IntegrityView';
 import { MonorepoView } from './views/MonorepoView';
 import { NotebooksView } from './views/NotebooksView';
 import { RunsView } from './views/RunsView';
@@ -28,6 +30,7 @@ export type TabId =
   | 'archive'
   | 'runs'
   | 'incidents'
+  | 'integrity'
   | 'notebooks'
   | 'audit';
 
@@ -43,6 +46,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'archive', label: 'Archive & Ideas', icon: <Archive className="h-3.5 w-3.5" /> },
   { id: 'runs', label: 'Runs & Telemetry', icon: <Activity className="h-3.5 w-3.5" /> },
   { id: 'incidents', label: 'Incidents', icon: <ShieldAlert className="h-3.5 w-3.5" /> },
+  { id: 'integrity', label: 'Integrity', icon: <ScanSearch className="h-3.5 w-3.5" /> },
   { id: 'notebooks', label: 'Notebooks', icon: <BookOpen className="h-3.5 w-3.5" /> },
   { id: 'audit', label: 'Sealed Audit & Infra', icon: <ShieldCheck className="h-3.5 w-3.5" /> },
 ];
@@ -53,9 +57,15 @@ export function App() {
   const [connected, setConnected] = useState(false);
   const [healthLoading, setHealthLoading] = useState(true);
   const [healthError, setHealthError] = useState<string | null>(null);
+  const [integritySummary, setIntegritySummary] = useState<IntegrityReportResponse | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [autoIngestOpen, setAutoIngestOpen] = useState(false);
   const [datasetExportOpen, setDatasetExportOpen] = useState(false);
+
+  const fetchIntegritySummary = useCallback(async () => {
+    const res = await reishiApi.getIntegrityReport().catch(() => null);
+    setIntegritySummary(res);
+  }, []);
 
   const fetchHealth = useCallback(async () => {
     setHealthLoading(true);
@@ -74,12 +84,14 @@ export function App() {
 
   useEffect(() => {
     void fetchHealth();
-  }, [fetchHealth]);
+    void fetchIntegritySummary();
+  }, [fetchHealth, fetchIntegritySummary]);
 
   const handleGlobalRefresh = useCallback(() => {
     void fetchHealth();
+    void fetchIntegritySummary();
     setRefreshToken((prev) => prev + 1);
-  }, [fetchHealth]);
+  }, [fetchHealth, fetchIntegritySummary]);
 
   return (
     <div className="min-h-screen telemetry-grid-bg text-slate-100">
@@ -90,6 +102,8 @@ export function App() {
         onRefresh={handleGlobalRefresh}
         onOpenAutoIngest={() => setAutoIngestOpen(true)}
         onOpenDatasetExport={() => setDatasetExportOpen(true)}
+        integritySummary={integritySummary}
+        onOpenIntegrity={() => setActiveTab('integrity')}
       />
 
       {/* Sleek Editorial Navigation Strip */}
@@ -137,6 +151,9 @@ export function App() {
         {activeTab === 'archive' && <ArchiveView refreshToken={refreshToken} />}
         {activeTab === 'runs' && <RunsView refreshToken={refreshToken} />}
         {activeTab === 'incidents' && <IncidentsView refreshToken={refreshToken} />}
+        {activeTab === 'integrity' && (
+          <IntegrityView refreshToken={refreshToken} onReportUpdated={setIntegritySummary} />
+        )}
         {activeTab === 'notebooks' && <NotebooksView refreshToken={refreshToken} />}
         {activeTab === 'audit' && <AuditInfraView refreshToken={refreshToken} />}
       </main>

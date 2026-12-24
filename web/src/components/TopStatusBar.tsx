@@ -3,6 +3,7 @@ import {
   Database,
   Download,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Upload,
   Wifi,
@@ -11,6 +12,14 @@ import {
 import type { HealthResponse } from '../api/types';
 import { Badge } from './StatusBadges';
 
+export interface TopIntegritySummary {
+  overall_trust_score: number;
+  critical_count: number;
+  warning_count: number;
+  suspect_count?: number;
+  flagged_count?: number;
+}
+
 interface TopStatusBarProps {
   health: HealthResponse | null;
   connected: boolean;
@@ -18,6 +27,8 @@ interface TopStatusBarProps {
   onRefresh: () => void;
   onOpenAutoIngest: () => void;
   onOpenDatasetExport: () => void;
+  integritySummary?: TopIntegritySummary | null;
+  onOpenIntegrity?: () => void;
 }
 
 export function TopStatusBar({
@@ -27,7 +38,27 @@ export function TopStatusBar({
   onRefresh,
   onOpenAutoIngest,
   onOpenDatasetExport,
+  integritySummary,
+  onOpenIntegrity,
 }: TopStatusBarProps) {
+  const trustScoreRounded =
+    integritySummary !== undefined && integritySummary !== null
+      ? Math.round(integritySummary.overall_trust_score)
+      : null;
+  const trustToneClass =
+    integritySummary && integritySummary.critical_count > 0
+      ? 'border-rose-500/35 bg-rose-500/[0.1] text-rose-200 hover:bg-rose-500/[0.18]'
+      : integritySummary && integritySummary.warning_count > 0
+        ? 'border-amber-500/35 bg-amber-500/[0.1] text-amber-200 hover:bg-amber-500/[0.18]'
+        : 'border-emerald-500/35 bg-emerald-500/[0.1] text-emerald-200 hover:bg-emerald-500/[0.18]';
+  const trustLabel =
+    integritySummary && trustScoreRounded !== null
+      ? integritySummary.critical_count > 0
+        ? `Trust ${trustScoreRounded}% · ${integritySummary.critical_count} critical`
+        : integritySummary.warning_count > 0
+          ? `Trust ${trustScoreRounded}% · ${integritySummary.warning_count} warn`
+          : `Trust ${trustScoreRounded}%`
+      : null;
   return (
     <header className="sticky top-0 z-30 border-b border-white/[0.075] bg-[#040507]/90 backdrop-blur-xl">
       <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
@@ -98,6 +129,23 @@ export function TopStatusBar({
                 NB <strong className="ml-0.5 text-slate-100">{health.notebook_count}</strong>
               </span>
             </div>
+          )}
+
+          {integritySummary && trustLabel && (
+            <button
+              type="button"
+              onClick={onOpenIntegrity}
+              data-testid="top-trust-pill"
+              title="Open Integrity Linter & Adaptive Learning Engine"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] font-medium tabular-nums transition ${trustToneClass}`}
+            >
+              {integritySummary.critical_count > 0 || integritySummary.warning_count > 0 ? (
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{trustLabel}</span>
+            </button>
           )}
 
           <button

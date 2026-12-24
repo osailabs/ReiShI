@@ -5,6 +5,7 @@ import {
   EXPERIMENT_AXES,
   IDEA_STATUSES,
   VERDICT_OPTIONS,
+  type EntityIntegritySummary,
   type ExperimentItem,
   type IdeaItem,
   type PriorArtCheckResponse,
@@ -18,6 +19,40 @@ interface ArchiveViewProps {
   refreshToken: number;
 }
 
+function InlineTrustBadge({
+  summary,
+  testId,
+}: {
+  summary: EntityIntegritySummary;
+  testId: string;
+}) {
+  const tooltip =
+    summary.findings.length > 0
+      ? summary.findings.map((f) => `[${f.severity.toUpperCase()}] ${f.title}`).join('\n')
+      : 'Verified — no active integrity findings';
+  if (summary.trust_status === 'suspect' || summary.critical_count > 0) {
+    const count = summary.critical_count > 0 ? summary.critical_count : summary.findings.length;
+    return (
+      <span title={tooltip} data-testid={testId} className="inline-flex shrink-0">
+        <Badge tone="rose">{count} suspect</Badge>
+      </span>
+    );
+  }
+  if (summary.trust_status === 'flagged' || summary.warning_count > 0) {
+    const count = summary.warning_count > 0 ? summary.warning_count : summary.findings.length;
+    return (
+      <span title={tooltip} data-testid={testId} className="inline-flex shrink-0">
+        <Badge tone="amber">{count} warn</Badge>
+      </span>
+    );
+  }
+  return (
+    <span title={tooltip} data-testid={testId} className="inline-flex shrink-0">
+      <Badge tone="emerald">Verified</Badge>
+    </span>
+  );
+}
+
 export function ArchiveView({ refreshToken }: ArchiveViewProps) {
   // Experiments state
   const [experiments, setExperiments] = useState<ExperimentItem[]>([]);
@@ -29,6 +64,9 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
   const [expLoading, setExpLoading] = useState(true);
   const [expError, setExpError] = useState<string | null>(null);
   const [expandedExpIds, setExpandedExpIds] = useState<Set<string>>(() => new Set());
+  const [experimentIntegrity, setExperimentIntegrity] = useState<
+    Record<string, EntityIntegritySummary>
+  >({});
 
   const toggleExpandedExp = (experimentId: string) => {
     setExpandedExpIds((prev) => {
@@ -100,6 +138,21 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
   useEffect(() => {
     void fetchIdeas();
   }, [fetchIdeas, refreshToken]);
+
+  useEffect(() => {
+    let active = true;
+    void reishiApi
+      .getIntegrityReport()
+      .then((res) => {
+        if (active) {
+          setExperimentIntegrity(res.experiment_summaries ?? {});
+        }
+      })
+      .catch(() => null);
+    return () => {
+      active = false;
+    };
+  }, [refreshToken]);
 
   const handlePriorArtCheck = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -279,7 +332,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
             <table className="w-full text-left text-xs">
               <thead className="border-b border-white/[0.075] bg-black/50 font-mono text-[10px] tracking-wider uppercase text-slate-400">
                 <tr>
-                  <th className="w-[108px] px-4 py-2.5">Code</th>
+                  <th className="min-w-[140px] px-4 py-2.5">Code</th>
                   <th className="min-w-[260px] px-4 py-2.5">Title</th>
                   <th className="w-[130px] px-4 py-2.5">Axis</th>
                   <th className="w-[108px] px-4 py-2.5">Verdict</th>
@@ -325,6 +378,12 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
                               )}
                             </button>
                             <span>{exp.short_code}</span>
+                            {experimentIntegrity[exp.experiment_id] && (
+                              <InlineTrustBadge
+                                summary={experimentIntegrity[exp.experiment_id]}
+                                testId={`exp-trust-badge-${exp.short_code}`}
+                              />
+                            )}
                           </div>
                         </td>
                         <td className="max-w-md px-4 py-3">

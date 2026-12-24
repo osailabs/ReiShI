@@ -16,6 +16,8 @@ from mcp.server.mcpserver import MCPServer
 from reishi.common.config import ReishiConfig
 from reishi.mcp.charts import ChartView, FrontierXAxis
 from reishi.mcp.tools import ReishiMcpService
+from reishi.orchestrator.integrity import FeedbackVerdict
+from reishi.orchestrator.integrity_learner import CustomRuleOperator, CustomRuleTarget
 from reishi.storage.incident_repo import ErrorPhase, IncidentSeverity
 from reishi.storage.mcp_traces import McpTraceLogger
 
@@ -1795,6 +1797,120 @@ def create_mcp_server(
                 restart_only=restart_only,
                 remove_ssh_config=remove_ssh_config,
                 session_id=session_id,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Deterministic Integrity Linter & Adaptive Learning Engine
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        description="Run the deterministic static + dynamic + learned integrity audit across the entire archive and Parquet telemetry store."
+    )
+    def audit_archive_integrity(
+        include_info: bool = False,
+        include_dismissed: bool = False,
+        persist_alerts: bool = False,
+        learn: bool = False,
+        limit_findings: int = 200,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.audit_archive_integrity(
+                include_info=include_info,
+                include_dismissed=include_dismissed,
+                persist_alerts=persist_alerts,
+                learn=learn,
+                limit_findings=limit_findings,
+            )
+        )
+
+    @server.tool(
+        description="Run deterministic physics, telemetry, multiplier, and learned integrity checks on a single run."
+    )
+    def audit_run_integrity(
+        run_id: str,
+        include_info: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.audit_run_integrity(
+                run_id=run_id,
+                include_info=include_info,
+            )
+        )
+
+    @server.tool(
+        description="Run deterministic claim-vs-data, narrative, methodology, and linked-run integrity checks on a single experiment (UUID or short_code)."
+    )
+    def audit_experiment_integrity(
+        experiment_id_or_code: str,
+        include_info: bool = True,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.audit_experiment_integrity(
+                experiment_id_or_code=experiment_id_or_code,
+                include_info=include_info,
+            )
+        )
+
+    @server.tool(
+        description="Record operator/human verdict feedback (confirmed_catch, false_positive, acknowledged) to update Bayesian rule precision, threshold calibration, and finding dismissals."
+    )
+    def record_integrity_feedback(
+        idempotency_key: str,
+        finding_id: str,
+        rule_id: str,
+        entity_type: Literal["run", "experiment", "archive"],
+        entity_id: str,
+        verdict: FeedbackVerdict,
+        note: str = "",
+        recorded_by: str = "operator",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.record_integrity_feedback(
+                idempotency_key=idempotency_key,
+                finding_id=finding_id,
+                rule_id=rule_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                verdict=verdict,
+                note=note,
+                recorded_by=recorded_by,
+            )
+        )
+
+    @server.tool(
+        description="Teach (upsert) a project-specific deterministic integrity invariant rule enforced during archive, run, and experiment audits."
+    )
+    def teach_integrity_rule(
+        idempotency_key: str,
+        rule_id: str,
+        title: str,
+        field_name: str,
+        operator: CustomRuleOperator,
+        threshold_value: float | str | bool,
+        target: CustomRuleTarget = "run",
+        severity: Literal["critical", "warning", "info"] = "warning",
+        when_axis: str | None = None,
+        when_verdict: str | None = None,
+        when_tier: str | None = None,
+        rationale: str = "",
+        created_by: str = "operator",
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.teach_integrity_rule(
+                idempotency_key=idempotency_key,
+                rule_id=rule_id,
+                title=title,
+                field_name=field_name,
+                operator=operator,
+                threshold_value=threshold_value,
+                target=target,
+                severity=severity,
+                when_axis=when_axis,
+                when_verdict=when_verdict,
+                when_tier=when_tier,
+                rationale=rationale,
+                created_by=created_by,
             )
         )
 

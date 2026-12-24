@@ -62,13 +62,19 @@ from reishi.api.schemas import (
     ConnectorItem,
     ConnectorsResponse,
     CredentialStatusItem,
+    CustomIntegrityRuleCreateRequest,
+    CustomIntegrityRuleDeleteResponse,
+    CustomIntegrityRuleItem,
+    CustomIntegrityRuleMutationResponse,
     DatasetExportSummaryResponse,
     DivergenceAlertItem,
     DivergenceAlertListResponse,
+    EntityIntegritySummaryResponse,
     ExperimentCreateRequest,
     ExperimentItem,
     ExperimentListResponse,
     ExternalModelItem,
+    FeedbackRecordItem,
     FrontierPointItem,
     FrontierSeriesItem,
     FrontierViewResponse,
@@ -86,6 +92,11 @@ from reishi.api.schemas import (
     IncidentMatchRequest,
     IncidentMatchResponse,
     IncidentResolveRequest,
+    IntegrityFeedbackRequest,
+    IntegrityFeedbackResponse,
+    IntegrityReportResponse,
+    IntegrityScanRequest,
+    LearnedProjectModelResponse,
     LightningAuthStatusResponse,
     LightningExecRequest,
     LightningExecResponse,
@@ -165,6 +176,8 @@ from reishi.corpus.dataset_export import (
     RsiDatasetExporter,
 )
 from reishi.corpus.forensics import BadBatchForensicsIndex
+from reishi.orchestrator.integrity import IntegrityAuditor
+from reishi.orchestrator.integrity_learner import CustomIntegrityRule
 from reishi.storage.archive_repo import (
     ArchiveRepository,
     ExperimentCreate,
@@ -558,6 +571,13 @@ def create_app(
         lightning_manager=lightning_mgr,
         on_telemetry_ingested=_invalidate_and_refresh_reader,
     )
+    integrity_auditor = IntegrityAuditor(
+        db,
+        telemetry_reader=reader,
+        cfg=cfg,
+        base_dir=base_dir,
+        artifact_store=artifact_store,
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -585,6 +605,7 @@ def create_app(
     app.state.colab_manager = colab_mgr
     app.state.ssh_host_manager = ssh_mgr
     app.state.lightning_manager = lightning_mgr
+    app.state.integrity_auditor = integrity_auditor
 
     app.add_middleware(
         CORSMiddleware,
@@ -2825,6 +2846,191 @@ def create_app(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=str(exc),
             ) from exc
+
+    # -----------------------------------------------------------------------
+    # 17. Deterministic Integrity Linter & Adaptive Learning Engine (/api/integrity/*)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/integrity/report", response_model=IntegrityReportResponse)
+    def get_integrity_report(
+        include_info: Annotated[bool, Query()] = False,
+        include_dismissed: Annotated[bool, Query()] = False,
+        learn: Annotated[bool, Query()] = False,
+        limit: Annotated[int, Query(ge=1, le=2000)] = 300,
+    ) -> IntegrityReportResponse:
+        with reader_lock:
+            reader.refresh()
+            report = integrity_auditor.audit_archive(
+                include_info=include_info,
+                include_dismissed=include_dismissed,
+                persist_alerts=False,
+                learn=learn,
+                limit_findings=limit,
+            )
+        return IntegrityReportResponse.model_validate(report.model_dump(mode="json"))
+
+    @app.post("/api/integrity/scan", response_model=IntegrityReportResponse)
+    def run_integrity_scan(
+        payload: IntegrityScanRequest | None = None,
+    ) -> IntegrityReportResponse:
+        opts = payload if payload is not None else IntegrityScanRequest()
+        with reader_lock:
+            reader.invalidate()
+            reader.refresh(force=True)
+            report = integrity_auditor.audit_archive(
+                include_info=opts.include_info,
+                include_dismissed=opts.include_dismissed,
+                persist_alerts=opts.persist_alerts,
+                learn=opts.learn,
+                limit_findings=opts.limit_findings,
+            )
+        return IntegrityReportResponse.model_validate(report.model_dump(mode="json"))
+
+    @app.get(
+        "/api/integrity/runs/{run_id}",
+        response_model=EntityIntegritySummaryResponse,
+    )
+    def get_run_integrity(
+        run_id: str,
+        include_info: Annotated[bool, Query()] = True,
+    ) -> EntityIntegritySummaryResponse:
+        with reader_lock:
+            reader.refresh()
+            try:
+                summary = integrity_auditor.audit_run(run_id, include_info=include_info)
+            except LookupError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=str(exc),
+                ) from exc
+        return EntityIntegritySummaryResponse.model_validate(summary.model_dump(mode="json"))
+
+    @app.get(
+        "/api/integrity/experiments/{exp_id}",
+        response_model=EntityIntegritySummaryResponse,
+    )
+    def get_experiment_integrity(
+        exp_id: str,
+        include_info: Annotated[bool, Query()] = True,
+    ) -> EntityIntegritySummaryResponse:
+        exp = archive_repo.get_experiment(exp_id)
+        if exp is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Experiment '{exp_id}' not found.",
+            )
+        with reader_lock:
+            reader.refresh()
+            try:
+                summary = integrity_auditor.audit_experiment(
+                    exp.experiment_id, include_info=include_info
+                )
+            except LookupError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=str(exc),
+                ) from exc
+        return EntityIntegritySummaryResponse.model_validate(summary.model_dump(mode="json"))
+
+    @app.post("/api/integrity/feedback", response_model=IntegrityFeedbackResponse)
+    def post_integrity_feedback(
+        payload: IntegrityFeedbackRequest,
+    ) -> IntegrityFeedbackResponse:
+        if (
+            not payload.finding_id.strip()
+            or not payload.rule_id.strip()
+            or not payload.entity_id.strip()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="finding_id, rule_id, and entity_id must not be blank.",
+            )
+        with reader_lock:
+            model, feedback = integrity_auditor.record_feedback(
+                finding_id=payload.finding_id,
+                rule_id=payload.rule_id,
+                entity_type=payload.entity_type,
+                entity_id=payload.entity_id,
+                verdict=payload.verdict,
+                note=payload.note,
+                recorded_by=payload.recorded_by,
+            )
+        return IntegrityFeedbackResponse(
+            feedback=FeedbackRecordItem.model_validate(feedback.model_dump(mode="json")),
+            learned_model=LearnedProjectModelResponse.model_validate(
+                model.model_dump(mode="json")
+            ),
+        )
+
+    @app.post(
+        "/api/integrity/rules",
+        response_model=CustomIntegrityRuleMutationResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_integrity_rule(
+        payload: CustomIntegrityRuleCreateRequest,
+    ) -> CustomIntegrityRuleMutationResponse:
+        try:
+            rule = CustomIntegrityRule(
+                rule_id=payload.rule_id.strip(),
+                title=payload.title.strip(),
+                target=payload.target,
+                field_name=payload.field_name.strip(),
+                operator=payload.operator,
+                threshold_value=payload.threshold_value,
+                severity=payload.severity,
+                when_axis=(
+                    payload.when_axis.strip()
+                    if payload.when_axis and payload.when_axis.strip()
+                    else None
+                ),
+                when_verdict=(
+                    payload.when_verdict.strip()
+                    if payload.when_verdict and payload.when_verdict.strip()
+                    else None
+                ),
+                when_tier=(
+                    payload.when_tier.strip()
+                    if payload.when_tier and payload.when_tier.strip()
+                    else None
+                ),
+                rationale=payload.rationale,
+                enabled=payload.enabled,
+                created_by=payload.created_by.strip() or "human",
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        with reader_lock:
+            model = integrity_auditor.teach_rule(rule)
+        return CustomIntegrityRuleMutationResponse(
+            rule=CustomIntegrityRuleItem.model_validate(rule.model_dump(mode="json")),
+            learned_model=LearnedProjectModelResponse.model_validate(
+                model.model_dump(mode="json")
+            ),
+        )
+
+    @app.delete(
+        "/api/integrity/rules/{rule_id}",
+        response_model=CustomIntegrityRuleDeleteResponse,
+    )
+    def delete_integrity_rule(rule_id: str) -> CustomIntegrityRuleDeleteResponse:
+        with reader_lock:
+            model, deleted = integrity_auditor.delete_rule(rule_id)
+        if not deleted:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Custom integrity rule '{rule_id}' not found.",
+            )
+        return CustomIntegrityRuleDeleteResponse(
+            rule_id=rule_id,
+            deleted=True,
+            learned_model=LearnedProjectModelResponse.model_validate(
+                model.model_dump(mode="json")
+            ),
+        )
 
     # -----------------------------------------------------------------------
     # Optional SPA Static Fallback (registered AFTER all /api/* routes)

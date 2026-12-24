@@ -7,6 +7,7 @@ import {
   type AnomalyForensicsResponse,
   type CompareRunsResponse,
   type CompareXAxis,
+  type EntityIntegritySummary,
   type RunItem,
   type RunTelemetryResponse,
 } from '../api/types';
@@ -33,6 +34,40 @@ import {
 
 interface RunsViewProps {
   refreshToken: number;
+}
+
+function RunInlineTrustBadge({
+  summary,
+  testId,
+}: {
+  summary: EntityIntegritySummary;
+  testId?: string;
+}) {
+  const tooltip =
+    summary.findings.length > 0
+      ? summary.findings.map((f) => `[${f.severity.toUpperCase()}] ${f.title}`).join('\n')
+      : 'Verified — no active integrity findings';
+  if (summary.trust_status === 'suspect' || summary.critical_count > 0) {
+    const count = summary.critical_count > 0 ? summary.critical_count : summary.findings.length;
+    return (
+      <span title={tooltip} data-testid={testId} className="inline-flex shrink-0">
+        <Badge tone="rose">{count} suspect</Badge>
+      </span>
+    );
+  }
+  if (summary.trust_status === 'flagged' || summary.warning_count > 0) {
+    const count = summary.warning_count > 0 ? summary.warning_count : summary.findings.length;
+    return (
+      <span title={tooltip} data-testid={testId} className="inline-flex shrink-0">
+        <Badge tone="amber">{count} warn</Badge>
+      </span>
+    );
+  }
+  return (
+    <span title={tooltip} data-testid={testId} className="inline-flex shrink-0">
+      <Badge tone="emerald">Verified</Badge>
+    </span>
+  );
 }
 
 function renderCellValue(val: unknown): string {
@@ -129,6 +164,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   const [telemetryLoading, setTelemetryLoading] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
+  const [runIntegrity, setRunIntegrity] = useState<Record<string, EntityIntegritySummary>>({});
 
   // Multi-run comparison state
   const [compareRunIds, setCompareRunIds] = useState<string[]>([]);
@@ -224,6 +260,21 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   useEffect(() => {
     void fetchRuns();
   }, [fetchRuns, refreshToken]);
+
+  useEffect(() => {
+    let active = true;
+    void reishiApi
+      .getIntegrityReport()
+      .then((res) => {
+        if (active) {
+          setRunIntegrity(res.run_summaries ?? {});
+        }
+      })
+      .catch(() => null);
+    return () => {
+      active = false;
+    };
+  }, [refreshToken]);
 
   const fetchTelemetry = useCallback(async (runId: string) => {
     setTelemetryLoading(true);
@@ -853,9 +904,17 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                       className="min-w-0 flex-1 text-left"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-mono text-xs font-semibold text-slate-100">
-                          {run.run_id}
-                        </span>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate font-mono text-xs font-semibold text-slate-100">
+                            {run.run_id}
+                          </span>
+                          {runIntegrity[run.run_id] && (
+                            <RunInlineTrustBadge
+                              summary={runIntegrity[run.run_id]}
+                              testId={`run-trust-badge-${run.run_id}`}
+                            />
+                          )}
+                        </div>
                         <RunStatusBadge status={run.status} />
                       </div>
                       {run.experiment_short_code && (
@@ -978,6 +1037,9 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                     <h2 className="font-mono text-sm font-bold text-slate-100">
                       {selectedRun.run_id}
                     </h2>
+                    {runIntegrity[selectedRun.run_id] && (
+                      <RunInlineTrustBadge summary={runIntegrity[selectedRun.run_id]} />
+                    )}
                     <RunStatusBadge status={selectedRun.status} />
                     <Badge tone="slate">{selectedRun.tier}</Badge>
                     <Badge tone="blue">{selectedRun.hardware_sku}</Badge>

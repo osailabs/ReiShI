@@ -7,9 +7,11 @@ and honest empty/bootstrap outputs.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import secrets
 import threading
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -58,6 +60,16 @@ from reishi.orchestrator.anti_goodhart import TransferDriftMonitor
 from reishi.orchestrator.budget_and_reaper import BudgetEnforcer
 from reishi.orchestrator.daemon import ReishiDaemon
 from reishi.orchestrator.headroom import compute_headroom_attribution
+from reishi.orchestrator.integrity import (
+    CustomIntegrityRule,
+    EntityIntegritySummary,
+    FeedbackVerdict,
+    IntegrityAuditor,
+)
+from reishi.orchestrator.integrity_learner import (
+    CustomRuleOperator,
+    CustomRuleTarget,
+)
 from reishi.orchestrator.lifecycle import plan_execution_lane
 from reishi.orchestrator.multi_agent import (
     LiteraturePersistenceSummary,
@@ -315,6 +327,38 @@ class ReishiMcpService:
 
     def _refresh_telemetry(self) -> None:
         self.telemetry.refresh()
+
+    def _get_integrity_auditor(self, write: bool = False) -> IntegrityAuditor:
+        return IntegrityAuditor(
+            self.write_db if write else self.read_db,
+            telemetry_reader=self.telemetry,
+            cfg=self.cfg,
+            base_dir=self.base_dir,
+        )
+
+    @staticmethod
+    def _compact_integrity_summary(summary: EntityIntegritySummary) -> dict[str, Any]:
+        return {
+            "trust_status": summary.trust_status,
+            "trust_score": summary.trust_score,
+            "critical_count": summary.critical_count,
+            "warning_count": summary.warning_count,
+            "top_findings": [
+                {
+                    "finding_id": f.finding_id,
+                    "rule_id": f.rule_id,
+                    "category": f.category,
+                    "layer": f.layer,
+                    "severity": f.severity,
+                    "title": f.title,
+                    "summary": f.summary,
+                    "claimed_value": f.claimed_value,
+                    "observed_value": f.observed_value,
+                    "remediation": f.remediation,
+                }
+                for f in summary.findings[:5]
+            ],
+        }
 
     def _get_colab_manager(self) -> ColabCliManager:
         if self._colab_manager is None:
@@ -591,7 +635,7 @@ class ReishiMcpService:
             )
         wallclock_confounded = run.hardware_validity_flag != HardwareValidityFlag.CLEAN.value
 
-        return {
+        out: dict[str, Any] = {
             "run_id": run.run_id,
             "experiment": {
                 "experiment_id": exp.experiment_id if exp else run.experiment_id,
@@ -646,6 +690,12 @@ class ReishiMcpService:
             "top_anomalies": top_anomalies,
             "monorepo": monorepo,
         }
+        with contextlib.suppress(Exception):
+            summary = self._get_integrity_auditor(write=False).audit_run(
+                run.run_id, include_info=False
+            )
+            out["integrity_audit"] = self._compact_integrity_summary(summary)
+        return out
 
     def check_idea_prior_art(
         self,
@@ -1472,7 +1522,7 @@ class ReishiMcpService:
             failure_mode_tags=failure_mode_tags,
             failed_scale_regime=failed_scale_regime,
         )
-        out = {
+        out: dict[str, Any] = {
             "experiment_id": exp.experiment_id,
             "short_code": exp.short_code,
             "verdict": exp.verdict,
@@ -1480,6 +1530,12 @@ class ReishiMcpService:
             "failure_mode_tags": exp.failure_mode_tags,
             "decided_at": exp.decided_at.isoformat() if exp.decided_at else None,
         }
+        with contextlib.suppress(Exception):
+            self._refresh_telemetry()
+            summary = self._get_integrity_auditor(write=False).audit_experiment(
+                exp.experiment_id, include_info=False
+            )
+            out["integrity_audit"] = self._compact_integrity_summary(summary)
         return self._store_idem("archive_record_verdict", idem_key, out)
 
     def log_error_event(
@@ -2593,7 +2649,7 @@ class ReishiMcpService:
         }
         patch_kwargs = {k: v for k, v in raw_patch.items() if v is not None}
         run = self.archive_write.update_run(run_id, RunSummaryUpdate(**patch_kwargs))
-        out = {
+        out: dict[str, Any] = {
             "run_id": run.run_id,
             "experiment_id": run.experiment_id,
             "status": run.status,
@@ -2613,6 +2669,12 @@ class ReishiMcpService:
             "checkpoint_sha256": run.checkpoint_sha256,
             "is_pareto_frontier": run.is_pareto_frontier,
         }
+        with contextlib.suppress(Exception):
+            self._refresh_telemetry()
+            summary = self._get_integrity_auditor(write=False).audit_run(
+                run.run_id, include_info=False
+            )
+            out["integrity_audit"] = self._compact_integrity_summary(summary)
         return self._store_idem("update_run_summary", idem_key, out)
 
     def register_cluster_node(
@@ -3830,6 +3892,144 @@ class ReishiMcpService:
                 )
             )
         return self._store_idem("lightning_stop_studio", idem_key, out)
+
+    # ------------------------------------------------------------------
+    # Deterministic Integrity Linter & Adaptive Learning Engine
+    # ------------------------------------------------------------------
+
+    def audit_archive_integrity(
+        self,
+        *,
+        include_info: bool = False,
+        include_dismissed: bool = False,
+        persist_alerts: bool = False,
+        learn: bool = False,
+        limit_findings: int = 200,
+    ) -> dict[str, Any]:
+        self._refresh_telemetry()
+        auditor = self._get_integrity_auditor(write=persist_alerts)
+        report = auditor.audit_archive(
+            include_info=include_info,
+            include_dismissed=include_dismissed,
+            persist_alerts=persist_alerts,
+            learn=learn,
+            limit_findings=limit_findings,
+        )
+        return report.model_dump(mode="json")
+
+    def audit_run_integrity(
+        self,
+        *,
+        run_id: str,
+        include_info: bool = True,
+    ) -> dict[str, Any]:
+        self._refresh_telemetry()
+        auditor = self._get_integrity_auditor(write=False)
+        summary = auditor.audit_run(run_id, include_info=include_info)
+        return summary.model_dump(mode="json")
+
+    def audit_experiment_integrity(
+        self,
+        *,
+        experiment_id_or_code: str,
+        include_info: bool = True,
+    ) -> dict[str, Any]:
+        self._refresh_telemetry()
+        target_id = experiment_id_or_code.strip()
+        try:
+            uuid.UUID(target_id)
+        except ValueError:
+            with self.read_db.session() as session:
+                exp = session.execute(
+                    sa.select(Experiment).where(Experiment.short_code == target_id)
+                ).scalars().first()
+                if exp is None:
+                    raise LookupError(
+                        f"Experiment '{experiment_id_or_code}' not found."
+                    ) from None
+                target_id = exp.experiment_id
+        auditor = self._get_integrity_auditor(write=False)
+        summary = auditor.audit_experiment(target_id, include_info=include_info)
+        return summary.model_dump(mode="json")
+
+    def record_integrity_feedback(
+        self,
+        *,
+        idempotency_key: str,
+        finding_id: str,
+        rule_id: str,
+        entity_type: Literal["run", "experiment", "archive"],
+        entity_id: str,
+        verdict: FeedbackVerdict,
+        note: str = "",
+        recorded_by: str = "operator",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("record_integrity_feedback", idem_key)
+        if cached is not None:
+            return cached
+
+        auditor = self._get_integrity_auditor(write=False)
+        model, rec = auditor.record_feedback(
+            finding_id=finding_id,
+            rule_id=rule_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            verdict=verdict,
+            note=note,
+            recorded_by=recorded_by,
+        )
+        cal = model.rule_calibrations.get(rec.rule_id)
+        out = {
+            "feedback": rec.model_dump(mode="json"),
+            "rule_calibration": cal.model_dump(mode="json") if cal is not None else None,
+            "dismissed_findings_count": len(model.dismissed_finding_ids),
+        }
+        return self._store_idem("record_integrity_feedback", idem_key, out)
+
+    def teach_integrity_rule(
+        self,
+        *,
+        idempotency_key: str,
+        rule_id: str,
+        title: str,
+        field_name: str,
+        operator: CustomRuleOperator,
+        threshold_value: float | str | bool,
+        target: CustomRuleTarget = "run",
+        severity: Literal["critical", "warning", "info"] = "warning",
+        when_axis: str | None = None,
+        when_verdict: str | None = None,
+        when_tier: str | None = None,
+        rationale: str = "",
+        created_by: str = "operator",
+    ) -> dict[str, Any]:
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("teach_integrity_rule", idem_key)
+        if cached is not None:
+            return cached
+
+        rule = CustomIntegrityRule(
+            rule_id=rule_id,
+            title=title,
+            target=target,
+            field_name=field_name,
+            operator=operator,
+            threshold_value=threshold_value,
+            severity=severity,
+            when_axis=when_axis,
+            when_verdict=when_verdict,
+            when_tier=when_tier,
+            rationale=rationale,
+            created_by=created_by,
+        )
+        auditor = self._get_integrity_auditor(write=False)
+        model = auditor.teach_rule(rule)
+        out = {
+            "rule": rule.model_dump(mode="json"),
+            "total_custom_rules": len(model.custom_rules),
+        }
+        return self._store_idem("teach_integrity_rule", idem_key, out)
 
 
 __all__ = ["ReishiMcpService"]

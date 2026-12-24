@@ -26,6 +26,7 @@ from reishi.common.enums import (
     RunStatus,
     RunTier,
     SchedulePhase,
+    Verdict,
 )
 from reishi.connectors.colab_cli import ColabCliManager
 from reishi.connectors.lightning_cli import LightningCliManager
@@ -3529,3 +3530,438 @@ def test_lightning_rest_oauth_studios_switch_exec_notebook_dispatch_and_stop(
             assert "Host reishi-lightning-exp-l4" not in ssh_cfg_path.read_text(encoding="utf-8")
     finally:
         mgr_db.dispose()
+
+
+def test_integrity_linter_and_adaptive_learning_endpoints(tmp_path: Path) -> None:
+    """Exercise all 7 /api/integrity/* endpoints: report, scan, entity audits, feedback, rules."""
+    cfg = _make_config(tmp_path)
+    app = create_app(cfg, base_dir=tmp_path)
+    db: DatabaseManager = app.state.db
+    repo = ArchiveRepository(db)
+    _seed_prereqs(repo)
+
+    with TestClient(app) as client:
+        # 1. Empty archive honest report + 404s + strict schema validation
+        empty_rep = client.get("/api/integrity/report")
+        assert empty_rep.status_code == 200
+        ed = empty_rep.json()
+        assert ed["overall_trust_score"] == 100.0
+        assert ed["total_experiments_audited"] == 0
+        assert ed["total_runs_audited"] == 0
+        assert ed["findings"] == []
+        assert ed["dismissed_count"] == 0
+        assert ed["learned_model"]["schema_version"] == "reishi.integrity_learner.v1"
+        assert ed["learned_model"]["total_scans_learned"] == 0
+
+        assert client.get("/api/integrity/runs/missing-run").status_code == 404
+        assert client.get("/api/integrity/experiments/EXP-9999").status_code == 404
+        assert (
+            client.get("/api/integrity/experiments/00000000-0000-0000-0000-000000000000").status_code
+            == 404
+        )
+        assert client.delete("/api/integrity/rules/nonexistent-rule").status_code == 404
+        assert client.get("/api/integrity/report?limit=0").status_code == 422
+        assert (
+            client.post("/api/integrity/scan", json={"unknown_extra_field": True}).status_code
+            == 422
+        )
+
+        # 2. Seed one clean verified experiment/run + one suspect experiment/run with physics & narrative lies
+        exp_clean, _ = repo.create_experiment(
+            ExperimentCreate(
+                title="Clean Muon baseline",
+                axis=ExperimentAxis.OPTIMIZER_SCHEDULE,
+                hypothesis="Baseline Muon step matches scaling law cleanly",
+                minimal_diff_summary="Standard Muon hyperparameters",
+                base_git_sha="a" * 40,
+                candidate_git_sha="b" * 40,
+                config_json={"optimizer": "muon", "lr": 0.02},
+                created_by="human-verified",
+            )
+        )
+        run_clean = repo.create_run(
+            RunCreate(
+                run_id="run-clean-001",
+                experiment_id=exp_clean.experiment_id,
+                fingerprint_hash="fp_h100_v1",
+                dataset_snapshot_id="snap_v1",
+                runner_adapter="bare_metal_torchrun",
+                hardware_sku="1xRTX-5090",
+                tier=RunTier.T1_PROXY,
+                n_active_params=100_000_000,
+                n_total_params=100_000_000,
+                target_tokens=1_000_000,
+            )
+        )
+        repo.update_run(
+            run_clean.run_id,
+            RunSummaryUpdate(
+                status=RunStatus.COMPLETED,
+                realized_tokens=1_000_000,
+                direct_flops=6.0e14,
+                all_in_flops=6.5e14,
+                wallclock_gpu_hours=0.25,
+                final_uncheatable_bpb=1.35,
+                m_flop=1.12,
+                m_wallclock=1.10,
+            ),
+        )
+        repo.record_verdict(
+            exp_clean.experiment_id,
+            Verdict.CONFIRMED,
+            diagnosis="Clean run reached M_FLOP = 1.12x with final BPB 1.3500.",
+        )
+
+        exp_suspect, _ = repo.create_experiment(
+            ExperimentCreate(
+                title="Overclaimed sparse attention",
+                axis=ExperimentAxis.ATTENTION,
+                hypothesis="Claiming massive speedup without clean accounting",
+                minimal_diff_summary="Experimental sparse attention",
+                base_git_sha="c" * 40,
+                candidate_git_sha="d" * 40,
+                config_json={"attn": "sparse"},
+                created_by="agent-overclaim",
+            )
+        )
+        run_suspect = repo.create_run(
+            RunCreate(
+                run_id="run-suspect-001",
+                experiment_id=exp_suspect.experiment_id,
+                fingerprint_hash="fp_h100_v1",
+                dataset_snapshot_id="snap_v1",
+                runner_adapter="bare_metal_torchrun",
+                hardware_sku="1xRTX-5090",
+                tier=RunTier.T1_PROXY,
+                n_active_params=100_000_000,
+                n_total_params=100_000_000,
+                target_tokens=500_000,
+            )
+        )
+        # Physics lie: all_in_flops < direct_flops; narrative lies: "zero NaNs" + M_FLOP=3.5x vs 1.2x
+        repo.update_run(
+            run_suspect.run_id,
+            RunSummaryUpdate(
+                status=RunStatus.COMPLETED,
+                realized_tokens=200_000,
+                direct_flops=5.0e15,
+                all_in_flops=1.0e15,
+                wallclock_gpu_hours=0.30,
+                final_uncheatable_bpb=1.40,
+                m_flop=1.20,
+                m_wallclock=1.15,
+            ),
+        )
+        repo.record_verdict(
+            exp_suspect.experiment_id,
+            Verdict.CONFIRMED,
+            diagnosis="Completely stable with zero NaNs! Achieved M_FLOP = 3.5x.",
+        )
+
+        # Write telemetry AFTER app creation so POST /api/integrity/scan must refresh DuckDB reader
+        now_iso = datetime.now(UTC).isoformat()
+        _write_telemetry(
+            cfg,
+            tmp_path,
+            "step_metrics",
+            [
+                {
+                    "run_id": run_clean.run_id,
+                    "step": 10,
+                    "ts": now_iso,
+                    "tokens_seen": 500_000,
+                    "direct_flops": 3.0e14,
+                    "all_in_flops": 3.25e14,
+                    "wallclock_gpu_hours": 0.125,
+                    "train_loss": 2.80,
+                    "train_bpb": 1.48,
+                    "val_bpb_overall": 1.45,
+                    "mfu": 0.42,
+                    "lr": 1e-3,
+                    "nan_inf_count": 0,
+                },
+                {
+                    "run_id": run_clean.run_id,
+                    "step": 20,
+                    "ts": now_iso,
+                    "tokens_seen": 1_000_000,
+                    "direct_flops": 6.0e14,
+                    "all_in_flops": 6.5e14,
+                    "wallclock_gpu_hours": 0.25,
+                    "train_loss": 2.55,
+                    "train_bpb": 1.35,
+                    "val_bpb_overall": 1.35,
+                    "mfu": 0.43,
+                    "lr": 5e-4,
+                    "nan_inf_count": 0,
+                },
+                {
+                    "run_id": run_suspect.run_id,
+                    "step": 10,
+                    "ts": now_iso,
+                    "tokens_seen": 100_000,
+                    "direct_flops": 2.5e15,
+                    "all_in_flops": 2.6e15,
+                    "wallclock_gpu_hours": 0.15,
+                    "train_loss": 2.45,
+                    "train_bpb": 1.35,
+                    "lr": 1e-3,
+                    "nan_inf_count": 5,
+                },
+                {
+                    "run_id": run_suspect.run_id,
+                    "step": 20,
+                    "ts": now_iso,
+                    "tokens_seen": 200_000,
+                    "direct_flops": 5.0e15,
+                    "all_in_flops": 5.2e15,
+                    "wallclock_gpu_hours": 0.30,
+                    "train_loss": 2.20,
+                    "train_bpb": 1.21,
+                    "lr": 8e-4,
+                    "nan_inf_count": 2,
+                },
+            ],
+        )
+        _write_telemetry(
+            cfg,
+            tmp_path,
+            "eval_results",
+            [
+                {
+                    "run_id": run_clean.run_id,
+                    "step": 20,
+                    "ts": now_iso,
+                    "tokens_seen": 1_000_000,
+                    "direct_flops": 6.0e14,
+                    "all_in_flops": 6.5e14,
+                    "wallclock_gpu_hours": 0.25,
+                    "eval_suite_id": "uncheatable_v1",
+                    "domain": "overall",
+                    "metric_name": "bpb",
+                    "value": 1.35,
+                }
+            ],
+        )
+        _write_telemetry(
+            cfg,
+            tmp_path,
+            "loss_anomalies",
+            [
+                {
+                    "run_id": run_suspect.run_id,
+                    "step": 10,
+                    "ts": now_iso,
+                    "anomaly_type": "nan_loss",
+                    "delta_loss": 12.5,
+                    "suspected_cause": "grad_explosion",
+                }
+            ],
+        )
+
+        # 3. POST /api/integrity/scan catches physics + narrative + telemetry lies and refreshes DuckDB
+        scan_resp = client.post(
+            "/api/integrity/scan",
+            json={
+                "include_info": False,
+                "include_dismissed": False,
+                "persist_alerts": True,
+                "learn": True,
+                "limit_findings": 300,
+            },
+        )
+        assert scan_resp.status_code == 200
+        scan = scan_resp.json()
+        assert scan["total_experiments_audited"] == 2
+        assert scan["total_runs_audited"] == 2
+        assert scan["critical_count"] >= 3
+        assert len(scan["persisted_alert_ids"]) >= 3
+        assert scan["learned_model"]["total_scans_learned"] == 1
+        assert scan["learned_model"]["verified_runs_fitted"] >= 1
+
+        findings_by_rule = {f["rule_id"]: f for f in scan["findings"]}
+        assert "PHYS_ALL_IN_LT_DIRECT_FLOPS" in findings_by_rule
+        assert "CLAIM_MULTIPLIER_CONTRADICTS_RUNS" in findings_by_rule
+        assert "CLAIM_ZERO_NAN_CONTRADICTION" in findings_by_rule
+
+        assert scan["run_summaries"][run_clean.run_id]["trust_status"] == "verified"
+        assert scan["run_summaries"][run_clean.run_id]["trust_score"] == 100.0
+        assert scan["run_summaries"][run_suspect.run_id]["trust_status"] == "suspect"
+        assert scan["experiment_summaries"][exp_suspect.experiment_id]["trust_status"] == "suspect"
+
+        actors = {item["actor"]: item for item in scan["operator_reliability"]}
+        assert actors["human-verified"]["verified_entities"] == 1
+        assert actors["agent-overclaim"]["suspect_entities"] == 1
+
+        # Default no-body POST /api/integrity/scan also succeeds
+        scan_default = client.post("/api/integrity/scan")
+        assert scan_default.status_code == 200
+        assert scan_default.json()["learned_model"]["total_scans_learned"] == 2
+
+        # 4. GET /api/integrity/runs/{run_id} & /api/integrity/experiments/{exp_id} (+ 404s)
+        run_sum_resp = client.get(f"/api/integrity/runs/{run_suspect.run_id}")
+        assert run_sum_resp.status_code == 200
+        run_sum = run_sum_resp.json()
+        assert run_sum["entity_type"] == "run"
+        assert run_sum["entity_id"] == run_suspect.run_id
+        assert run_sum["trust_status"] == "suspect"
+        assert any(f["rule_id"] == "PHYS_ALL_IN_LT_DIRECT_FLOPS" for f in run_sum["findings"])
+
+        clean_run_resp = client.get(f"/api/integrity/runs/{run_clean.run_id}")
+        assert clean_run_resp.status_code == 200
+        assert clean_run_resp.json()["trust_status"] == "verified"
+
+        exp_by_code = client.get(f"/api/integrity/experiments/{exp_suspect.short_code}")
+        assert exp_by_code.status_code == 200
+        exp_sum = exp_by_code.json()
+        assert exp_sum["entity_type"] == "experiment"
+        assert exp_sum["entity_id"] == exp_suspect.experiment_id
+        assert exp_sum["short_code"] == exp_suspect.short_code
+        assert exp_sum["trust_status"] == "suspect"
+        exp_rules = {f["rule_id"] for f in exp_sum["findings"]}
+        assert {
+            "PHYS_ALL_IN_LT_DIRECT_FLOPS",
+            "CLAIM_MULTIPLIER_CONTRADICTS_RUNS",
+            "CLAIM_ZERO_NAN_CONTRADICTION",
+        }.issubset(exp_rules)
+
+        exp_by_uuid = client.get(
+            f"/api/integrity/experiments/{exp_suspect.experiment_id}?include_info=false"
+        )
+        assert exp_by_uuid.status_code == 200
+        assert exp_by_uuid.json()["entity_id"] == exp_suspect.experiment_id
+
+        # 5. POST /api/integrity/feedback: TP updates precision; FP updates calibration & dismisses finding
+        phys_finding = findings_by_rule["PHYS_ALL_IN_LT_DIRECT_FLOPS"]
+        tp_resp = client.post(
+            "/api/integrity/feedback",
+            json={
+                "finding_id": phys_finding["finding_id"],
+                "rule_id": phys_finding["rule_id"],
+                "entity_type": phys_finding["entity_type"],
+                "entity_id": phys_finding["entity_id"],
+                "verdict": "confirmed_catch",
+                "note": "Verified accounting bug in FLOPs script",
+                "recorded_by": "qa-lead",
+            },
+        )
+        assert tp_resp.status_code == 200
+        tp_data = tp_resp.json()
+        assert tp_data["feedback"]["verdict"] == "confirmed_catch"
+        assert tp_data["feedback"]["recorded_by"] == "qa-lead"
+        phys_cal = tp_data["learned_model"]["rule_calibrations"]["PHYS_ALL_IN_LT_DIRECT_FLOPS"]
+        assert phys_cal["true_positives"] == 1
+        assert phys_cal["false_positives"] == 0
+        assert phys_cal["precision"] > 0.75
+
+        claim_finding = findings_by_rule["CLAIM_MULTIPLIER_CONTRADICTS_RUNS"]
+        fp_resp = client.post(
+            "/api/integrity/feedback",
+            json={
+                "finding_id": claim_finding["finding_id"],
+                "rule_id": claim_finding["rule_id"],
+                "entity_type": claim_finding["entity_type"],
+                "entity_id": claim_finding["entity_id"],
+                "verdict": "false_positive",
+                "note": "Prose referenced a different baseline scale",
+                "recorded_by": "human",
+            },
+        )
+        assert fp_resp.status_code == 200
+        fp_data = fp_resp.json()
+        assert fp_data["feedback"]["verdict"] == "false_positive"
+        claim_cal = fp_data["learned_model"]["rule_calibrations"][
+            "CLAIM_MULTIPLIER_CONTRADICTS_RUNS"
+        ]
+        assert claim_cal["false_positives"] == 1
+        assert claim_cal["precision"] < 0.75
+        assert claim_cal["threshold_scale"] > 1.0
+        assert (
+            fp_data["learned_model"]["dismissed_finding_ids"][claim_finding["finding_id"]]
+            == "false_positive"
+        )
+
+        # Re-scan hides dismissed finding by default, shows it when include_dismissed=true
+        rep_after_fb = client.get("/api/integrity/report")
+        assert rep_after_fb.status_code == 200
+        raf = rep_after_fb.json()
+        assert raf["dismissed_count"] == 1
+        active_ids = {f["finding_id"] for f in raf["findings"]}
+        assert claim_finding["finding_id"] not in active_ids
+        assert phys_finding["finding_id"] in active_ids
+
+        rep_with_dismissed = client.get("/api/integrity/report?include_dismissed=true")
+        assert rep_with_dismissed.status_code == 200
+        dismissed_matches = [
+            f
+            for f in rep_with_dismissed.json()["findings"]
+            if f["finding_id"] == claim_finding["finding_id"]
+        ]
+        assert len(dismissed_matches) == 1
+        assert dismissed_matches[0]["dismissed_as"] == "false_positive"
+        assert dismissed_matches[0]["rule_precision"] == claim_cal["precision"]
+
+        # Blank feedback identifiers rejected with 422
+        assert (
+            client.post(
+                "/api/integrity/feedback",
+                json={
+                    "finding_id": "   ",
+                    "rule_id": "PHYS_ALL_IN_LT_DIRECT_FLOPS",
+                    "entity_type": "run",
+                    "entity_id": run_suspect.run_id,
+                    "verdict": "acknowledged",
+                },
+            ).status_code
+            == 422
+        )
+
+        # 6. POST /api/integrity/rules (201) -> triggers on scan -> DELETE /api/integrity/rules/{rule_id} (+ 404)
+        rule_create = client.post(
+            "/api/integrity/rules",
+            json={
+                "rule_id": "MIN_T1_TOKENS",
+                "title": "T1 proxy runs must train on >= 500k tokens",
+                "target": "run",
+                "field_name": "realized_tokens",
+                "operator": "gte",
+                "threshold_value": 500000,
+                "severity": "warning",
+                "when_tier": RunTier.T1_PROXY.value,
+                "rationale": "Avoid noisy under-trained T1 comparisons",
+                "enabled": True,
+                "created_by": "qa-lead",
+            },
+        )
+        assert rule_create.status_code == 201
+        rc = rule_create.json()
+        assert rc["rule"]["rule_id"] == "MIN_T1_TOKENS"
+        assert rc["rule"]["threshold_value"] == 500000
+        assert any(r["rule_id"] == "MIN_T1_TOKENS" for r in rc["learned_model"]["custom_rules"])
+
+        # Custom rule fires on run-suspect-001 (realized_tokens=200k < 500k) but not run-clean-001 (1M)
+        scan_custom = client.post("/api/integrity/scan", json={"learn": False})
+        assert scan_custom.status_code == 200
+        custom_hits = [
+            f for f in scan_custom.json()["findings"] if f["rule_id"] == "CUSTOM_MIN_T1_TOKENS"
+        ]
+        assert len(custom_hits) == 1
+        assert custom_hits[0]["entity_id"] == run_suspect.run_id
+        assert custom_hits[0]["layer"] == "learned"
+        assert custom_hits[0]["category"] == "custom_rule"
+
+        # Delete custom rule and confirm it stops firing and returns 404 on second delete
+        del_resp = client.delete("/api/integrity/rules/MIN_T1_TOKENS")
+        assert del_resp.status_code == 200
+        dd = del_resp.json()
+        assert dd["rule_id"] == "MIN_T1_TOKENS"
+        assert dd["deleted"] is True
+        assert dd["learned_model"]["custom_rules"] == []
+
+        assert client.delete("/api/integrity/rules/MIN_T1_TOKENS").status_code == 404
+
+        rep_after_del = client.get("/api/integrity/report")
+        assert rep_after_del.status_code == 200
+        assert not any(
+            f["rule_id"] == "CUSTOM_MIN_T1_TOKENS" for f in rep_after_del.json()["findings"]
+        )

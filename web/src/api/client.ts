@@ -21,6 +21,8 @@ import type {
   DatasetDownloadResult,
   DatasetExportFormat,
   DatasetExportSummaryResponse,
+  DeleteIntegrityRuleResponse,
+  EntityIntegritySummary,
   ExecColabSessionRequest,
   ExecLightningStudioRequest,
   ExecRemoteSessionRequest,
@@ -34,6 +36,11 @@ import type {
   IdeaItem,
   IncidentItem,
   IncidentsResponse,
+  IntegrityFeedbackRequest,
+  IntegrityFeedbackResponse,
+  IntegrityReportQueryParams,
+  IntegrityReportResponse,
+  IntegrityScanRequest,
   LightningAuthStatus,
   LightningExecResponse,
   LightningOAuthStartResult,
@@ -68,6 +75,8 @@ import type {
   StopLightningStudioRequest,
   StopRemoteSessionRequest,
   SwitchLightningMachineRequest,
+  TeachIntegrityRuleRequest,
+  TeachIntegrityRuleResponse,
 } from './types';
 
 export class ApiError extends Error {
@@ -488,4 +497,52 @@ export const reishiApi = {
     const sha256 = res.headers.get('X-Reishi-Export-Sha256');
     return { blob, filename, recordCount, pairCount, sha256 };
   },
+
+  getIntegrityReport: (params: IntegrityReportQueryParams = {}) =>
+    requestJson<IntegrityReportResponse>(
+      `/api/integrity/report${buildQuery({
+        include_info:
+          params.include_info !== undefined ? String(params.include_info) : undefined,
+        include_dismissed:
+          params.include_dismissed !== undefined ? String(params.include_dismissed) : undefined,
+        learn: params.learn !== undefined ? String(params.learn) : undefined,
+        limit: params.limit,
+      })}`,
+    ),
+
+  scanIntegrity: (body: IntegrityScanRequest = {}) =>
+    requestJson<IntegrityReportResponse>('/api/integrity/scan', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getRunIntegrity: (runId: string) =>
+    requestJson<EntityIntegritySummary>(
+      `/api/integrity/runs/${encodeURIComponent(runId)}`,
+    ),
+
+  getExperimentIntegrity: (expId: string) =>
+    requestJson<EntityIntegritySummary>(
+      `/api/integrity/experiments/${encodeURIComponent(expId)}`,
+    ),
+
+  recordIntegrityFeedback: (body: IntegrityFeedbackRequest) =>
+    requestJson<IntegrityFeedbackResponse>('/api/integrity/feedback', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  teachIntegrityRule: (body: TeachIntegrityRuleRequest) =>
+    requestJson<TeachIntegrityRuleResponse>('/api/integrity/rules', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteIntegrityRule: (ruleId: string) =>
+    requestJson<DeleteIntegrityRuleResponse>(
+      `/api/integrity/rules/${encodeURIComponent(ruleId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
 };

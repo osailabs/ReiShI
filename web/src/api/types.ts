@@ -1047,3 +1047,250 @@ export interface LightningStopStudioResponse {
   ok: boolean;
   detail: string;
 }
+
+export type IntegritySeverity = 'critical' | 'warning' | 'info';
+export type IntegrityLayer = 'static' | 'dynamic' | 'learned';
+export type IntegrityCategory =
+  | 'physics'
+  | 'telemetry_consistency'
+  | 'claim_vs_data'
+  | 'methodology'
+  | 'provenance'
+  | 'cherry_picking'
+  | 'fabrication'
+  | 'learned_baseline'
+  | 'custom_rule';
+export type TrustStatus = 'verified' | 'flagged' | 'suspect';
+export type IntegrityFeedbackVerdict = 'confirmed_catch' | 'false_positive' | 'acknowledged';
+export type IntegrityEntityType = 'run' | 'experiment' | 'archive';
+export type CustomRuleOperator =
+  | 'lt'
+  | 'lte'
+  | 'gt'
+  | 'gte'
+  | 'eq'
+  | 'ne'
+  | 'contains'
+  | 'not_contains';
+export type CustomRuleTarget = 'run' | 'experiment';
+
+export const INTEGRITY_CATEGORIES: readonly IntegrityCategory[] = [
+  'physics',
+  'telemetry_consistency',
+  'claim_vs_data',
+  'methodology',
+  'provenance',
+  'cherry_picking',
+  'fabrication',
+  'learned_baseline',
+  'custom_rule',
+] as const;
+
+export const CUSTOM_RULE_OPERATORS: readonly CustomRuleOperator[] = [
+  'lt',
+  'lte',
+  'gt',
+  'gte',
+  'eq',
+  'ne',
+  'contains',
+  'not_contains',
+] as const;
+
+export interface DistributionProfile {
+  n_samples: number;
+  mean: number;
+  std: number;
+  median: number;
+  mad: number;
+  p05: number;
+  p95: number;
+  min_val: number;
+  max_val: number;
+}
+
+export interface RuleCalibration {
+  rule_id: string;
+  true_positives: number;
+  false_positives: number;
+  acknowledged: number;
+  precision: number;
+  threshold_scale: number;
+  last_updated_at?: string | null;
+}
+
+export interface CustomIntegrityRule {
+  rule_id: string;
+  title: string;
+  target: CustomRuleTarget;
+  field_name: string;
+  operator: CustomRuleOperator;
+  threshold_value: number | string | boolean;
+  severity: IntegritySeverity;
+  when_axis?: string | null;
+  when_verdict?: string | null;
+  when_tier?: string | null;
+  rationale: string;
+  enabled: boolean;
+  created_by: string;
+  created_at: string;
+}
+
+export interface IntegrityFeedbackRecord {
+  feedback_id: string;
+  finding_id: string;
+  rule_id: string;
+  entity_type: IntegrityEntityType;
+  entity_id: string;
+  verdict: IntegrityFeedbackVerdict;
+  note: string;
+  recorded_by: string;
+  recorded_at: string;
+}
+
+export interface LearnedProjectModel {
+  schema_version: string;
+  updated_at: string;
+  total_scans_learned: number;
+  verified_runs_fitted: number;
+  bytes_per_token_profile: DistributionProfile | null;
+  flops_ratio_by_axis: Record<string, DistributionProfile>;
+  log_m_flop_by_axis: Record<string, DistributionProfile>;
+  mfu_by_sku: Record<string, DistributionProfile>;
+  gpu_hr_per_e18_flops_by_sku: Record<string, DistributionProfile>;
+  rule_calibrations: Record<string, RuleCalibration>;
+  dismissed_finding_ids: Record<string, IntegrityFeedbackVerdict>;
+  feedback_history: IntegrityFeedbackRecord[];
+  custom_rules: CustomIntegrityRule[];
+}
+
+export interface IntegrityFindingItem {
+  finding_id: string;
+  rule_id: string;
+  category: IntegrityCategory | string;
+  layer: IntegrityLayer;
+  severity: IntegritySeverity;
+  entity_type: IntegrityEntityType;
+  entity_id: string;
+  short_code: string | null;
+  title: string;
+  summary: string;
+  claimed_value: string | null;
+  observed_value: string | null;
+  evidence: Record<string, unknown>;
+  remediation: string;
+  rule_precision: number;
+  dismissed_as: IntegrityFeedbackVerdict | null;
+}
+
+export interface EntityIntegritySummary {
+  entity_type: 'run' | 'experiment';
+  entity_id: string;
+  short_code: string | null;
+  label: string;
+  trust_status: TrustStatus;
+  trust_score: number;
+  critical_count: number;
+  warning_count: number;
+  info_count: number;
+  findings: IntegrityFindingItem[];
+}
+
+export interface OperatorReliabilityItem {
+  actor: string;
+  experiments_count: number;
+  runs_count: number;
+  verified_entities: number;
+  flagged_entities: number;
+  suspect_entities: number;
+  critical_findings: number;
+  warning_findings: number;
+  mean_trust_score: number;
+}
+
+export interface IntegrityLayerCounts {
+  static?: number;
+  dynamic?: number;
+  learned?: number;
+  [key: string]: number | undefined;
+}
+
+export interface IntegrityReportResponse {
+  generated_at: string;
+  overall_trust_score: number;
+  total_experiments_audited: number;
+  total_runs_audited: number;
+  verified_count: number;
+  flagged_count: number;
+  suspect_count: number;
+  critical_count: number;
+  warning_count: number;
+  info_count: number;
+  dismissed_count: number;
+  counts_by_rule: Record<string, number>;
+  counts_by_category: Record<string, number>;
+  counts_by_layer: IntegrityLayerCounts;
+  persisted_alert_ids: string[];
+  findings: IntegrityFindingItem[];
+  run_summaries: Record<string, EntityIntegritySummary>;
+  experiment_summaries: Record<string, EntityIntegritySummary>;
+  operator_reliability: OperatorReliabilityItem[];
+  learned_model: LearnedProjectModel;
+}
+
+export interface IntegrityReportQueryParams {
+  include_info?: boolean;
+  include_dismissed?: boolean;
+  learn?: boolean;
+  limit?: number;
+}
+
+export interface IntegrityScanRequest {
+  include_info?: boolean;
+  include_dismissed?: boolean;
+  persist_alerts?: boolean;
+  learn?: boolean;
+  limit_findings?: number;
+}
+
+export interface IntegrityFeedbackRequest {
+  finding_id: string;
+  rule_id: string;
+  entity_type: IntegrityEntityType;
+  entity_id: string;
+  verdict: IntegrityFeedbackVerdict;
+  note?: string;
+  recorded_by?: string;
+}
+
+export interface IntegrityFeedbackResponse {
+  feedback: IntegrityFeedbackRecord;
+  learned_model: LearnedProjectModel;
+}
+
+export interface TeachIntegrityRuleRequest {
+  rule_id: string;
+  title: string;
+  target: CustomRuleTarget;
+  field_name: string;
+  operator: CustomRuleOperator;
+  threshold_value: number | string | boolean;
+  severity?: IntegritySeverity;
+  when_axis?: string | null;
+  when_verdict?: string | null;
+  when_tier?: string | null;
+  rationale?: string;
+  enabled?: boolean;
+  created_by?: string;
+}
+
+export interface TeachIntegrityRuleResponse {
+  rule: CustomIntegrityRule;
+  learned_model: LearnedProjectModel;
+}
+
+export interface DeleteIntegrityRuleResponse {
+  rule_id: string;
+  deleted: boolean;
+  learned_model: LearnedProjectModel;
+}

@@ -1191,3 +1191,211 @@ class LightningStopResponse(_ApiModel):
     action: str
     ok: bool
     detail: str
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Integrity Linter & Adaptive Learning Engine (/api/integrity/*)
+# ---------------------------------------------------------------------------
+
+IntegritySeverityType = Literal["critical", "warning", "info"]
+IntegrityLayerType = Literal["static", "dynamic", "learned"]
+IntegrityCategoryType = Literal[
+    "physics",
+    "telemetry_consistency",
+    "claim_vs_data",
+    "methodology",
+    "provenance",
+    "cherry_picking",
+    "fabrication",
+    "learned_baseline",
+    "custom_rule",
+]
+IntegrityTrustStatusType = Literal["verified", "flagged", "suspect"]
+IntegrityFeedbackVerdictType = Literal["confirmed_catch", "false_positive", "acknowledged"]
+CustomIntegrityRuleOperatorType = Literal[
+    "lt", "lte", "gt", "gte", "eq", "ne", "contains", "not_contains"
+]
+
+
+class IntegrityFindingItem(_ApiModel):
+    finding_id: str
+    rule_id: str
+    category: IntegrityCategoryType
+    layer: IntegrityLayerType
+    severity: IntegritySeverityType
+    entity_type: Literal["run", "experiment", "archive"]
+    entity_id: str
+    short_code: str | None = None
+    title: str
+    summary: str
+    claimed_value: str | None = None
+    observed_value: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    remediation: str = ""
+    rule_precision: float = Field(default=0.75, ge=0.0, le=1.0)
+    dismissed_as: IntegrityFeedbackVerdictType | None = None
+
+
+class EntityIntegritySummaryResponse(_ApiModel):
+    entity_type: Literal["run", "experiment"]
+    entity_id: str
+    short_code: str | None = None
+    label: str = ""
+    trust_status: IntegrityTrustStatusType
+    trust_score: float = Field(ge=0.0, le=100.0)
+    critical_count: int = Field(ge=0)
+    warning_count: int = Field(ge=0)
+    info_count: int = Field(ge=0)
+    findings: list[IntegrityFindingItem] = Field(default_factory=list)
+
+
+class DistributionProfileItem(_ApiModel):
+    n_samples: int = Field(ge=0)
+    mean: float
+    std: float = Field(ge=0.0)
+    median: float
+    mad: float = Field(ge=0.0)
+    p05: float
+    p95: float
+    min_val: float
+    max_val: float
+
+
+class RuleCalibrationItem(_ApiModel):
+    rule_id: str
+    true_positives: int = Field(default=0, ge=0)
+    false_positives: int = Field(default=0, ge=0)
+    acknowledged: int = Field(default=0, ge=0)
+    precision: float = Field(default=0.75, ge=0.0, le=1.0)
+    threshold_scale: float = Field(default=1.0, ge=1.0, le=3.0)
+    last_updated_at: str | None = None
+
+
+class CustomIntegrityRuleItem(_ApiModel):
+    rule_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    target: Literal["run", "experiment"] = "run"
+    field_name: str = Field(min_length=1)
+    operator: CustomIntegrityRuleOperatorType
+    threshold_value: float | str | bool
+    severity: IntegritySeverityType = "warning"
+    when_axis: str | None = None
+    when_verdict: str | None = None
+    when_tier: str | None = None
+    rationale: str = ""
+    enabled: bool = True
+    created_by: str = "human"
+    created_at: str
+
+
+class FeedbackRecordItem(_ApiModel):
+    feedback_id: str
+    finding_id: str
+    rule_id: str
+    entity_type: Literal["run", "experiment", "archive"]
+    entity_id: str
+    verdict: IntegrityFeedbackVerdictType
+    note: str = ""
+    recorded_by: str = "human"
+    recorded_at: str
+
+
+class LearnedProjectModelResponse(_ApiModel):
+    schema_version: str
+    updated_at: str
+    total_scans_learned: int = Field(default=0, ge=0)
+    verified_runs_fitted: int = Field(default=0, ge=0)
+    bytes_per_token_profile: DistributionProfileItem | None = None
+    flops_ratio_by_axis: dict[str, DistributionProfileItem] = Field(default_factory=dict)
+    log_m_flop_by_axis: dict[str, DistributionProfileItem] = Field(default_factory=dict)
+    mfu_by_sku: dict[str, DistributionProfileItem] = Field(default_factory=dict)
+    gpu_hr_per_e18_flops_by_sku: dict[str, DistributionProfileItem] = Field(default_factory=dict)
+    rule_calibrations: dict[str, RuleCalibrationItem] = Field(default_factory=dict)
+    dismissed_finding_ids: dict[str, IntegrityFeedbackVerdictType] = Field(default_factory=dict)
+    feedback_history: list[FeedbackRecordItem] = Field(default_factory=list)
+    custom_rules: list[CustomIntegrityRuleItem] = Field(default_factory=list)
+
+
+class OperatorReliabilityResponseItem(_ApiModel):
+    actor: str
+    experiments_count: int = Field(ge=0)
+    runs_count: int = Field(ge=0)
+    verified_entities: int = Field(ge=0)
+    flagged_entities: int = Field(ge=0)
+    suspect_entities: int = Field(ge=0)
+    critical_findings: int = Field(ge=0)
+    warning_findings: int = Field(ge=0)
+    mean_trust_score: float = Field(ge=0.0, le=100.0)
+
+
+class IntegrityReportResponse(_ApiModel):
+    generated_at: str
+    overall_trust_score: float = Field(ge=0.0, le=100.0)
+    total_experiments_audited: int = Field(ge=0)
+    total_runs_audited: int = Field(ge=0)
+    verified_count: int = Field(ge=0)
+    flagged_count: int = Field(ge=0)
+    suspect_count: int = Field(ge=0)
+    critical_count: int = Field(ge=0)
+    warning_count: int = Field(ge=0)
+    info_count: int = Field(ge=0)
+    dismissed_count: int = Field(default=0, ge=0)
+    counts_by_rule: dict[str, int] = Field(default_factory=dict)
+    counts_by_category: dict[str, int] = Field(default_factory=dict)
+    counts_by_layer: dict[str, int] = Field(default_factory=dict)
+    persisted_alert_ids: list[str] = Field(default_factory=list)
+    findings: list[IntegrityFindingItem] = Field(default_factory=list)
+    run_summaries: dict[str, EntityIntegritySummaryResponse] = Field(default_factory=dict)
+    experiment_summaries: dict[str, EntityIntegritySummaryResponse] = Field(default_factory=dict)
+    operator_reliability: list[OperatorReliabilityResponseItem] = Field(default_factory=list)
+    learned_model: LearnedProjectModelResponse
+
+
+class IntegrityScanRequest(_ApiModel):
+    include_info: bool = False
+    include_dismissed: bool = False
+    persist_alerts: bool = False
+    learn: bool = True
+    limit_findings: int = Field(default=300, ge=1, le=2000)
+
+
+class IntegrityFeedbackRequest(_ApiModel):
+    finding_id: str = Field(min_length=1)
+    rule_id: str = Field(min_length=1)
+    entity_type: Literal["run", "experiment", "archive"]
+    entity_id: str = Field(min_length=1)
+    verdict: IntegrityFeedbackVerdictType
+    note: str = ""
+    recorded_by: str = "human"
+
+
+class IntegrityFeedbackResponse(_ApiModel):
+    feedback: FeedbackRecordItem
+    learned_model: LearnedProjectModelResponse
+
+
+class CustomIntegrityRuleCreateRequest(_ApiModel):
+    rule_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    target: Literal["run", "experiment"] = "run"
+    field_name: str = Field(min_length=1)
+    operator: CustomIntegrityRuleOperatorType
+    threshold_value: float | str | bool
+    severity: IntegritySeverityType = "warning"
+    when_axis: str | None = None
+    when_verdict: str | None = None
+    when_tier: str | None = None
+    rationale: str = ""
+    enabled: bool = True
+    created_by: str = "human"
+
+
+class CustomIntegrityRuleMutationResponse(_ApiModel):
+    rule: CustomIntegrityRuleItem
+    learned_model: LearnedProjectModelResponse
+
+
+class CustomIntegrityRuleDeleteResponse(_ApiModel):
+    rule_id: str
+    deleted: bool
+    learned_model: LearnedProjectModelResponse

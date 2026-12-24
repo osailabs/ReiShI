@@ -1,4 +1,4 @@
-"""ReiShI CLI entrypoint (`init`, `up`, `wrap`, `setup-mcp`, `sweep`, `autopilot`, `daemon`, `serve`, `mcp`, `ingest`, `doctor`, `check`, `auto-ingest`, `export-dataset`, `auth`)."""
+"""ReiShI CLI entrypoint (`init`, `up`, `wrap`, `setup-mcp`, `sweep`, `autopilot`, `daemon`, `serve`, `mcp`, `ingest`, `doctor`, `check`, `audit`, `auto-ingest`, `export-dataset`, `auth`)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from reishi.common.enums import ExperimentAxis, RunTier, StorageMode
 from reishi.common.paths import atomic_write_text, resolve_path
 from reishi.connectors.auto_ingest import UniversalAutoIngester
 from reishi.corpus.dataset_export import DatasetExportOptions, ExportFormat, RsiDatasetExporter
+from reishi.orchestrator.integrity import IntegrityAuditor
 from reishi.orchestrator.sweep_runner import SweepCoordinator
 from reishi.orchestrator.sweeps import SearchDimension
 from reishi.storage.database import DatabaseManager, DatabaseRole
@@ -1256,6 +1257,124 @@ def export_dataset(
             typer.echo("  Sealed Audit: EXCLUDED (hard isolation enforced)")
     finally:
         exporter.close()
+
+
+@app.command()
+def audit(
+    config: Annotated[Path | None, typer.Option("--config", help="Path to reishi.toml")] = None,
+    repo_root: Annotated[
+        Path, typer.Option("--repo-root", help="ReiShI repository root directory")
+    ] = Path("."),
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json-output",
+            "--json/--table",
+            help="Emit machine-readable JSON instead of a summary table",
+        ),
+    ] = False,
+    learn: Annotated[
+        bool,
+        typer.Option(
+            "--learn/--no-learn",
+            help="Re-fit and persist empirical project integrity baselines during audit",
+        ),
+    ] = True,
+    persist_alerts: Annotated[
+        bool,
+        typer.Option(
+            "--persist-alerts",
+            help="Persist deduplicated critical integrity findings into watchdog_alerts",
+        ),
+    ] = False,
+    include_info: Annotated[
+        bool,
+        typer.Option("--include-info", help="Include informational findings in report"),
+    ] = False,
+    fail_on_critical: Annotated[
+        bool,
+        typer.Option(
+            "--fail-on-critical",
+            help="Exit with code 2 when any active critical integrity finding is present",
+        ),
+    ] = False,
+) -> None:
+    """Run the deterministic static, dynamic, and adaptive-learned integrity audit across the archive."""
+    root = repo_root.resolve()
+    cfg_path = config.resolve() if config is not None else default_config_path(root)
+    cfg = load_config(cfg_path)
+
+    reader = DuckDBTelemetryReader.from_config(cfg, base_dir=root)
+    try:
+        reader.refresh()
+        with DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=root) as db:
+            if cfg.profile.mode == StorageMode.LOCAL:
+                db.create_schema()
+            auditor = IntegrityAuditor(
+                db,
+                telemetry_reader=reader,
+                cfg=cfg,
+                base_dir=root,
+            )
+            report = auditor.audit_archive(
+                include_info=include_info,
+                persist_alerts=persist_alerts,
+                learn=learn,
+            )
+    finally:
+        reader.close()
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        lm = report.learned_model
+        baselines_fitted = (
+            (1 if lm.bytes_per_token_profile is not None else 0)
+            + len(lm.flops_ratio_by_axis)
+            + len(lm.log_m_flop_by_axis)
+            + len(lm.mfu_by_sku)
+            + len(lm.gpu_hr_per_e18_flops_by_sku)
+        )
+        typer.echo("ReiShI Deterministic Integrity Audit")
+        typer.echo(f"  Overall Trust Score: {report.overall_trust_score:.1f} / 100.0")
+        typer.echo(
+            f"  Audited: {report.total_experiments_audited} experiments, "
+            f"{report.total_runs_audited} runs"
+        )
+        typer.echo(
+            f"  Trust Breakdown: Verified={report.verified_count} | "
+            f"Flagged={report.flagged_count} | Suspect={report.suspect_count}"
+        )
+        typer.echo(
+            f"  Active Findings: critical={report.critical_count} | "
+            f"warning={report.warning_count} | info={report.info_count} | "
+            f"dismissed={report.dismissed_count}"
+        )
+        typer.echo(
+            f"  Learned Baselines Fitted: {baselines_fitted} "
+            f"(verified_runs={lm.verified_runs_fitted}, scans={lm.total_scans_learned}, "
+            f"custom_rules={len(lm.custom_rules)}, calibrated_rules={len(lm.rule_calibrations)})"
+        )
+        if report.persisted_alert_ids:
+            typer.echo(f"  Persisted Critical Alerts: {len(report.persisted_alert_ids)}")
+        if report.findings:
+            typer.echo("  Top Findings:")
+            for finding in report.findings[:15]:
+                sev_tag = finding.severity.upper().ljust(8)
+                ref = finding.short_code or finding.entity_id
+                typer.echo(
+                    f"    [{sev_tag}] ({finding.layer}) {finding.rule_id} @ {ref}: {finding.title}"
+                )
+                if finding.claimed_value or finding.observed_value:
+                    typer.echo(
+                        f"               claimed={finding.claimed_value or '-'} | "
+                        f"observed={finding.observed_value or '-'}"
+                    )
+        else:
+            typer.echo("  Top Findings: none (archive clean)")
+
+    if fail_on_critical and report.critical_count > 0:
+        raise typer.Exit(code=2)
 
 
 if __name__ == "__main__":
