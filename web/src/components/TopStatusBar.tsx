@@ -1,4 +1,13 @@
-import { Activity, Database, RefreshCw, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
+import {
+  Activity,
+  Database,
+  Download,
+  RefreshCw,
+  ShieldCheck,
+  Upload,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
 import type { HealthResponse } from '../api/types';
 import { Badge } from './StatusBadges';
 
@@ -7,36 +16,46 @@ interface TopStatusBarProps {
   connected: boolean;
   loading: boolean;
   onRefresh: () => void;
+  onOpenAutoIngest: () => void;
+  onOpenDatasetExport: () => void;
 }
 
-export function TopStatusBar({ health, connected, loading, onRefresh }: TopStatusBarProps) {
+export function TopStatusBar({
+  health,
+  connected,
+  loading,
+  onRefresh,
+  onOpenAutoIngest,
+  onOpenDatasetExport,
+}: TopStatusBarProps) {
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-obsidian-950/95 backdrop-blur">
-      <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-500/40 bg-cyan-500/10 font-mono text-sm font-bold text-cyan-300">
+    <header className="sticky top-0 z-30 border-b border-white/[0.075] bg-[#040507]/90 backdrop-blur-xl">
+      <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+        {/* Brand + Mode Pills */}
+        <div className="flex items-center gap-3.5">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#93b4ff]/35 bg-[#93b4ff]/10 font-mono text-sm font-semibold text-[#b4ccff] shadow-inner shadow-[#93b4ff]/10">
               R
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <span className="font-mono text-sm font-bold tracking-wider text-slate-100">
+                <span className="font-mono text-sm font-semibold tracking-[0.06em] text-white">
                   ReiShI
                 </span>
                 {health?.lab_name && (
-                  <span className="border-l border-slate-700 pl-2 text-xs font-medium text-slate-400">
+                  <span className="border-l border-white/10 pl-2 text-xs font-medium text-slate-400">
                     {health.lab_name}
                   </span>
                 )}
               </div>
-              <div className="font-mono text-[10px] tracking-wide text-slate-500 uppercase">
-                Autonomous ML Research Telemetry Console
+              <div className="font-mono text-[9.5px] tracking-[0.12em] text-slate-500 uppercase">
+                RSI Pretraining Control &amp; Telemetry
               </div>
             </div>
           </div>
 
           {health && (
-            <div className="hidden items-center gap-2 md:flex">
+            <div className="hidden items-center gap-1.5 md:flex">
               <Badge tone={health.storage_mode === 'remote' ? 'violet' : 'cyan'}>
                 <Database className="h-3 w-3" />
                 {health.storage_mode}
@@ -55,32 +74,53 @@ export function TopStatusBar({ health, connected, loading, onRefresh }: TopStatu
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        {/* Metrics + Quick RSI Actions */}
+        <div className="flex flex-wrap items-center gap-2">
           {health && (
-            <div className="hidden items-center gap-3 rounded-lg border border-slate-800/80 bg-obsidian-900 px-3 py-1 font-mono text-[11px] tabular-nums lg:flex">
-              <span className="text-slate-400">
-                EXP <strong className="text-slate-100">{health.experiment_count}</strong>
+            <div className="hidden items-center gap-3 rounded-lg border border-white/[0.075] bg-[#090b0f] px-3 py-1.5 font-mono text-[10.5px] tabular-nums xl:flex">
+              <span className="text-slate-500">
+                EXP <strong className="ml-0.5 text-slate-100">{health.experiment_count}</strong>
               </span>
-              <span className="text-slate-700">|</span>
-              <span className="text-slate-400">
-                RUNS <strong className="text-slate-100">{health.run_count}</strong>
+              <span className="h-3 w-px bg-white/10" />
+              <span className="text-slate-500">
+                RUNS <strong className="ml-0.5 text-slate-100">{health.run_count}</strong>
               </span>
-              <span className="text-slate-700">|</span>
-              <span className="text-slate-400">
-                INC <strong className="text-slate-100">{health.incident_count}</strong>
+              <span className="h-3 w-px bg-white/10" />
+              <span className="text-slate-500">
+                INC <strong className="ml-0.5 text-slate-100">{health.incident_count}</strong>
               </span>
-              <span className="text-slate-700">|</span>
-              <span className="text-slate-400">
-                NB <strong className="text-slate-100">{health.notebook_count}</strong>
+              <span className="h-3 w-px bg-white/10" />
+              <span className="text-slate-500">
+                NB <strong className="ml-0.5 text-slate-100">{health.notebook_count}</strong>
               </span>
             </div>
           )}
 
+          <button
+            type="button"
+            onClick={onOpenAutoIngest}
+            data-testid="open-auto-ingest-btn"
+            className="telemetry-btn-secondary"
+          >
+            <Upload className="h-3.5 w-3.5 text-[#93b4ff]" />
+            Auto-Ingest
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenDatasetExport}
+            data-testid="open-dataset-export-btn"
+            className="telemetry-btn-subtle"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Export Dataset
+          </button>
+
           <div
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] ${
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] ${
               connected
-                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                ? 'border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-300'
+                : 'border-rose-500/30 bg-rose-500/[0.08] text-rose-300'
             }`}
           >
             {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}

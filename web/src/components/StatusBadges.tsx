@@ -7,19 +7,19 @@ interface BadgeProps {
 }
 
 const TONE_CLASSES: Record<NonNullable<BadgeProps['tone']>, string> = {
-  slate: 'border-slate-700/80 bg-slate-800/70 text-slate-300',
-  cyan: 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300',
-  emerald: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300',
-  amber: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
-  rose: 'border-rose-500/40 bg-rose-500/10 text-rose-300',
-  violet: 'border-violet-500/40 bg-violet-500/10 text-violet-300',
-  blue: 'border-blue-500/40 bg-blue-500/10 text-blue-300',
+  slate: 'border-white/10 bg-white/[0.04] text-slate-300',
+  cyan: 'border-[#93b4ff]/35 bg-[#93b4ff]/10 text-[#b4ccff]',
+  emerald: 'border-emerald-400/30 bg-emerald-500/10 text-emerald-300',
+  amber: 'border-amber-400/30 bg-amber-500/10 text-amber-300',
+  rose: 'border-rose-400/30 bg-rose-500/10 text-rose-300',
+  violet: 'border-violet-400/30 bg-violet-500/10 text-violet-300',
+  blue: 'border-sky-400/30 bg-sky-500/10 text-sky-300',
 };
 
 export function Badge({ children, tone = 'slate', className = '' }: BadgeProps) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap ${TONE_CLASSES[tone]} ${className}`}
+      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium whitespace-nowrap ${TONE_CLASSES[tone]} ${className}`}
     >
       {children}
     </span>

@@ -14,7 +14,13 @@ from reishi.common.auth import (
     resolve_github_cli_token,
     resolve_hf_token_file,
 )
-from reishi.common.config import AuthConfig, ReishiConfig, default_config_path, load_config
+from reishi.common.config import (
+    AuthConfig,
+    AutoIngestConfig,
+    ReishiConfig,
+    default_config_path,
+    load_config,
+)
 from reishi.common.enums import (
     AcceleratorFamily,
     CodeZone,
@@ -73,6 +79,7 @@ __all__ = [
     "RELAY_SECRET_KEY",
     "AcceleratorFamily",
     "AuthConfig",
+    "AutoIngestConfig",
     "CodeZone",
     "ConnectorKind",
     "CredentialSource",

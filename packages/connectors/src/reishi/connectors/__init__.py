@@ -1,5 +1,16 @@
 """ReiShI Layer 2 external connectors, warm-start scanners, and model provider adapters."""
 
+from reishi.connectors.auto_ingest import (
+    SUPPORTED_EXTENSIONS,
+    AutoIngestFileResult,
+    AutoIngestReport,
+    IngestArtifactInput,
+    IngestFormat,
+    ParsedArtifactBundle,
+    ParsedErrorSignal,
+    UniversalAutoIngester,
+    parse_artifacts_to_bundle,
+)
 from reishi.connectors.ephemeral_worker import (
     LeaseAuthError,
     WorkerLeaseClaims,
@@ -66,7 +77,10 @@ from reishi.connectors.recipe_scanner import (
 )
 
 __all__ = [
+    "SUPPORTED_EXTENSIONS",
     "AcpAgyCliProvider",
+    "AutoIngestFileResult",
+    "AutoIngestReport",
     "ChatMessage",
     "DistilledHypothesis",
     "ExternalLiteratureIngester",
@@ -88,6 +102,8 @@ __all__ = [
     "HFPublishReceipt",
     "HuggingFaceConnector",
     "HuggingFaceConnectorError",
+    "IngestArtifactInput",
+    "IngestFormat",
     "KernelBackend",
     "LeaseAuthError",
     "LiteratureFeedError",
@@ -99,6 +115,8 @@ __all__ = [
     "ModelProviderAdapter",
     "ModelProviderRouter",
     "OpenAICompatProvider",
+    "ParsedArtifactBundle",
+    "ParsedErrorSignal",
     "ProviderError",
     "ProviderHealth",
     "ProviderRateLimitError",
@@ -107,11 +125,13 @@ __all__ = [
     "ScannedEvalRun",
     "ScannedExperiment",
     "ScannedKernel",
+    "UniversalAutoIngester",
     "WorkerLeaseClaims",
     "WorkerLeaseManager",
     "WorkerScope",
     "classify_hf_asset",
     "infer_axis_tags",
+    "parse_artifacts_to_bundle",
     "parse_arxiv_atom_xml",
     "render_model_card",
     "resolve_pretrain_dataset_specs",

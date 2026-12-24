@@ -55,11 +55,13 @@ class FrontierPointItem(_ApiModel):
     wallclock_gpu_hours: float
     tokens_seen: int
     ts: str
+    domain: str = "overall"
 
 
 class FrontierSeriesItem(_ApiModel):
     run_id: str
     eval_suite_id: str | None = None
+    domain: str | None = None
     experiment_short_code: str | None = None
     experiment_title: str | None = None
     axis: str | None = None
@@ -99,6 +101,8 @@ class WaterfallItem(_ApiModel):
 class FrontierViewResponse(_ApiModel):
     eval_suite_id: str
     available_eval_suites: list[str] = Field(default_factory=list)
+    domain: str = "overall"
+    available_domains: list[str] = Field(default_factory=list)
     x_axis: XAxisType
     bootstrap_mode: bool
     active_anchor: ActiveAnchorItem | None = None
@@ -116,6 +120,7 @@ class MonorepoPointItem(_ApiModel):
     run_id: str
     experiment_short_code: str | None = None
     ts: str
+    status: str = "completed"
     is_pareto_frontier: bool
     pretrain_log_ppl: float | None = None
     eval_log_ppl: float | None = None
@@ -706,3 +711,116 @@ class AuthStatusResponse(_ApiModel):
     tailscale_admin_logins: list[str] = Field(default_factory=list)
     tailscale_login: str | None = None
     tailscale_dns_name: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Universal Auto-Ingestion (/api/ingest/*)
+# ---------------------------------------------------------------------------
+
+
+class IngestFilePayload(_ApiModel):
+    filename: str = Field(min_length=1)
+    content: str
+    format: Literal["auto", "log", "json", "jsonl", "yaml", "toml", "csv", "tsv"] = "auto"
+
+
+class AutoIngestUploadRequest(_ApiModel):
+    files: list[IngestFilePayload] = Field(min_length=1)
+    run_id: str | None = None
+    experiment_short_code: str | None = None
+    eval_suite_id: str | None = None
+    axis: str | None = None
+    dry_run: bool = False
+    auto_create_incidents: bool = True
+
+
+class AutoIngestScanPathRequest(_ApiModel):
+    path: str = Field(min_length=1)
+    recursive: bool = True
+    dry_run: bool = False
+    force: bool = False
+    eval_suite_id: str | None = None
+    axis: str | None = None
+
+
+class AutoIngestScanS3Request(_ApiModel):
+    prefix: str = "runs/"
+    dry_run: bool = False
+    force: bool = False
+    sync_error_events: bool = True
+
+
+class AutoIngestFileResultItem(_ApiModel):
+    filename: str
+    detected_format: str
+    run_id: str
+    experiment_short_code: str | None = None
+    skipped_unchanged: bool = False
+    step_metrics_rows: int = 0
+    eval_results_rows: int = 0
+    resource_profile_rows: int = 0
+    loss_anomalies_rows: int = 0
+    incidents_created_or_linked: int = 0
+    error_events_logged: int = 0
+    external_models_upserted: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class AutoIngestResponse(_ApiModel):
+    dry_run: bool = False
+    files_processed: int = 0
+    files_skipped_unchanged: int = 0
+    experiments_created: int = 0
+    experiments_updated: int = 0
+    runs_created: int = 0
+    runs_updated: int = 0
+    step_metrics_written: int = 0
+    eval_results_written: int = 0
+    resource_profiles_written: int = 0
+    loss_anomalies_written: int = 0
+    error_events_logged: int = 0
+    incidents_created_or_linked: int = 0
+    external_models_upserted: int = 0
+    parquet_files_flushed: int = 0
+    affected_run_ids: list[str] = Field(default_factory=list)
+    file_results: list[AutoIngestFileResultItem] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class AutoIngestStatusResponse(_ApiModel):
+    enabled: bool = True
+    watch_dirs: list[str] = Field(default_factory=list)
+    include_extensions: list[str] = Field(default_factory=list)
+    default_eval_suite_id: str = "uncheatable_v1"
+    auto_create_incidents: bool = True
+    tracked_files_count: int = 0
+    state_file: str = ""
+    s3_artifacts_uri: str = ""
+
+
+# ---------------------------------------------------------------------------
+# RSI Labelled Trainable Dataset Export (/api/export/*)
+# ---------------------------------------------------------------------------
+
+
+class DatasetExportSummaryResponse(_ApiModel):
+    export_schema_version: str
+    lab_name: str
+    sealed_audit_excluded: bool = True
+    total_records: int = 0
+    positive_signals: int = 0
+    negative_signals: int = 0
+    neutral_signals: int = 0
+    sft_examples: int = 0
+    preference_pairs: int = 0
+    experiments_count: int = 0
+    runs_count: int = 0
+    incidents_count: int = 0
+    error_events_count: int = 0
+    anomalies_count: int = 0
+    journal_entries_count: int = 0
+    skeptic_reviews_count: int = 0
+    raw_telemetry_rows: int = 0
+    counts_by_record_type: dict[str, int] = Field(default_factory=dict)
+    counts_by_polarity: dict[str, int] = Field(default_factory=dict)
+    generated_at: str

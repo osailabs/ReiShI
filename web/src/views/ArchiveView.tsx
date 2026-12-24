@@ -140,14 +140,50 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
     }
   };
 
+  const confirmedCount = experiments.filter((e) => e.verdict === 'confirmed').length;
+  const negativeCount = experiments.filter(
+    (e) => e.verdict === 'refuted' || e.verdict === 'invalid',
+  ).length;
+  const pendingCount = experiments.filter(
+    (e) => e.verdict === 'pending' || e.verdict === 'running',
+  ).length;
+
   return (
     <div className="space-y-5">
+      {/* Compact Live Archive Signal Strip */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="telemetry-kpi-card px-4 py-3">
+          <div className="prime-axis-kicker">ARCHIVED EXPERIMENTS</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
+            {totalExperiments}
+          </div>
+        </div>
+        <div className="telemetry-kpi-card px-4 py-3">
+          <div className="prime-axis-kicker text-emerald-400/90">CONFIRMED (+)</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
+            {confirmedCount}
+          </div>
+        </div>
+        <div className="telemetry-kpi-card px-4 py-3">
+          <div className="prime-axis-kicker text-rose-400/90">REFUTED / INVALID (-)</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-rose-300 tabular-nums">
+            {negativeCount}
+          </div>
+        </div>
+        <div className="telemetry-kpi-card px-4 py-3">
+          <div className="prime-axis-kicker text-[#93b4ff]">PENDING / QUEUED IDEAS</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-slate-100 tabular-nums">
+            {pendingCount} <span className="text-xs font-normal text-slate-500">/ {ideas.length} ideas</span>
+          </div>
+        </div>
+      </div>
+
       {/* Experiments Archive */}
       <div className="telemetry-panel overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.075] px-4 py-3.5">
           <div className="flex items-center gap-2">
-            <Archive className="h-4 w-4 text-cyan-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <Archive className="h-4 w-4 text-[#93b4ff]" />
+            <h2 className="text-sm font-medium tracking-tight text-white">
               Experiment Archive ({totalExperiments})
             </h2>
           </div>
@@ -228,7 +264,7 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 bg-obsidian-950/70 font-mono text-[10px] uppercase text-slate-400">
+              <thead className="border-b border-white/[0.075] bg-black/50 font-mono text-[10px] tracking-wider uppercase text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Code</th>
                   <th className="px-4 py-2.5">Title</th>
@@ -240,34 +276,34 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
                   <th className="px-4 py-2.5">Diagnosis</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70 text-[11px]">
+              <tbody className="divide-y divide-white/[0.05] text-[11px]">
                 {experiments.map((exp) => (
-                  <tr key={exp.experiment_id} className="hover:bg-obsidian-850/60">
-                    <td className="px-4 py-2.5 font-mono font-semibold text-cyan-300 whitespace-nowrap">
+                  <tr key={exp.experiment_id} className="transition hover:bg-white/[0.025]">
+                    <td className="px-4 py-3 font-mono font-semibold text-[#b4ccff] whitespace-nowrap">
                       {exp.short_code}
                     </td>
-                    <td className="px-4 py-2.5">
+                    <td className="px-4 py-3">
                       <div className="font-medium text-slate-100">{exp.title}</div>
                       <div className="mt-0.5 line-clamp-1 text-[11px] text-slate-400">
                         {exp.hypothesis}
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-slate-300 whitespace-nowrap">
+                    <td className="px-4 py-3 font-mono text-slate-300 whitespace-nowrap">
                       {exp.axis}
                     </td>
-                    <td className="px-4 py-2.5">
+                    <td className="px-4 py-3">
                       <VerdictBadge verdict={exp.verdict} />
                     </td>
-                    <td className="px-4 py-2.5">
+                    <td className="px-4 py-3">
                       <NoveltyBadge novelty={exp.novelty_status} />
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono text-emerald-300 tabular-nums whitespace-nowrap">
+                    <td className="px-4 py-3 text-right font-mono text-emerald-300 tabular-nums whitespace-nowrap">
                       {formatMultiplier(exp.best_m_flop)}
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono text-cyan-300 tabular-nums whitespace-nowrap">
+                    <td className="px-4 py-3 text-right font-mono text-[#b4ccff] tabular-nums whitespace-nowrap">
                       {formatMultiplier(exp.best_m_wallclock)}
                     </td>
-                    <td className="max-w-xs px-4 py-2.5 text-slate-400">
+                    <td className="max-w-xs px-4 py-3 text-slate-400">
                       {exp.diagnosis ?? '—'}
                     </td>
                   </tr>

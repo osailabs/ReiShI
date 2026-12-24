@@ -695,6 +695,62 @@ def create_mcp_server(
             )
         )
 
+    @server.tool(
+        description="Auto-ingest training logs, JSON/JSONL, YAML, TOML, CSV, or remote S3 run logs into archive, Parquet telemetry, and incidents."
+    )
+    def auto_ingest_artifacts(
+        idempotency_key: str,
+        files: list[dict[str, Any]] | None = None,
+        scan_path: str | None = None,
+        scan_s3: bool = False,
+        s3_prefix: str = "runs/",
+        sync_error_events: bool = True,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        axis: str | None = None,
+        dry_run: bool = False,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.auto_ingest_artifacts(
+                idempotency_key=idempotency_key,
+                files=files,
+                scan_path=scan_path,
+                scan_s3=scan_s3,
+                s3_prefix=s3_prefix,
+                sync_error_events=sync_error_events,
+                run_id=run_id,
+                eval_suite_id=eval_suite_id,
+                axis=axis,
+                dry_run=dry_run,
+            )
+        )
+
+    @server.tool(
+        description="Summarize or export labelled trainable RSI datasets (positive, negative, incidents, DPO, SFT, raw; excludes sealed_audit)."
+    )
+    def export_rsi_dataset(
+        output_path: str | None = None,
+        fmt: Literal["zip", "jsonl", "sft", "dpo"] = "zip",
+        include_positive: bool = True,
+        include_negative: bool = True,
+        include_neutral: bool = True,
+        include_raw: bool = True,
+        axis: str | None = None,
+        max_raw_rows_per_table: int = 5000,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.export_rsi_dataset(
+                output_path=output_path,
+                fmt=fmt,
+                include_positive=include_positive,
+                include_negative=include_negative,
+                include_neutral=include_neutral,
+                include_raw=include_raw,
+                axis=axis,
+                max_raw_rows_per_table=max_raw_rows_per_table,
+            )
+        )
+
     return server
 
 

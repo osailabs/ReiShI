@@ -242,6 +242,28 @@ class MCPConfig(_StrictModel):
     max_duplicate_idea_cosine: float = Field(default=0.92, gt=0.0, le=1.0)
 
 
+class AutoIngestConfig(_StrictModel):
+    enabled: bool = True
+    watch_dirs: list[str] = Field(default_factory=list)
+    include_extensions: list[str] = Field(
+        default_factory=lambda: [
+            ".log",
+            ".txt",
+            ".json",
+            ".jsonl",
+            ".yaml",
+            ".yml",
+            ".toml",
+            ".csv",
+            ".tsv",
+        ]
+    )
+    default_eval_suite_id: str = "uncheatable_v1"
+    default_hardware_sku: str = ""
+    auto_create_incidents: bool = True
+    state_file: str = "./data/auto_ingest_state.json"
+
+
 class ReishiConfig(_StrictModel):
     profile: ProfileConfig = Field(default_factory=ProfileConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
@@ -261,6 +283,7 @@ class ReishiConfig(_StrictModel):
     scaling: ScalingConfig = Field(default_factory=ScalingConfig)
     eval: EvalConfig = Field(default_factory=EvalConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    auto_ingest: AutoIngestConfig = Field(default_factory=AutoIngestConfig)
 
     def resolve_env_secret(self, env_var_name: str | None) -> str | None:
         """Read a secret strictly from `os.environ`; returns None if unset or empty."""

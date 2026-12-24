@@ -1,0 +1,1483 @@
+"""RSI-grade labelled trainable dataset exporter over ReiShI archive + Parquet telemetry.
+
+Exports ALL non-sealed feedback signals (positive, negative, neutral, preference pairs,
+incidents & error resolutions, anomalies, skeptic audits, operator continuity trajectories,
+and raw telemetry) into SFT, DPO/ORPO, unified JSONL, or verifiable ZIP bundles.
+
+Hard Security Invariant:
+- NEVER imports or queries `sealed_audit.*` (`SealedEvalResult`, `SealedDivergenceAlert`).
+- Operates strictly on `reishi.*` tables and non-sealed Parquet telemetry views.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import math
+import zipfile
+from collections import Counter
+from collections.abc import Mapping
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Literal
+
+import sqlalchemy as sa
+from pydantic import BaseModel, ConfigDict, Field
+
+from reishi.common.config import ReishiConfig
+from reishi.common.paths import atomic_write_bytes
+from reishi.common.provenance import compute_sha256_hex
+from reishi.storage.database import DatabaseManager, DatabaseRole
+from reishi.storage.models import (
+    AgentReview,
+    ErrorEvent,
+    Experiment,
+    ExternalLiteratureFeed,
+    HeadroomSnapshot,
+    IdeaInbox,
+    Incident,
+    MultiplierWaterfall,
+    OperatorJournal,
+    ResearchThread,
+    Run,
+    TransferDriftCheck,
+    WatchdogAlert,
+    WeightIntervention,
+)
+from reishi.storage.telemetry_query import DuckDBTelemetryReader
+
+SignalPolarity = Literal["positive", "negative", "neutral"]
+ExportFormat = Literal["zip", "jsonl", "sft", "dpo"]
+
+EXPORT_SCHEMA_VERSION = "reishi.rsi_dataset.v1"
+
+# Explicit allowlist of non-sealed Parquet tables exported as raw / structured telemetry.
+_RAW_PARQUET_TABLES: tuple[str, ...] = (
+    "loss_anomalies",
+    "kernel_benchmarks",
+    "eval_results",
+    "step_metrics",
+    "resource_profiles",
+    "optimizer_metrics",
+    "precision_metrics",
+    "weight_spectrum_metrics",
+    "corpus_windows",
+    "inference_benchmarks",
+    "cluster_goodput_windows",
+)
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class DatasetExportOptions(_StrictModel):
+    """Filter and formatting options for RSI dataset export."""
+
+    include_positive: bool = True
+    include_negative: bool = True
+    include_neutral: bool = True
+    include_raw: bool = True
+    axis: str | None = None
+    max_raw_rows_per_table: int = Field(default=5000, ge=0, le=200_000)
+
+
+class SignalRecord(_StrictModel):
+    """Unified labelled trainable feedback record for SFT, RL, reward modeling, and offline RSI."""
+
+    record_id: str
+    record_type: str
+    signal_polarity: SignalPolarity
+    signal_strength: float = Field(ge=-1.0, le=1.0)
+    prompt: str
+    response: str
+    labels: dict[str, Any] = Field(default_factory=dict)
+    raw: dict[str, Any] = Field(default_factory=dict)
+    provenance: dict[str, Any] = Field(default_factory=dict)
+
+
+class PreferencePairRecord(_StrictModel):
+    """Contrastive chosen-vs-rejected preference pair for DPO / ORPO / reward model training."""
+
+    pair_id: str
+    pair_kind: str
+    prompt: str
+    chosen: str
+    rejected: str
+    margin: float
+    labels: dict[str, Any] = Field(default_factory=dict)
+    provenance: dict[str, Any] = Field(default_factory=dict)
+
+
+class DatasetExportSummary(_StrictModel):
+    """Exact live counts of exportable RSI feedback signals (zero simulated data)."""
+
+    export_schema_version: str = EXPORT_SCHEMA_VERSION
+    lab_name: str
+    sealed_audit_excluded: bool = True
+    total_records: int = 0
+    positive_signals: int = 0
+    negative_signals: int = 0
+    neutral_signals: int = 0
+    sft_examples: int = 0
+    preference_pairs: int = 0
+    experiments_count: int = 0
+    runs_count: int = 0
+    incidents_count: int = 0
+    error_events_count: int = 0
+    anomalies_count: int = 0
+    journal_entries_count: int = 0
+    skeptic_reviews_count: int = 0
+    raw_telemetry_rows: int = 0
+    counts_by_record_type: dict[str, int] = Field(default_factory=dict)
+    counts_by_polarity: dict[str, int] = Field(default_factory=dict)
+    generated_at: str
+
+
+class DatasetExportPayload(_StrictModel):
+    """In-memory assembled export payload ready to stream as JSONL, SFT, DPO, or ZIP bundle."""
+
+    summary: DatasetExportSummary
+    signals: list[SignalRecord] = Field(default_factory=list)
+    preference_pairs: list[PreferencePairRecord] = Field(default_factory=list)
+    raw_records: list[SignalRecord] = Field(default_factory=list)
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Decimal):
+        val = float(value)
+        return val if math.isfinite(val) else None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(_json_safe(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _stable_record_id(record_type: str, source_id: str) -> str:
+    return compute_sha256_hex(f"{record_type}:{source_id}")[:24]
+
+
+def _clamp_strength(val: float) -> float:
+    return max(-1.0, min(1.0, round(float(val), 4)))
+
+
+def _experiment_polarity(exp: Experiment, best_run: Run | None) -> tuple[SignalPolarity, float]:
+    if exp.is_confounded or exp.verdict in {"refuted", "invalid"}:
+        strength = -0.85 if exp.verdict == "refuted" else -0.95
+        if best_run is not None and best_run.m_flop is not None and best_run.m_flop < 1.0:
+            strength = min(strength, -min(1.0, 0.5 + (1.0 - best_run.m_flop)))
+        return "negative", _clamp_strength(strength)
+    if exp.verdict == "confirmed":
+        base = 0.70
+        if best_run is not None:
+            if best_run.is_pareto_frontier:
+                base += 0.15
+            if best_run.m_flop is not None and best_run.m_flop > 1.0:
+                base += min(0.15, 0.25 * math.log(best_run.m_flop))
+        return "positive", _clamp_strength(base)
+    if best_run is not None:
+        if best_run.status in {"failed", "pruned"} or (
+            best_run.exit_classification
+            in {"oom", "nan_divergence", "precision_collapse", "kernel_numerical_mismatch", "nccl_deadlock", "hardware_fault", "code_error"}
+        ):
+            return "negative", -0.80
+        if best_run.is_pareto_frontier or (best_run.m_flop is not None and best_run.m_flop > 1.0):
+            return "positive", 0.65
+    return "neutral", 0.0
+
+
+def _run_polarity(run: Run) -> tuple[SignalPolarity, float]:
+    if run.status in {"failed", "pruned"}:
+        return "negative", -0.85 if run.status == "failed" else -0.60
+    if run.exit_classification in {
+        "oom",
+        "nan_divergence",
+        "precision_collapse",
+        "kernel_numerical_mismatch",
+        "nccl_deadlock",
+        "hardware_fault",
+        "code_error",
+        "preflight_rejected",
+        "protected_path_blocked",
+    }:
+        return "negative", -0.90
+    if run.m_flop is not None and run.m_flop < 0.98:
+        return "negative", _clamp_strength(-min(0.95, 0.35 + (1.0 - run.m_flop)))
+    if run.is_pareto_frontier or (run.m_flop is not None and run.m_flop > 1.0):
+        gain = 0.25 * math.log(run.m_flop) if (run.m_flop is not None and run.m_flop > 1.0) else 0.1
+        return "positive", _clamp_strength(0.65 + (0.15 if run.is_pareto_frontier else 0.0) + gain)
+    if run.status == "completed" and run.final_uncheatable_bpb is not None:
+        return "neutral", 0.15
+    return "neutral", 0.0
+
+
+def _to_sft_message(rec: SignalRecord) -> dict[str, Any]:
+    system_prompt = (
+        "You are an autonomous ML pretraining & RSI research engineer operating ReiShI. "
+        "Reason strictly from empirical telemetry, compute multipliers, failure diagnostics, "
+        "and verified incident root causes."
+    )
+    return {
+        "record_id": rec.record_id,
+        "record_type": rec.record_type,
+        "signal_polarity": rec.signal_polarity,
+        "reward": rec.signal_strength,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": rec.prompt},
+            {"role": "assistant", "content": rec.response},
+        ],
+        "labels": rec.labels,
+        "provenance": rec.provenance,
+    }
+
+
+def _query_parquet_rows(
+    reader: DuckDBTelemetryReader,
+    table_name: str,
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    if limit <= 0 or table_name not in _RAW_PARQUET_TABLES:
+        return []
+    res = reader.query_metrics_sql(
+        f"SELECT * FROM {table_name} LIMIT {int(limit)}",
+        limit=limit,
+        max_bytes=64 * 1024 * 1024,
+    )
+    if not res.rows:
+        return []
+    cols = list(res.columns)
+    return [
+        {col: _json_safe(val) for col, val in zip(cols, row, strict=True)}
+        for row in res.rows
+    ]
+
+
+def _query_parquet_counts(reader: DuckDBTelemetryReader) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for tbl in _RAW_PARQUET_TABLES:
+        res = reader.query_metrics_sql(f"SELECT COUNT(*) FROM {tbl}", limit=1)
+        counts[tbl] = int(res.rows[0][0]) if res.rows and res.rows[0] else 0
+    return counts
+
+
+class RsiDatasetExporter:
+    """Builds comprehensive, automation-ready RSI training datasets from ReiShI storage."""
+
+    def __init__(
+        self,
+        cfg: ReishiConfig,
+        *,
+        base_dir: Path | None = None,
+        db: DatabaseManager | None = None,
+        telemetry_reader: DuckDBTelemetryReader | None = None,
+    ) -> None:
+        self._cfg = cfg
+        self._base_dir = base_dir
+        self._owns_db = db is None
+        self._owns_reader = telemetry_reader is None
+        self._db = (
+            db
+            if db is not None
+            else DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=base_dir)
+        )
+        self._reader = (
+            telemetry_reader
+            if telemetry_reader is not None
+            else DuckDBTelemetryReader.from_config(cfg, base_dir=base_dir)
+        )
+
+    def close(self) -> None:
+        if self._owns_reader:
+            self._reader.close()
+        if self._owns_db:
+            self._db.dispose()
+
+    def build_dataset(
+        self,
+        options: DatasetExportOptions | None = None,
+    ) -> DatasetExportPayload:
+        """Extract all non-sealed positive, negative, neutral, preference, and raw signals."""
+        opts = options or DatasetExportOptions()
+        axis_filter = opts.axis.strip() if opts.axis and opts.axis.strip() else None
+        lab_name = self._cfg.profile.lab_name
+        exported_at = datetime.now(UTC).isoformat()
+
+        self._reader.refresh()
+
+        with self._db.session() as sess:
+            experiments = list(
+                sess.execute(sa.select(Experiment).order_by(Experiment.created_at.asc())).scalars()
+            )
+            runs = list(sess.execute(sa.select(Run).order_by(Run.created_at.asc())).scalars())
+            incidents = list(
+                sess.execute(sa.select(Incident).order_by(Incident.first_seen_at.asc())).scalars()
+            )
+            error_events = list(
+                sess.execute(sa.select(ErrorEvent).order_by(ErrorEvent.occurred_at.asc())).scalars()
+            )
+            reviews = list(
+                sess.execute(sa.select(AgentReview).order_by(AgentReview.created_at.asc())).scalars()
+            )
+            ideas = list(
+                sess.execute(sa.select(IdeaInbox).order_by(IdeaInbox.created_at.asc())).scalars()
+            )
+            journals = list(
+                sess.execute(
+                    sa.select(OperatorJournal).order_by(OperatorJournal.created_at.asc())
+                ).scalars()
+            )
+            waterfalls = list(
+                sess.execute(
+                    sa.select(MultiplierWaterfall).order_by(MultiplierWaterfall.generation_seq.asc())
+                ).scalars()
+            )
+            interventions = list(
+                sess.execute(
+                    sa.select(WeightIntervention).order_by(WeightIntervention.applied_at.asc())
+                ).scalars()
+            )
+            alerts = list(
+                sess.execute(
+                    sa.select(WatchdogAlert).order_by(WatchdogAlert.created_at.asc())
+                ).scalars()
+            )
+            threads = list(
+                sess.execute(
+                    sa.select(ResearchThread).order_by(ResearchThread.created_at.asc())
+                ).scalars()
+            )
+            literature = list(
+                sess.execute(
+                    sa.select(ExternalLiteratureFeed).order_by(
+                        ExternalLiteratureFeed.ingested_at.asc()
+                    )
+                ).scalars()
+            )
+            drift_checks = list(
+                sess.execute(
+                    sa.select(TransferDriftCheck).order_by(TransferDriftCheck.checked_at.asc())
+                ).scalars()
+            )
+            headroom_snaps = list(
+                sess.execute(
+                    sa.select(HeadroomSnapshot).order_by(HeadroomSnapshot.generated_at.asc())
+                ).scalars()
+            )
+
+        if axis_filter:
+            experiments = [e for e in experiments if e.axis == axis_filter]
+            exp_id_set = {e.experiment_id for e in experiments}
+            runs = [r for r in runs if r.experiment_id in exp_id_set]
+            waterfalls = [w for w in waterfalls if w.axis == axis_filter]
+            ideas = [i for i in ideas if i.axis == axis_filter]
+            threads = [t for t in threads if t.axis == axis_filter]
+
+        exp_by_id: dict[str, Experiment] = {e.experiment_id: e for e in experiments}
+        runs_by_exp: dict[str, list[Run]] = {}
+        for r in runs:
+            runs_by_exp.setdefault(r.experiment_id, []).append(r)
+        events_by_inc: dict[str, list[ErrorEvent]] = {}
+        for ev in error_events:
+            if ev.incident_id:
+                events_by_inc.setdefault(ev.incident_id, []).append(ev)
+
+        signals: list[SignalRecord] = []
+        raw_records: list[SignalRecord] = []
+        pairs: list[PreferencePairRecord] = []
+
+        def _prov(source_table: str, source_id: str, ts: datetime | str | None) -> dict[str, Any]:
+            assert "sealed_audit" not in source_table
+            return {
+                "source_table": source_table,
+                "source_id": source_id,
+                "timestamp": ts.isoformat() if isinstance(ts, (datetime, date)) else ts,
+                "lab_name": lab_name,
+                "export_schema_version": EXPORT_SCHEMA_VERSION,
+            }
+
+        def _maybe_add(rec: SignalRecord, *, is_raw: bool = False) -> None:
+            if rec.signal_polarity == "positive" and not opts.include_positive:
+                return
+            if rec.signal_polarity == "negative" and not opts.include_negative:
+                return
+            if rec.signal_polarity == "neutral" and not opts.include_neutral:
+                return
+            if is_raw:
+                raw_records.append(rec)
+            else:
+                signals.append(rec)
+
+        # 1. Experiments (positive confirmed vs negative refuted/confounded vs pending)
+        for exp in experiments:
+            exp_runs = runs_by_exp.get(exp.experiment_id, [])
+            best_run = max(
+                exp_runs,
+                key=lambda r: (
+                    r.is_pareto_frontier,
+                    r.m_flop if r.m_flop is not None else -1e9,
+                    -(r.final_uncheatable_bpb if r.final_uncheatable_bpb is not None else 1e9),
+                ),
+                default=None,
+            )
+            polarity, strength = _experiment_polarity(exp, best_run)
+            prompt = (
+                f"Experiment {exp.short_code} [{exp.axis}] — {exp.title}\n"
+                f"Hypothesis: {exp.hypothesis}\n"
+                f"Minimal diff: {exp.minimal_diff_summary}\n"
+                f"Config: {_compact_json(exp.config_json)}\n"
+                "Evaluate empirical outcome, verdict, compute efficiency, and scientific diagnosis."
+            )
+            resp_parts = [
+                f"Verdict: {exp.verdict} (novelty={exp.novelty_status}, confounded={exp.is_confounded})",
+            ]
+            if best_run is not None:
+                resp_parts.append(
+                    f"Best run {best_run.run_id}: status={best_run.status}, "
+                    f"bpb={best_run.final_uncheatable_bpb}, m_flop={best_run.m_flop}, "
+                    f"m_wallclock={best_run.m_wallclock}, pareto={best_run.is_pareto_frontier}, "
+                    f"exit={best_run.exit_classification}"
+                )
+            if exp.diagnosis:
+                resp_parts.append(f"Diagnosis: {exp.diagnosis}")
+            if exp.failure_mode_tags:
+                resp_parts.append(f"Failure mode tags: {', '.join(exp.failure_mode_tags)}")
+            if exp.human_notes:
+                resp_parts.append(f"Notes: {exp.human_notes}")
+
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("experiment_outcome", exp.experiment_id),
+                    record_type="experiment_outcome",
+                    signal_polarity=polarity,
+                    signal_strength=strength,
+                    prompt=prompt,
+                    response="\n".join(resp_parts),
+                    labels={
+                        "short_code": exp.short_code,
+                        "axis": exp.axis,
+                        "verdict": exp.verdict,
+                        "novelty_status": exp.novelty_status,
+                        "is_confounded": exp.is_confounded,
+                        "failure_mode_tags": list(exp.failure_mode_tags),
+                        "diff_categories": list(exp.diff_categories),
+                        "parent_experiment_id": exp.parent_experiment_id,
+                        "best_run_id": best_run.run_id if best_run else None,
+                        "best_bpb": _json_safe(best_run.final_uncheatable_bpb) if best_run else None,
+                        "best_m_flop": _json_safe(best_run.m_flop) if best_run else None,
+                        "is_pareto_frontier": best_run.is_pareto_frontier if best_run else False,
+                    },
+                    raw=_json_safe(
+                        {
+                            "experiment_id": exp.experiment_id,
+                            "short_code": exp.short_code,
+                            "title": exp.title,
+                            "axis": exp.axis,
+                            "hypothesis": exp.hypothesis,
+                            "minimal_diff_summary": exp.minimal_diff_summary,
+                            "quantitative_prediction": exp.quantitative_prediction,
+                            "config_json": exp.config_json,
+                            "verdict": exp.verdict,
+                            "diagnosis": exp.diagnosis,
+                            "failure_mode_tags": exp.failure_mode_tags,
+                            "failed_scale_regime": exp.failed_scale_regime,
+                            "base_git_sha": exp.base_git_sha,
+                            "candidate_git_sha": exp.candidate_git_sha,
+                            "run_ids": [r.run_id for r in exp_runs],
+                        }
+                    ),
+                    provenance=_prov("reishi.experiments", exp.experiment_id, exp.created_at),
+                )
+            )
+
+        # 2. Runs (detailed empirical run outcomes)
+        for run in runs:
+            exp_for_run = exp_by_id.get(run.experiment_id)
+            polarity, strength = _run_polarity(run)
+            prompt = (
+                f"Training Run {run.run_id} (exp={exp_for_run.short_code if exp_for_run else run.experiment_id}, "
+                f"tier={run.tier}, sku={run.hardware_sku}, phase={run.schedule_phase})\n"
+                f"Scale: active_params={run.n_active_params}, total_params={run.n_total_params}, "
+                f"target_tokens={run.target_tokens}, realized_tokens={run.realized_tokens}, "
+                f"direct_flops={run.direct_flops:.4e}\n"
+                "Summarize realized quality, efficiency multipliers, hardware validity, and failure signals."
+            )
+            response = (
+                f"Status: {run.status} (exit={run.exit_classification or 'none'}, "
+                f"hw_validity={run.hardware_validity_flag})\n"
+                f"Outcomes: uncheatable_bpb={run.final_uncheatable_bpb}, "
+                f"monorepo_pretrain_log_ppl={run.final_monorepo_pretrain_log_ppl}, "
+                f"monorepo_eval_log_ppl={run.final_monorepo_eval_log_ppl}, "
+                f"m_flop={run.m_flop}, m_wallclock={run.m_wallclock}, pareto={run.is_pareto_frontier}, "
+                f"mean_mfu={run.mean_mfu}\n"
+                + (f"Exit reason: {run.exit_reason}" if run.exit_reason else "")
+            ).strip()
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("run_trajectory", run.run_id),
+                    record_type="run_trajectory",
+                    signal_polarity=polarity,
+                    signal_strength=strength,
+                    prompt=prompt,
+                    response=response,
+                    labels={
+                        "run_id": run.run_id,
+                        "experiment_short_code": exp_for_run.short_code if exp_for_run else None,
+                        "axis": exp_for_run.axis if exp_for_run else None,
+                        "tier": run.tier,
+                        "status": run.status,
+                        "exit_classification": run.exit_classification,
+                        "hardware_sku": run.hardware_sku,
+                        "hardware_validity_flag": run.hardware_validity_flag,
+                        "is_pareto_frontier": run.is_pareto_frontier,
+                        "m_flop": _json_safe(run.m_flop),
+                        "m_wallclock": _json_safe(run.m_wallclock),
+                        "final_uncheatable_bpb": _json_safe(run.final_uncheatable_bpb),
+                    },
+                    raw=_json_safe(
+                        {
+                            "run_id": run.run_id,
+                            "experiment_id": run.experiment_id,
+                            "tier": run.tier,
+                            "status": run.status,
+                            "exit_classification": run.exit_classification,
+                            "exit_reason": run.exit_reason,
+                            "hardware_sku": run.hardware_sku,
+                            "schedule_phase": run.schedule_phase,
+                            "n_active_params": run.n_active_params,
+                            "n_total_params": run.n_total_params,
+                            "target_tokens": run.target_tokens,
+                            "realized_tokens": run.realized_tokens,
+                            "direct_flops": run.direct_flops,
+                            "all_in_flops": run.all_in_flops,
+                            "wallclock_gpu_hours": run.wallclock_gpu_hours,
+                            "mean_mfu": run.mean_mfu,
+                            "final_uncheatable_bpb": run.final_uncheatable_bpb,
+                            "final_monorepo_pretrain_log_ppl": run.final_monorepo_pretrain_log_ppl,
+                            "final_monorepo_eval_log_ppl": run.final_monorepo_eval_log_ppl,
+                            "m_flop": run.m_flop,
+                            "m_wallclock": run.m_wallclock,
+                            "is_pareto_frontier": run.is_pareto_frontier,
+                            "preflight_report": run.preflight_report,
+                            "optimizer_spec": run.optimizer_spec,
+                            "numeric_precision_spec": run.numeric_precision_spec,
+                        }
+                    ),
+                    provenance=_prov("reishi.runs", run.run_id, run.created_at),
+                )
+            )
+
+        # 3. Incidents (ultra-high-value negative symptom -> positive root-cause + fix + prevention guard)
+        for inc in incidents:
+            linked_events = events_by_inc.get(inc.incident_id, [])
+            is_resolved = inc.status in {"resolved", "mitigated"} and bool(inc.root_cause or inc.resolution_summary)
+            # Every incident carries a negative failure signal AND resolved ones carry positive debugging supervision!
+            inc_polarity: SignalPolarity = "positive" if is_resolved else "negative"
+            inc_strength = 0.85 if is_resolved else (-0.95 if inc.severity == "critical" else -0.75)
+
+            prompt = (
+                f"Engineering Incident {inc.short_code} [{inc.category} / severity={inc.severity}] — {inc.title}\n"
+                f"Symptoms: {inc.symptoms_summary}\n"
+                f"Symptom metrics: {_compact_json(inc.symptom_metrics_json)}\n"
+                f"Affected components: {', '.join(inc.affected_components) or 'unspecified'}\n"
+                f"Hardware SKUs: {', '.join(inc.hardware_skus) or 'unspecified'}\n"
+                + (f"Exception: {inc.exception_type}\n" if inc.exception_type else "")
+                + f"Occurrences: {inc.occurrence_count}\n"
+                "Diagnose the root cause, verified resolution, and regression prevention guard."
+            )
+            if is_resolved:
+                response = (
+                    f"Status: {inc.status}\n"
+                    f"Root Cause: {inc.root_cause or 'N/A'}\n"
+                    f"Resolution: {inc.resolution_summary or 'N/A'}\n"
+                    + (f"Verified Impact: {_compact_json(inc.verified_impact_json)}\n" if inc.verified_impact_json else "")
+                    + (f"Prevention Guard: {inc.prevention_guard}" if inc.prevention_guard else "")
+                ).strip()
+            else:
+                response = (
+                    f"Status: {inc.status} (UNRESOLVED FAILURE SIGNAL)\n"
+                    f"Investigation notes: {inc.investigation_notes or 'Open incident requiring root-cause isolation.'}"
+                )
+
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("incident_resolution", inc.incident_id),
+                    record_type="incident_resolution",
+                    signal_polarity=inc_polarity,
+                    signal_strength=inc_strength,
+                    prompt=prompt,
+                    response=response,
+                    labels={
+                        "short_code": inc.short_code,
+                        "category": inc.category,
+                        "severity": inc.severity,
+                        "status": inc.status,
+                        "is_resolved": is_resolved,
+                        "occurrence_count": inc.occurrence_count,
+                        "affected_components": list(inc.affected_components),
+                        "hardware_skus": list(inc.hardware_skus),
+                        "has_prevention_guard": bool(inc.prevention_guard),
+                        "linked_error_events": len(linked_events),
+                    },
+                    raw=_json_safe(
+                        {
+                            "incident_id": inc.incident_id,
+                            "short_code": inc.short_code,
+                            "title": inc.title,
+                            "category": inc.category,
+                            "severity": inc.severity,
+                            "status": inc.status,
+                            "symptoms_summary": inc.symptoms_summary,
+                            "symptom_metrics_json": inc.symptom_metrics_json,
+                            "exception_type": inc.exception_type,
+                            "error_signature_regex": inc.error_signature_regex,
+                            "affected_components": inc.affected_components,
+                            "hardware_skus": inc.hardware_skus,
+                            "investigation_notes": inc.investigation_notes,
+                            "root_cause": inc.root_cause,
+                            "resolution_summary": inc.resolution_summary,
+                            "verified_impact_json": inc.verified_impact_json,
+                            "prevention_guard": inc.prevention_guard,
+                            "occurrence_count": inc.occurrence_count,
+                            "first_seen_git_sha": inc.first_seen_git_sha,
+                            "fixed_in_git_sha": inc.fixed_in_git_sha,
+                        }
+                    ),
+                    provenance=_prov("reishi.incidents", inc.incident_id, inc.last_seen_at),
+                )
+            )
+
+            # For resolved incidents, also emit a paired DPO debugging example (verified fix vs naive symptom repetition)
+            if is_resolved and inc.root_cause and inc.resolution_summary:
+                pairs.append(
+                    PreferencePairRecord(
+                        pair_id=_stable_record_id("dpo_incident_fix", inc.incident_id),
+                        pair_kind="incident_root_cause_fix",
+                        prompt=prompt,
+                        chosen=response,
+                        rejected=(
+                            f"Symptom observed ({inc.category}): {inc.symptoms_summary}. "
+                            "Retry the run without addressing root cause or adding a prevention guard."
+                        ),
+                        margin=1.0,
+                        labels={
+                            "short_code": inc.short_code,
+                            "category": inc.category,
+                            "severity": inc.severity,
+                        },
+                        provenance=_prov("reishi.incidents", inc.incident_id, inc.resolved_at or inc.last_seen_at),
+                    )
+                )
+
+        # 4. Raw Error Events (always negative runtime/dev/training failure signals)
+        for ev in error_events:
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("error_event_negative", ev.event_id),
+                    record_type="error_event_negative",
+                    signal_polarity="negative",
+                    signal_strength=-0.80,
+                    prompt=(
+                        f"Runtime Error Event in phase={ev.phase} (run={ev.run_id or 'none'}, "
+                        f"sku={ev.hardware_sku or 'unknown'}): {ev.error_type}"
+                    ),
+                    response=(
+                        f"Error: {ev.error_message}\n"
+                        + (f"Stack trace:\n{ev.stack_trace}" if ev.stack_trace else "")
+                    ).strip(),
+                    labels={
+                        "phase": ev.phase,
+                        "error_type": ev.error_type,
+                        "error_fingerprint": ev.error_fingerprint,
+                        "run_id": ev.run_id,
+                        "incident_id": ev.incident_id,
+                        "hardware_sku": ev.hardware_sku,
+                    },
+                    raw=_json_safe(
+                        {
+                            "event_id": ev.event_id,
+                            "incident_id": ev.incident_id,
+                            "run_id": ev.run_id,
+                            "experiment_id": ev.experiment_id,
+                            "phase": ev.phase,
+                            "error_type": ev.error_type,
+                            "error_fingerprint": ev.error_fingerprint,
+                            "error_message": ev.error_message,
+                            "stack_trace": ev.stack_trace,
+                            "context_metrics_json": ev.context_metrics_json,
+                        }
+                    ),
+                    provenance=_prov("reishi.error_events", ev.event_id, ev.occurred_at),
+                )
+            )
+
+        # 5. Skeptic Adversarial Reviews (approve = positive, reject/follow_up = negative corrective feedback)
+        for rev in reviews:
+            is_approved = rev.verdict == "approve_promotion"
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("skeptic_review", rev.review_id),
+                    record_type="skeptic_review",
+                    signal_polarity="positive" if is_approved else "negative",
+                    signal_strength=0.80 if is_approved else (-0.90 if rev.verdict == "reject_confounded" else -0.45),
+                    prompt=(
+                        f"Adversarial Skeptic Audit for run={rev.run_id}, experiment={rev.experiment_id}.\n"
+                        f"Verification checks: {_compact_json(rev.checks_json)}\n"
+                        "Determine whether the run is scientifically valid for frontier promotion."
+                    ),
+                    response=(
+                        f"Verdict: {rev.verdict}\nSummary: {rev.summary}"
+                        + (f"\nObjections: {'; '.join(rev.objections)}" if rev.objections else "")
+                    ),
+                    labels={
+                        "verdict": rev.verdict,
+                        "reviewer_role": rev.reviewer_role,
+                        "run_id": rev.run_id,
+                        "experiment_id": rev.experiment_id,
+                        "objection_count": len(rev.objections),
+                    },
+                    raw=_json_safe(
+                        {
+                            "review_id": rev.review_id,
+                            "run_id": rev.run_id,
+                            "experiment_id": rev.experiment_id,
+                            "verdict": rev.verdict,
+                            "checks_json": rev.checks_json,
+                            "objections": rev.objections,
+                            "summary": rev.summary,
+                        }
+                    ),
+                    provenance=_prov("reishi.agent_reviews", rev.review_id, rev.created_at),
+                )
+            )
+
+        # 6. Multiplier Waterfall Promotions (compounding positive RSI wins)
+        for wf in waterfalls:
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("waterfall_promotion", wf.waterfall_id),
+                    record_type="waterfall_promotion",
+                    signal_polarity="positive",
+                    signal_strength=_clamp_strength(0.75 + min(0.25, 0.25 * max(0.0, math.log(max(wf.incremental_m_flop, 1e-6))))),
+                    prompt=(
+                        f"Frontier Promotion Generation #{wf.generation_seq} [{wf.axis}]: {wf.label} "
+                        f"(run={wf.promoted_run_id}). Report incremental and cumulative compute multipliers."
+                    ),
+                    response=(
+                        f"Promoted {wf.label}: incremental M_FLOP={wf.incremental_m_flop:.3f}x, "
+                        f"incremental M_wallclock={wf.incremental_m_wallclock:.3f}x, "
+                        f"cumulative M_FLOP={wf.cumulative_m_flop:.3f}x, "
+                        f"cumulative M_wallclock={wf.cumulative_m_wallclock:.3f}x, "
+                        f"stacking_efficiency={wf.stacking_efficiency}"
+                    ),
+                    labels={
+                        "generation_seq": wf.generation_seq,
+                        "axis": wf.axis,
+                        "promoted_run_id": wf.promoted_run_id,
+                        "incremental_m_flop": _json_safe(wf.incremental_m_flop),
+                        "cumulative_m_flop": _json_safe(wf.cumulative_m_flop),
+                    },
+                    raw=_json_safe(
+                        {
+                            "waterfall_id": wf.waterfall_id,
+                            "generation_seq": wf.generation_seq,
+                            "promoted_run_id": wf.promoted_run_id,
+                            "experiment_id": wf.experiment_id,
+                            "axis": wf.axis,
+                            "label": wf.label,
+                            "incremental_m_flop": wf.incremental_m_flop,
+                            "incremental_m_wallclock": wf.incremental_m_wallclock,
+                            "cumulative_m_flop": wf.cumulative_m_flop,
+                            "cumulative_m_wallclock": wf.cumulative_m_wallclock,
+                            "stacking_efficiency": wf.stacking_efficiency,
+                        }
+                    ),
+                    provenance=_prov("reishi.multiplier_waterfall", wf.waterfall_id, wf.promoted_at),
+                )
+            )
+
+        # 7. Weight-Space Interventions (survived washout = positive; rolled back = negative)
+        for wi in interventions:
+            if wi.rolled_back or wi.survived_opt_washout is False:
+                wi_pol: SignalPolarity = "negative"
+                wi_str = -0.75
+            elif wi.survived_opt_washout is True:
+                wi_pol = "positive"
+                wi_str = 0.75
+            else:
+                wi_pol = "neutral"
+                wi_str = 0.0
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("weight_intervention", wi.intervention_id),
+                    record_type="weight_intervention",
+                    signal_polarity=wi_pol,
+                    signal_strength=wi_str,
+                    prompt=(
+                        f"Weight-space intervention {wi.intervention_kind} at step {wi.step} on run={wi.run_id} "
+                        f"(opt_policy={wi.opt_state_policy}, rel_norm={wi.nudge_rel_norm:.4f}, "
+                        f"layers={wi.target_layers})."
+                    ),
+                    response=(
+                        f"Pre val BPB={wi.pre_val_bpb}, post-0step={wi.post_0step_val_bpb}, "
+                        f"post-kstep={wi.post_kstep_val_bpb}, survived_washout={wi.survived_opt_washout}, "
+                        f"rolled_back={wi.rolled_back}. {wi.notes or ''}"
+                    ).strip(),
+                    labels={
+                        "intervention_kind": wi.intervention_kind,
+                        "opt_state_policy": wi.opt_state_policy,
+                        "survived_opt_washout": wi.survived_opt_washout,
+                        "rolled_back": wi.rolled_back,
+                        "run_id": wi.run_id,
+                    },
+                    raw=_json_safe(
+                        {
+                            "intervention_id": wi.intervention_id,
+                            "run_id": wi.run_id,
+                            "step": wi.step,
+                            "intervention_kind": wi.intervention_kind,
+                            "opt_state_policy": wi.opt_state_policy,
+                            "nudge_rel_norm": wi.nudge_rel_norm,
+                            "pre_val_bpb": wi.pre_val_bpb,
+                            "post_0step_val_bpb": wi.post_0step_val_bpb,
+                            "post_kstep_val_bpb": wi.post_kstep_val_bpb,
+                            "survived_opt_washout": wi.survived_opt_washout,
+                            "rolled_back": wi.rolled_back,
+                        }
+                    ),
+                    provenance=_prov("reishi.weight_interventions", wi.intervention_id, wi.applied_at),
+                )
+            )
+
+        # 8. Idea Inbox Vetting (accepted = positive, skipped_duplicate/deferred = negative/filter signal)
+        for idea in ideas:
+            if idea.status == "accepted":
+                i_pol: SignalPolarity = "positive"
+                i_str = 0.55
+            elif idea.status in {"skipped_duplicate", "deferred"}:
+                i_pol = "negative"
+                i_str = -0.50 if idea.status == "skipped_duplicate" else -0.25
+            else:
+                i_pol = "neutral"
+                i_str = 0.0
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("idea_vetting", idea.idea_id),
+                    record_type="idea_vetting",
+                    signal_polarity=i_pol,
+                    signal_strength=i_str,
+                    prompt=(
+                        f"Vet research idea [{idea.axis or 'unspecified'}] (src={idea.source}, priority={idea.priority}): "
+                        f"{idea.title}\n{idea.description}"
+                    ),
+                    response=(
+                        f"Status: {idea.status}"
+                        + (f", spawned_experiment={idea.spawned_experiment_id}" if idea.spawned_experiment_id else "")
+                        + (f"\nPrior-art report: {_compact_json(idea.prior_art_report)}" if idea.prior_art_report else "")
+                    ),
+                    labels={
+                        "axis": idea.axis,
+                        "source": idea.source,
+                        "status": idea.status,
+                        "priority": idea.priority,
+                    },
+                    raw=_json_safe(
+                        {
+                            "idea_id": idea.idea_id,
+                            "title": idea.title,
+                            "description": idea.description,
+                            "axis": idea.axis,
+                            "source": idea.source,
+                            "priority": idea.priority,
+                            "status": idea.status,
+                            "prior_art_report": idea.prior_art_report,
+                            "spawned_experiment_id": idea.spawned_experiment_id,
+                        }
+                    ),
+                    provenance=_prov("reishi.idea_inbox", idea.idea_id, idea.created_at),
+                )
+            )
+
+        # 9. Operator Continuity Journal (RL/SFT decision trajectory steps)
+        for j in journals:
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("operator_decision", j.decision_id),
+                    record_type="operator_decision",
+                    signal_polarity="neutral",
+                    signal_strength=0.10 if j.action_type == "promotion_completed" else 0.0,
+                    prompt=(
+                        f"Operator continuity decision (session={j.session_id}, role={j.agent_role}, "
+                        f"action={j.action_type}, related_runs={j.related_run_ids})."
+                    ),
+                    response=(
+                        f"Action Summary: {j.summary}\nRationale: {j.rationale}"
+                        + (f"\nPending Followups: {_compact_json(j.pending_followups)}" if j.pending_followups else "")
+                    ),
+                    labels={
+                        "agent_role": j.agent_role,
+                        "action_type": j.action_type,
+                        "session_id": j.session_id,
+                        "related_run_ids": list(j.related_run_ids),
+                    },
+                    raw=_json_safe(
+                        {
+                            "decision_id": j.decision_id,
+                            "session_id": j.session_id,
+                            "agent_role": j.agent_role,
+                            "action_type": j.action_type,
+                            "summary": j.summary,
+                            "rationale": j.rationale,
+                            "pending_followups": j.pending_followups,
+                            "related_experiment_ids": j.related_experiment_ids,
+                            "related_run_ids": j.related_run_ids,
+                        }
+                    ),
+                    provenance=_prov("reishi.operator_journal", j.decision_id, j.created_at),
+                )
+            )
+
+        # 10. Watchdog Alerts (negative operational/drift/stagnation/collapse signals)
+        for alert in alerts:
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("watchdog_alert", alert.alert_id),
+                    record_type="watchdog_alert",
+                    signal_polarity="negative",
+                    signal_strength=-0.85 if alert.severity == "critical" else -0.50,
+                    prompt=f"Watchdog Alert [{alert.category} / {alert.severity}] (run={alert.run_id or 'global'})",
+                    response=f"{alert.summary}\nDetails: {_compact_json(alert.details)}",
+                    labels={
+                        "category": alert.category,
+                        "severity": alert.severity,
+                        "run_id": alert.run_id,
+                        "acknowledged": alert.acknowledged,
+                    },
+                    raw=_json_safe(
+                        {
+                            "alert_id": alert.alert_id,
+                            "severity": alert.severity,
+                            "category": alert.category,
+                            "run_id": alert.run_id,
+                            "summary": alert.summary,
+                            "details": alert.details,
+                        }
+                    ),
+                    provenance=_prov("reishi.watchdog_alerts", alert.alert_id, alert.created_at),
+                )
+            )
+
+        # 11. Research Threads, Literature, Drift Checks, Headroom Snapshots
+        for th in threads:
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("research_thread", th.thread_id),
+                    record_type="research_thread",
+                    signal_polarity="positive" if th.status == "completed" else ("negative" if th.status == "abandoned" else "neutral"),
+                    signal_strength=0.40 if th.status == "completed" else (-0.40 if th.status == "abandoned" else 0.0),
+                    prompt=f"Research Thread [{th.axis}] — {th.title}",
+                    response=f"Status: {th.status}\nConjecture: {th.conjecture}\nSaturation: {th.saturation_score}",
+                    labels={"axis": th.axis, "status": th.status, "saturation_score": _json_safe(th.saturation_score)},
+                    raw=_json_safe(
+                        {
+                            "thread_id": th.thread_id,
+                            "title": th.title,
+                            "axis": th.axis,
+                            "status": th.status,
+                            "conjecture": th.conjecture,
+                            "open_questions": th.open_questions,
+                            "ranked_backlog": th.ranked_backlog,
+                            "gpu_hours_spent": th.gpu_hours_spent,
+                        }
+                    ),
+                    provenance=_prov("reishi.research_threads", th.thread_id, th.updated_at),
+                )
+            )
+
+        for lit in literature:
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("literature_distillation", lit.source_id),
+                    record_type="literature_distillation",
+                    signal_polarity="neutral",
+                    signal_strength=0.0,
+                    prompt=f"External Literature [{lit.source_kind}]: {lit.title} ({lit.external_url})",
+                    response=f"Distilled hypotheses: {_compact_json(lit.distilled_hypotheses)}",
+                    labels={"source_kind": lit.source_kind, "axis_tags": list(lit.axis_tags), "processed": lit.processed},
+                    raw=_json_safe(
+                        {
+                            "source_id": lit.source_id,
+                            "source_kind": lit.source_kind,
+                            "external_url": lit.external_url,
+                            "title": lit.title,
+                            "distilled_hypotheses": lit.distilled_hypotheses,
+                            "axis_tags": lit.axis_tags,
+                        }
+                    ),
+                    provenance=_prov("reishi.external_literature_feed", lit.source_id, lit.ingested_at),
+                )
+            )
+
+        for dc in drift_checks:
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("transfer_drift_check", dc.check_id),
+                    record_type="transfer_drift_check",
+                    signal_polarity="negative" if dc.drift_detected else "positive",
+                    signal_strength=-0.70 if dc.drift_detected else 0.50,
+                    prompt=f"Proxy-to-Downstream Transfer Check ({dc.proxy_suite_id} -> {dc.downstream_suite_id}, run={dc.frontier_run_id})",
+                    response=f"Spearman correlation={dc.spearman_corr_window:.4f}, drift_detected={dc.drift_detected}",
+                    labels={"drift_detected": dc.drift_detected, "spearman_corr_window": _json_safe(dc.spearman_corr_window)},
+                    raw=_json_safe(
+                        {
+                            "check_id": dc.check_id,
+                            "frontier_run_id": dc.frontier_run_id,
+                            "proxy_suite_id": dc.proxy_suite_id,
+                            "downstream_suite_id": dc.downstream_suite_id,
+                            "spearman_corr_window": dc.spearman_corr_window,
+                            "drift_detected": dc.drift_detected,
+                            "regression_matrix_json": dc.regression_matrix_json,
+                        }
+                    ),
+                    provenance=_prov("reishi.transfer_drift_checks", dc.check_id, dc.checked_at),
+                )
+            )
+
+        for hs in headroom_snaps:
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("headroom_analysis", hs.snapshot_id),
+                    record_type="headroom_analysis",
+                    signal_polarity="neutral",
+                    signal_strength=0.0,
+                    prompt=f"Headroom Diagnostic Snapshot for frontier run={hs.frontier_run_id}",
+                    response=f"Top opportunities: {_compact_json(hs.top_opportunities)}",
+                    labels={"frontier_run_id": hs.frontier_run_id},
+                    raw=_json_safe(
+                        {
+                            "snapshot_id": hs.snapshot_id,
+                            "frontier_run_id": hs.frontier_run_id,
+                            "systems_kernel_headroom": hs.systems_kernel_headroom,
+                            "precision_stability_headroom": hs.precision_stability_headroom,
+                            "optimization_headroom": hs.optimization_headroom,
+                            "data_headroom": hs.data_headroom,
+                            "architecture_attn_headroom": hs.architecture_attn_headroom,
+                            "top_opportunities": hs.top_opportunities,
+                        }
+                    ),
+                    provenance=_prov("reishi.headroom_snapshots", hs.snapshot_id, hs.generated_at),
+                )
+            )
+
+        # 12. High-signal Parquet tables (`loss_anomalies`, `kernel_benchmarks`) + Optional Raw Telemetry
+        anomalies_rows = _query_parquet_rows(
+            self._reader, "loss_anomalies", limit=max(1000, opts.max_raw_rows_per_table)
+        )
+        for idx, row in enumerate(anomalies_rows):
+            src_id = f"{row.get('run_id')}:{row.get('step')}:{row.get('anomaly_type')}:{idx}"
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("loss_anomaly_forensics", src_id),
+                    record_type="loss_anomaly_forensics",
+                    signal_polarity="negative",
+                    signal_strength=-0.85,
+                    prompt=(
+                        f"Loss/Gradient Anomaly in run={row.get('run_id')} at step={row.get('step')} "
+                        f"(type={row.get('anomaly_type')}, delta_loss={row.get('delta_loss')})."
+                    ),
+                    response=(
+                        f"Suspected cause: {row.get('suspected_cause') or 'unknown'}; "
+                        f"first_bad_tensor={row.get('first_bad_tensor')}; "
+                        f"batch_hash={row.get('batch_hash')}; recovery_steps={row.get('recovery_steps')}"
+                    ),
+                    labels={
+                        "run_id": row.get("run_id"),
+                        "step": row.get("step"),
+                        "anomaly_type": row.get("anomaly_type"),
+                        "delta_loss": row.get("delta_loss"),
+                    },
+                    raw=row,
+                    provenance=_prov("parquet.loss_anomalies", src_id, row.get("ts")),
+                )
+            )
+
+        kernel_rows = _query_parquet_rows(
+            self._reader, "kernel_benchmarks", limit=max(1000, opts.max_raw_rows_per_table)
+        )
+        for idx, row in enumerate(kernel_rows):
+            passed = bool(row.get("sanitizer_passed")) and bool(row.get("equiv_passed"))
+            speedup = row.get("speedup_vs_baseline")
+            is_fast = isinstance(speedup, (int, float)) and speedup > 1.0
+            k_pol: SignalPolarity = "positive" if (passed and is_fast) else ("negative" if not passed else "neutral")
+            k_str = 0.80 if (passed and is_fast) else (-0.90 if not passed else 0.15)
+            src_id = f"{row.get('run_id')}:{row.get('kernel_name')}:{row.get('shape_signature')}:{idx}"
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("kernel_benchmark", src_id),
+                    record_type="kernel_benchmark",
+                    signal_polarity=k_pol,
+                    signal_strength=k_str,
+                    prompt=(
+                        f"Kernel benchmark {row.get('kernel_name')} ({row.get('backend')}, "
+                        f"sku={row.get('hardware_sku')}, shape={row.get('shape_signature')})."
+                    ),
+                    response=(
+                        f"sanitizer_passed={row.get('sanitizer_passed')}, equiv_passed={row.get('equiv_passed')}, "
+                        f"speedup={speedup}x, fwd_us={row.get('fwd_latency_us')}, bwd_us={row.get('bwd_latency_us')}"
+                    ),
+                    labels={
+                        "kernel_name": row.get("kernel_name"),
+                        "backend": row.get("backend"),
+                        "sanitizer_passed": row.get("sanitizer_passed"),
+                        "equiv_passed": row.get("equiv_passed"),
+                        "speedup_vs_baseline": speedup,
+                    },
+                    raw=row,
+                    provenance=_prov("parquet.kernel_benchmarks", src_id, row.get("ts")),
+                )
+            )
+
+        # Raw Parquet telemetry rows (for raw_telemetry.jsonl / offline training & analytics)
+        raw_telemetry_count = 0
+        if opts.include_raw and opts.max_raw_rows_per_table > 0:
+            for tbl in _RAW_PARQUET_TABLES:
+                rows = (
+                    anomalies_rows
+                    if tbl == "loss_anomalies"
+                    else (kernel_rows if tbl == "kernel_benchmarks" else _query_parquet_rows(self._reader, tbl, limit=opts.max_raw_rows_per_table))
+                )
+                for idx, row in enumerate(rows):
+                    if axis_filter and "run_id" in row and not any(r.run_id == row.get("run_id") for r in runs):
+                        continue
+                    raw_telemetry_count += 1
+                    src_id = f"{row.get('run_id') or row.get('node_id') or 'global'}:{row.get('step', idx)}:{idx}"
+                    rec_type = f"raw_{tbl}"
+                    raw_pol: SignalPolarity = "negative" if tbl == "loss_anomalies" else "neutral"
+                    raw_str = -0.75 if tbl == "loss_anomalies" else 0.0
+                    _maybe_add(
+                        SignalRecord(
+                            record_id=_stable_record_id(rec_type, src_id),
+                            record_type=rec_type,
+                            signal_polarity=raw_pol,
+                            signal_strength=raw_str,
+                            prompt=f"Raw telemetry row from {tbl} ({src_id})",
+                            response=_compact_json(row),
+                            labels={
+                                "table": tbl,
+                                "run_id": row.get("run_id"),
+                                "step": row.get("step"),
+                            },
+                            raw=row,
+                            provenance=_prov(f"parquet.{tbl}", src_id, row.get("ts") or row.get("window_start")),
+                        ),
+                        is_raw=True,
+                    )
+
+        # 13. Build Contrastive DPO / ORPO Preference Pairs (positive vs negative on same axis / DAG)
+        # 13a. Parent-refuted -> child-confirmed causal refinement pairs
+        for exp in experiments:
+            if exp.verdict == "confirmed" and exp.parent_experiment_id and exp.parent_experiment_id in exp_by_id:
+                parent = exp_by_id[exp.parent_experiment_id]
+                if parent.verdict in {"refuted", "invalid"}:
+                    pairs.append(
+                        PreferencePairRecord(
+                            pair_id=_stable_record_id("dpo_dag_refinement", f"{parent.experiment_id}->{exp.experiment_id}"),
+                            pair_kind="causal_dag_refinement",
+                            prompt=(
+                                f"Research Axis [{exp.axis}]: Propose an experiment improving on failed "
+                                f"precedent {parent.short_code} ({parent.title}). "
+                                f"Prior failure diagnosis: {parent.diagnosis or 'refuted'}."
+                            ),
+                            chosen=f"{exp.short_code}: {exp.title}\nHypothesis: {exp.hypothesis}\nDiff: {exp.minimal_diff_summary}\nDiagnosis: {exp.diagnosis or 'confirmed'}",
+                            rejected=f"{parent.short_code}: {parent.title}\nHypothesis: {parent.hypothesis}\nDiff: {parent.minimal_diff_summary}\nDiagnosis: {parent.diagnosis or 'refuted'}",
+                            margin=1.0,
+                            labels={"axis": exp.axis, "chosen_code": exp.short_code, "rejected_code": parent.short_code},
+                            provenance=_prov("reishi.experiments", exp.experiment_id, exp.created_at),
+                        )
+                    )
+
+        # 13b. Same-axis positive-run vs negative/worse-run pairs (capped cleanly to avoid quadratic blowup)
+        runs_by_axis: dict[str, list[tuple[Run, Experiment | None]]] = {}
+        for r in runs:
+            exp_r = exp_by_id.get(r.experiment_id)
+            ax = exp_r.axis if exp_r is not None else "unknown"
+            runs_by_axis.setdefault(ax, []).append((r, exp_r))
+
+        for ax, ax_runs in runs_by_axis.items():
+            pos_runs = [
+                (r, e)
+                for r, e in ax_runs
+                if r.is_pareto_frontier
+                or (r.m_flop is not None and r.m_flop > 1.0)
+                or (e is not None and e.verdict == "confirmed")
+            ]
+            neg_runs = [
+                (r, e)
+                for r, e in ax_runs
+                if r.status in {"failed", "pruned"}
+                or (r.m_flop is not None and r.m_flop < 1.0)
+                or (e is not None and e.verdict in {"refuted", "invalid"})
+            ]
+            # Also pair lower-BPB vs higher-BPB completed runs if explicit verdicts are sparse
+            if not neg_runs and len(ax_runs) >= 2:
+                scored = [
+                    (r, e)
+                    for r, e in ax_runs
+                    if r.final_uncheatable_bpb is not None and math.isfinite(r.final_uncheatable_bpb)
+                ]
+                scored.sort(key=lambda pair: float(pair[0].final_uncheatable_bpb or 999.0))
+                if len(scored) >= 2:
+                    pos_runs = scored[: max(1, len(scored) // 3)]
+                    neg_runs = scored[max(1, len(scored) // 2) :]
+
+            pair_budget = 25
+            emitted = 0
+            for pr, pe in pos_runs:
+                for nr, ne in neg_runs:
+                    if pr.run_id == nr.run_id or emitted >= pair_budget:
+                        continue
+                    margin = 0.5
+                    if pr.m_flop is not None and nr.m_flop is not None:
+                        margin = round(float(pr.m_flop - nr.m_flop), 4)
+                    elif pr.final_uncheatable_bpb is not None and nr.final_uncheatable_bpb is not None:
+                        margin = round(float(nr.final_uncheatable_bpb - pr.final_uncheatable_bpb), 4)
+                    if margin <= 0.0 and pr.status == nr.status:
+                        continue
+                    pairs.append(
+                        PreferencePairRecord(
+                            pair_id=_stable_record_id("dpo_axis_run_pair", f"{pr.run_id}>{nr.run_id}"),
+                            pair_kind="axis_run_comparison",
+                            prompt=(
+                                f"Axis [{ax}] ({pr.hardware_sku}): Select the better training configuration "
+                                f"and hypothesis for frontier BPB / FLOP efficiency."
+                            ),
+                            chosen=(
+                                f"Run {pr.run_id} ({pe.short_code if pe else 'N/A'}): "
+                                f"{pe.title if pe else pr.run_id} | "
+                                f"hypothesis={pe.hypothesis if pe else 'N/A'} | "
+                                f"status={pr.status}, bpb={pr.final_uncheatable_bpb}, "
+                                f"m_flop={pr.m_flop}, pareto={pr.is_pareto_frontier}"
+                            ),
+                            rejected=(
+                                f"Run {nr.run_id} ({ne.short_code if ne else 'N/A'}): "
+                                f"{ne.title if ne else nr.run_id} | "
+                                f"hypothesis={ne.hypothesis if ne else 'N/A'} | "
+                                f"status={nr.status}, exit={nr.exit_classification}, "
+                                f"bpb={nr.final_uncheatable_bpb}, m_flop={nr.m_flop}"
+                            ),
+                            margin=max(0.05, abs(margin)),
+                            labels={
+                                "axis": ax,
+                                "chosen_run_id": pr.run_id,
+                                "rejected_run_id": nr.run_id,
+                            },
+                            provenance=_prov("reishi.runs", f"{pr.run_id}>{nr.run_id}", pr.created_at),
+                        )
+                    )
+                    emitted += 1
+
+        all_recs = [*signals, *raw_records]
+        polarity_counts = Counter(r.signal_polarity for r in all_recs)
+        type_counts = Counter(r.record_type for r in all_recs)
+
+        summary = DatasetExportSummary(
+            lab_name=lab_name,
+            sealed_audit_excluded=True,
+            total_records=len(all_recs),
+            positive_signals=polarity_counts.get("positive", 0),
+            negative_signals=polarity_counts.get("negative", 0),
+            neutral_signals=polarity_counts.get("neutral", 0),
+            sft_examples=len(signals),
+            preference_pairs=len(pairs),
+            experiments_count=len(experiments),
+            runs_count=len(runs),
+            incidents_count=len(incidents),
+            error_events_count=len(error_events),
+            anomalies_count=len(anomalies_rows),
+            journal_entries_count=len(journals),
+            skeptic_reviews_count=len(reviews),
+            raw_telemetry_rows=raw_telemetry_count,
+            counts_by_record_type=dict(sorted(type_counts.items())),
+            counts_by_polarity={
+                "positive": polarity_counts.get("positive", 0),
+                "negative": polarity_counts.get("negative", 0),
+                "neutral": polarity_counts.get("neutral", 0),
+            },
+            generated_at=exported_at,
+        )
+
+        return DatasetExportPayload(
+            summary=summary,
+            signals=signals,
+            preference_pairs=pairs,
+            raw_records=raw_records,
+        )
+
+    def get_summary(self, options: DatasetExportOptions | None = None) -> DatasetExportSummary:
+        """Return exact live exportable signal counts without materializing huge raw telemetry tables."""
+        opts = options or DatasetExportOptions()
+        # Build structured signals fast (with include_raw=False), then add exact DuckDB COUNT(*) totals
+        structured_payload = self.build_dataset(
+            opts.model_copy(update={"include_raw": False})
+        )
+        pq_counts = _query_parquet_counts(self._reader) if opts.include_raw else {}
+        capped_raw = sum(min(c, opts.max_raw_rows_per_table) for c in pq_counts.values())
+        summary = structured_payload.summary
+        counts_by_type = dict(summary.counts_by_record_type)
+        for tbl, cnt in pq_counts.items():
+            capped = min(cnt, opts.max_raw_rows_per_table)
+            if capped > 0:
+                counts_by_type[f"raw_{tbl}"] = capped
+        raw_neg = min(pq_counts.get("loss_anomalies", 0), opts.max_raw_rows_per_table)
+        raw_neu = max(0, capped_raw - raw_neg)
+        return summary.model_copy(
+            update={
+                "total_records": summary.total_records + capped_raw,
+                "negative_signals": summary.negative_signals + (raw_neg if opts.include_negative else 0),
+                "neutral_signals": summary.neutral_signals + (raw_neu if opts.include_neutral else 0),
+                "raw_telemetry_rows": capped_raw,
+                "counts_by_record_type": dict(sorted(counts_by_type.items())),
+                "counts_by_polarity": {
+                    "positive": summary.positive_signals,
+                    "negative": summary.negative_signals + (raw_neg if opts.include_negative else 0),
+                    "neutral": summary.neutral_signals + (raw_neu if opts.include_neutral else 0),
+                },
+            }
+        )
+
+    def serialize_export(
+        self,
+        fmt: ExportFormat = "zip",
+        options: DatasetExportOptions | None = None,
+    ) -> tuple[bytes, str, str, DatasetExportSummary]:
+        """Serialize dataset to `(payload_bytes, media_type, suggested_filename, summary)`."""
+        payload = self.build_dataset(options)
+        ts_slug = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+
+        all_jsonl = "\n".join(
+            _compact_json(r.model_dump(mode="json"))
+            for r in (*payload.signals, *payload.raw_records)
+        )
+        if all_jsonl:
+            all_jsonl += "\n"
+
+        sft_jsonl = "\n".join(
+            _compact_json(_to_sft_message(r)) for r in payload.signals
+        )
+        if sft_jsonl:
+            sft_jsonl += "\n"
+
+        dpo_jsonl = "\n".join(
+            _compact_json(p.model_dump(mode="json")) for p in payload.preference_pairs
+        )
+        if dpo_jsonl:
+            dpo_jsonl += "\n"
+
+        if fmt == "jsonl":
+            return (
+                all_jsonl.encode("utf-8"),
+                "application/x-ndjson",
+                f"reishi_rsi_signals_{ts_slug}.jsonl",
+                payload.summary,
+            )
+        if fmt == "sft":
+            return (
+                sft_jsonl.encode("utf-8"),
+                "application/x-ndjson",
+                f"reishi_rsi_sft_{ts_slug}.jsonl",
+                payload.summary,
+            )
+        if fmt == "dpo":
+            return (
+                dpo_jsonl.encode("utf-8"),
+                "application/x-ndjson",
+                f"reishi_rsi_dpo_{ts_slug}.jsonl",
+                payload.summary,
+            )
+
+        neg_jsonl = "\n".join(
+            _compact_json(r.model_dump(mode="json"))
+            for r in payload.signals
+            if r.signal_polarity == "negative" or r.record_type in {"incident_resolution", "error_event_negative", "loss_anomaly_forensics"}
+        )
+        if neg_jsonl:
+            neg_jsonl += "\n"
+
+        raw_jsonl = "\n".join(
+            _compact_json(r.model_dump(mode="json")) for r in payload.raw_records
+        )
+        if raw_jsonl:
+            raw_jsonl += "\n"
+
+        files: dict[str, bytes] = {
+            "all_signals.jsonl": all_jsonl.encode("utf-8"),
+            "sft_messages.jsonl": sft_jsonl.encode("utf-8"),
+            "dpo_preferences.jsonl": dpo_jsonl.encode("utf-8"),
+            "incidents_and_negatives.jsonl": neg_jsonl.encode("utf-8"),
+            "raw_telemetry.jsonl": raw_jsonl.encode("utf-8"),
+        }
+        manifest = {
+            "export_schema_version": EXPORT_SCHEMA_VERSION,
+            "sealed_audit_excluded": True,
+            "summary": payload.summary.model_dump(mode="json"),
+            "files": {
+                name: {
+                    "bytes": len(data),
+                    "sha256": compute_sha256_hex(data.decode("utf-8")),
+                }
+                for name, data in files.items()
+            },
+        }
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
+            for name, data in files.items():
+                zf.writestr(name, data)
+        return (
+            buf.getvalue(),
+            "application/zip",
+            f"reishi_rsi_dataset_{ts_slug}.zip",
+            payload.summary,
+        )
+
+    def write_export_to_path(
+        self,
+        output_path: Path,
+        *,
+        fmt: ExportFormat = "zip",
+        options: DatasetExportOptions | None = None,
+    ) -> tuple[Path, DatasetExportSummary, str]:
+        """Write serialized dataset to disk atomically and return `(path, summary, sha256)`."""
+        raw_bytes, _media_type, _fname, summary = self.serialize_export(fmt=fmt, options=options)
+        target = output_path.expanduser().resolve()
+        atomic_write_bytes(target, raw_bytes)
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        return target, summary, sha256
+
+
+__all__ = [
+    "EXPORT_SCHEMA_VERSION",
+    "DatasetExportOptions",
+    "DatasetExportPayload",
+    "DatasetExportSummary",
+    "ExportFormat",
+    "PreferencePairRecord",
+    "RsiDatasetExporter",
+    "SignalPolarity",
+    "SignalRecord",
+]

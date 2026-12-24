@@ -38,27 +38,27 @@ ChartView = Literal[
 ]
 FrontierXAxis = Literal["direct_flops", "all_in_flops", "wallclock"]
 
-# High-contrast dark theme matching the ReiShI research dashboard
-_BG_DARK = "#0d1117"
-_AX_BG = "#161b22"
-_GRID_COLOR = "#30363d"
-_BORDER_COLOR = "#484f58"
-_TEXT_PRIMARY = "#e6edf3"
-_TEXT_MUTED = "#8b949e"
+# Prime Intellect-inspired high-contrast pitch-black editorial dark theme
+_BG_DARK = "#000000"
+_AX_BG = "#000000"
+_GRID_COLOR = "#262b36"
+_BORDER_COLOR = "#3a4152"
+_TEXT_PRIMARY = "#f8fafc"
+_TEXT_MUTED = "#9ca3af"
 _PALETTE = [
-    "#58a6ff",  # cyan/blue
-    "#3fb950",  # green
-    "#d29922",  # amber
-    "#bc8cff",  # purple
-    "#f85149",  # coral/red
-    "#39c5cf",  # teal
-    "#f778ba",  # pink
-    "#ffa657",  # orange
+    "#93b4ff",  # periwinkle-ice hero
+    "#7dd3fc",  # ice cyan
+    "#6ee7b7",  # soft mint
+    "#c4b5fd",  # soft violet
+    "#fcd34d",  # muted amber
+    "#fda4af",  # soft rose
+    "#cbd5e1",  # cool slate
+    "#a5b4fc",  # lavender
 ]
-_FRONTIER_COLOR = "#3fb950"
-_EXT_PUB_COLOR = "#ffa657"
-_EXT_EST_COLOR = "#d29922"
-_CROSSHAIR_COLOR = "#58a6ff"
+_FRONTIER_COLOR = "#93b4ff"
+_EXT_PUB_COLOR = "#f8fafc"
+_EXT_EST_COLOR = "#f8fafc"
+_CROSSHAIR_COLOR = "#93b4ff"
 
 
 class ChartRenderResult(BaseModel):
@@ -101,14 +101,17 @@ def _new_figure(figsize: tuple[float, float], dpi: int) -> tuple[Figure, FigureC
 
 def _style_axes(ax: Any) -> None:
     ax.set_facecolor(_AX_BG)
-    ax.grid(True, which="both", color=_GRID_COLOR, linewidth=0.6, alpha=0.75, linestyle="--")
-    ax.tick_params(colors=_TEXT_MUTED, labelsize=8.5)
-    for spine in ax.spines.values():
-        spine.set_color(_BORDER_COLOR)
-        spine.set_linewidth(0.9)
+    ax.grid(True, which="major", color=_GRID_COLOR, linewidth=0.7, alpha=0.65, linestyle=":")
+    ax.tick_params(colors=_TEXT_MUTED, labelsize=8.5, length=4, width=0.8)
+    for side, spine in ax.spines.items():
+        if side in ("top", "right", "left"):
+            spine.set_visible(False)
+        else:
+            spine.set_color(_BORDER_COLOR)
+            spine.set_linewidth(0.9)
     ax.title.set_color(_TEXT_PRIMARY)
-    ax.xaxis.label.set_color(_TEXT_PRIMARY)
-    ax.yaxis.label.set_color(_TEXT_PRIMARY)
+    ax.xaxis.label.set_color(_TEXT_MUTED)
+    ax.yaxis.label.set_color(_TEXT_MUTED)
 
 
 def _finalize_chart(
@@ -237,26 +240,34 @@ def _render_bpb_vs_flops(
         where_clauses.append(run_filter)
 
     sql = (
-        f"SELECT run_id, step, eval_suite_id, {x_col} AS x_val, bpb, ci_low, ci_high "
+        f"SELECT run_id, step, eval_suite_id, domain, {x_col} AS x_val, bpb, ci_low, ci_high "
         f"FROM v_frontier_bpb_vs_flops WHERE {' AND '.join(where_clauses)} "
-        f"ORDER BY run_id, {x_col} ASC"
+        f"ORDER BY run_id, {x_col} ASC, step ASC"
     )
-    qres = telemetry.query_metrics_sql(sql, limit=500)
-    points_by_run: dict[str, list[dict[str, float]]] = {}
+    qres = telemetry.query_metrics_sql(sql, limit=1000)
+    raw_frontier_rows: list[tuple[str, float, str, float, float]] = []
+    domains_present: set[str] = set()
     for row in qres.rows:
         rid = str(row[0])
         step_v = _to_finite_float(row[1])
-        x_v = _to_finite_float(row[3])
-        bpb_v = _to_finite_float(row[4])
+        dom = str(row[3] or "overall")
+        x_v = _to_finite_float(row[4])
+        bpb_v = _to_finite_float(row[5])
         if x_v is None or bpb_v is None or x_v <= 0.0:
             continue
-        points_by_run.setdefault(rid, []).append(
-            {
-                "step": step_v if step_v is not None else 0.0,
-                "x": x_v,
-                "bpb": bpb_v,
-            }
-        )
+        domains_present.add(dom)
+        raw_frontier_rows.append((rid, step_v if step_v is not None else 0.0, dom, x_v, bpb_v))
+
+    # Isolate to 'overall' domain when present so per-domain evals never create vertical spikes.
+    resolved_domain = "overall" if "overall" in domains_present else (sorted(domains_present)[0] if domains_present else "overall")
+    points_by_run: dict[str, list[dict[str, float]]] = {}
+    dedup_seen: dict[tuple[str, float, float], dict[str, float]] = {}
+    for rid, step_v, dom, x_v, bpb_v in raw_frontier_rows:
+        if dom != resolved_domain:
+            continue
+        dedup_seen[(rid, step_v, x_v)] = {"step": step_v, "x": x_v, "bpb": bpb_v}
+    for (rid, _step_v, _x_v), pt in dedup_seen.items():
+        points_by_run.setdefault(rid, []).append(pt)
 
     source_kind = "v_frontier_bpb_vs_flops"
     if not points_by_run:
@@ -349,26 +360,88 @@ def _render_bpb_vs_flops(
     series: list[dict[str, Any]] = []
     best_point: tuple[float, float, str] | None = None
 
-    for idx, (rid, pts) in enumerate(sorted(points_by_run.items())):
+    # Determine hero run (lowest BPB among Pareto runs, falling back to overall lowest BPB).
+    hero_rid: str | None = None
+    hero_best_bpb: float | None = None
+    pareto_pool = [r for r in points_by_run if r in pareto_run_ids] or list(points_by_run.keys())
+    for rid in sorted(pareto_pool):
+        pts = points_by_run[rid]
+        if not pts:
+            continue
+        min_b = min(p["bpb"] for p in pts)
+        if hero_best_bpb is None or min_b < hero_best_bpb - 1e-9:
+            hero_best_bpb = min_b
+            hero_rid = rid
+
+    plotted_hero_label = False
+    plotted_pareto_label = False
+    plotted_cand_label = False
+    hero_xs: list[float] = []
+    hero_ys: list[float] = []
+
+    for rid, pts in sorted(points_by_run.items()):
         pts_sorted = sorted(pts, key=lambda p: p["x"])
         xs = [p["x"] for p in pts_sorted]
         ys = [p["bpb"] for p in pts_sorted]
         all_x.extend(xs)
         all_bpb.extend(ys)
         is_pareto = rid in pareto_run_ids
-        color = _FRONTIER_COLOR if is_pareto else _PALETTE[idx % len(_PALETTE)]
-        label = f"{rid} (Pareto)" if is_pareto else rid
-        ax.plot(
-            xs,
-            ys,
-            color=color,
-            linewidth=2.4 if is_pareto else 1.5,
-            marker="o",
-            markersize=5.5 if is_pareto else 4.0,
-            alpha=0.95 if is_pareto else 0.80,
-            label=label,
-            zorder=4 if is_pareto else 3,
-        )
+        is_hero = rid == hero_rid
+
+        if is_hero:
+            hero_xs, hero_ys = xs, ys
+            legend_lbl = f"Hero Pareto ({rid})" if not plotted_hero_label else "_nolegend_"
+            plotted_hero_label = True
+            ax.plot(
+                xs,
+                ys,
+                color=_FRONTIER_COLOR,
+                linewidth=2.6,
+                marker="o",
+                markersize=6.0,
+                markerfacecolor="#c9dbff",
+                markeredgecolor=_BG_DARK,
+                markeredgewidth=1.1,
+                alpha=1.0,
+                label=legend_lbl,
+                zorder=6,
+            )
+        elif is_pareto:
+            legend_lbl = "Pareto frontier" if not plotted_pareto_label else "_nolegend_"
+            plotted_pareto_label = True
+            ax.plot(
+                xs,
+                ys,
+                color="#f8fafc",
+                linewidth=1.6,
+                marker="o",
+                markersize=5.2,
+                markerfacecolor="#f8fafc",
+                markeredgecolor=_BG_DARK,
+                markeredgewidth=0.9,
+                alpha=0.9,
+                label=legend_lbl,
+                zorder=5,
+            )
+        else:
+            legend_lbl = "Candidate runs" if not plotted_cand_label else "_nolegend_"
+            plotted_cand_label = True
+            ax.plot(
+                xs,
+                ys,
+                color="#64748b",
+                linewidth=1.1,
+                linestyle="--",
+                marker="o",
+                markersize=4.2,
+                markerfacecolor=_BG_DARK,
+                markeredgecolor="#94a3b8",
+                markeredgewidth=1.0,
+                alpha=0.55,
+                label=legend_lbl,
+                zorder=3,
+            )
+
         for p in pts_sorted:
             if best_point is None or p["bpb"] < best_point[1]:
                 best_point = (p["x"], p["bpb"], rid)
@@ -421,11 +494,11 @@ def _render_bpb_vs_flops(
             ax.scatter(
                 pub_xs,
                 pub_ys,
-                marker="D",
-                s=52,
+                marker="o",
+                s=46,
                 color=_EXT_PUB_COLOR,
                 edgecolor=_BG_DARK,
-                linewidth=0.7,
+                linewidth=0.8,
                 label="External (published)",
                 zorder=5,
             )
@@ -433,11 +506,11 @@ def _render_bpb_vs_flops(
             ax.scatter(
                 est_xs,
                 est_ys,
-                marker="^",
-                s=56,
-                facecolors="none",
+                marker="D",
+                s=46,
+                facecolors=_BG_DARK,
                 edgecolors=_EXT_EST_COLOR,
-                linewidth=1.5,
+                linewidth=1.4,
                 label="External (estimated)",
                 zorder=5,
             )
@@ -486,10 +559,48 @@ def _render_bpb_vs_flops(
                 }
             )
 
+    ax.set_xscale("log")
+    if all_x:
+        x_lo = min(all_x) * 0.72
+        x_hi = max(all_x) * 1.38
+        ax.set_xlim(x_lo, x_hi)
+    if all_bpb:
+        y_span = max(max(all_bpb) - min(all_bpb), 0.04)
+        y_lo = max(0.0, min(all_bpb) - y_span * 0.18)
+        y_hi = max(all_bpb) + y_span * 0.18
+        ax.set_ylim(y_lo, y_hi)
+
+    # Vertical scanline curtain under the Hero Pareto trajectory
+    if len(hero_xs) >= 2:
+        y_floor = ax.get_ylim()[0]
+        ax.fill_between(
+            hero_xs,
+            hero_ys,
+            y_floor,
+            color=_FRONTIER_COLOR,
+            alpha=0.10,
+            zorder=2,
+        )
+        curtain_xs = np.geomspace(min(hero_xs), max(hero_xs), 42)
+        curtain_ys = np.interp(np.log10(curtain_xs), np.log10(hero_xs), hero_ys)
+        ax.vlines(
+            curtain_xs,
+            y_floor,
+            curtain_ys,
+            color=_FRONTIER_COLOR,
+            alpha=0.22,
+            linewidth=0.75,
+            zorder=2,
+        )
+
     crosshair_meta: dict[str, Any] = {}
     if best_point is not None:
         bx, bbpb, brid = best_point
-        ax.axhline(bbpb, color=_CROSSHAIR_COLOR, linestyle=":", linewidth=1.2, alpha=0.8)
+        x_floor = ax.get_xlim()[0]
+        y_floor = ax.get_ylim()[0]
+        ax.plot([x_floor, bx], [bbpb, bbpb], color=_CROSSHAIR_COLOR, linestyle="--", linewidth=1.1, alpha=0.72, zorder=4)
+        ax.plot([bx, bx], [y_floor, bbpb], color=_CROSSHAIR_COLOR, linestyle="--", linewidth=1.1, alpha=0.68, zorder=4)
+        ax.scatter([bx], [bbpb], s=260, facecolors=(0.576, 0.706, 1.0, 0.20), edgecolors=_FRONTIER_COLOR, linewidths=1.5, zorder=7)
         crosshair_meta = {"best_run_id": brid, "best_x": bx, "best_bpb": bbpb}
         if frontier_fit is not None and bbpb > frontier_fit.irreducible_e:
             equiv_x = frontier_fit.invert_compute(bbpb)
@@ -498,41 +609,46 @@ def _render_bpb_vs_flops(
             crosshair_meta["m_est_vs_anchor"] = m_est
             if m_est is not None and math.isfinite(m_est):
                 ax.annotate(
-                    f"Best: {bbpb:.4f} BPB | M~{m_est:.2f}x",
+                    f"{brid} · {bbpb:.4f} BPB (M~{m_est:.2f}x)",
                     xy=(bx, bbpb),
-                    xytext=(8, -14),
+                    xytext=(12, -16),
                     textcoords="offset points",
-                    fontsize=8,
-                    color=_CROSSHAIR_COLOR,
-                    bbox={"boxstyle": "round,pad=0.25", "facecolor": _BG_DARK, "edgecolor": _CROSSHAIR_COLOR, "alpha": 0.85},
+                    fontsize=8.2,
+                    fontweight="bold",
+                    color=_FRONTIER_COLOR,
+                    bbox={"boxstyle": "round,pad=0.28", "facecolor": _BG_DARK, "edgecolor": (0.576, 0.706, 1.0, 0.45), "alpha": 0.92},
                 )
         else:
             ax.annotate(
-                f"Best: {bbpb:.4f} BPB ({brid})",
+                f"{brid} · {bbpb:.4f} BPB",
                 xy=(bx, bbpb),
-                xytext=(8, -14),
+                xytext=(12, -16),
                 textcoords="offset points",
-                fontsize=8,
-                color=_CROSSHAIR_COLOR,
+                fontsize=8.2,
+                fontweight="bold",
+                color=_FRONTIER_COLOR,
             )
 
-    ax.set_xscale("log")
-    ax.set_xlabel(x_label, fontsize=9.5)
-    ax.set_ylabel("Bits Per Byte (BPB, lower is better)", fontsize=9.5)
-    ax.set_title(title, fontsize=11.5, fontweight="bold", pad=10)
+    ax.set_xlabel(x_label.upper(), fontsize=8.5, labelpad=8)
+    ax.set_ylabel("LOSS IN BITS PER BYTE ↓", fontsize=8.5, labelpad=8)
+    ax.set_title(title, fontsize=11.5, fontweight="bold", pad=22, loc="left")
     legend = ax.legend(
-        loc="best",
+        loc="upper right",
+        bbox_to_anchor=(1.0, 1.09),
+        ncol=4,
+        frameon=False,
         fontsize=7.8,
-        facecolor=_BG_DARK,
-        edgecolor=_BORDER_COLOR,
-        labelcolor=_TEXT_PRIMARY,
+        labelcolor=_TEXT_MUTED,
+        handlelength=1.8,
+        columnspacing=1.2,
     )
     if legend is not None:
-        legend.get_frame().set_alpha(0.9)
+        legend.get_frame().set_alpha(0.0)
 
     metadata: dict[str, Any] = {
         "x_axis": x_axis,
         "eval_suite_id": eval_suite_id,
+        "domain": resolved_domain,
         "source": source_kind,
         "frontier_anchor": anchor_meta,
         "crosshair": crosshair_meta,

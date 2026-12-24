@@ -1,12 +1,20 @@
 import type {
   AnomalyForensicsResponse,
   AuthStatusResponse,
+  AutoIngestResponse,
+  AutoIngestScanPathRequest,
+  AutoIngestScanS3Request,
+  AutoIngestStatusResponse,
+  AutoIngestUploadRequest,
   CompareRunsResponse,
   CompareXAxis,
   ConnectorsResponse,
   CreateIdeaPayload,
   CreateIncidentPayload,
   CreateNotebookPayload,
+  DatasetDownloadResult,
+  DatasetExportFormat,
+  DatasetExportSummaryResponse,
   ExperimentItem,
   ExperimentsResponse,
   FrontierViewResponse,
@@ -97,10 +105,13 @@ async function requestJson<T>(
 export const reishiApi = {
   getHealth: () => requestJson<HealthResponse>('/api/health'),
 
-  getFrontierView: (params: { evalSuiteId?: string; xAxis?: FrontierXAxis } = {}) =>
+  getFrontierView: (
+    params: { evalSuiteId?: string; domain?: string; xAxis?: FrontierXAxis } = {},
+  ) =>
     requestJson<FrontierViewResponse>(
       `/api/views/frontier${buildQuery({
         eval_suite_id: params.evalSuiteId,
+        domain: params.domain,
         x_axis: params.xAxis ?? 'direct_flops',
       })}`,
     ),
@@ -238,4 +249,91 @@ export const reishiApi = {
 
   getSealedAuditAlerts: (adminToken?: string) =>
     requestJson<SealedAuditAlertsResponse>('/api/sealed-audit/alerts', {}, adminToken),
+
+  getIngestStatus: () => requestJson<AutoIngestStatusResponse>('/api/ingest/status'),
+
+  uploadIngestArtifacts: (body: AutoIngestUploadRequest) =>
+    requestJson<AutoIngestResponse>('/api/ingest/upload', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  scanIngestPath: (body: AutoIngestScanPathRequest) =>
+    requestJson<AutoIngestResponse>('/api/ingest/scan-path', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  scanIngestS3: (body: AutoIngestScanS3Request = {}) =>
+    requestJson<AutoIngestResponse>('/api/ingest/scan-s3', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getExportSummary: (
+    params: {
+      includePositive?: boolean;
+      includeNegative?: boolean;
+      includeNeutral?: boolean;
+      includeRaw?: boolean;
+      axis?: string;
+      maxRawRowsPerTable?: number;
+    } = {},
+  ) =>
+    requestJson<DatasetExportSummaryResponse>(
+      `/api/export/summary${buildQuery({
+        include_positive:
+          params.includePositive !== undefined ? String(params.includePositive) : undefined,
+        include_negative:
+          params.includeNegative !== undefined ? String(params.includeNegative) : undefined,
+        include_neutral:
+          params.includeNeutral !== undefined ? String(params.includeNeutral) : undefined,
+        include_raw: params.includeRaw !== undefined ? String(params.includeRaw) : undefined,
+        axis: params.axis,
+        max_raw_rows_per_table: params.maxRawRowsPerTable,
+      })}`,
+    ),
+
+  downloadDataset: async (params: {
+    format: DatasetExportFormat;
+    includePositive?: boolean;
+    includeNegative?: boolean;
+    includeNeutral?: boolean;
+    includeRaw?: boolean;
+    axis?: string;
+    maxRawRowsPerTable?: number;
+  }): Promise<DatasetDownloadResult> => {
+    const qs = buildQuery({
+      format: params.format,
+      include_positive:
+        params.includePositive !== undefined ? String(params.includePositive) : undefined,
+      include_negative:
+        params.includeNegative !== undefined ? String(params.includeNegative) : undefined,
+      include_neutral:
+        params.includeNeutral !== undefined ? String(params.includeNeutral) : undefined,
+      include_raw: params.includeRaw !== undefined ? String(params.includeRaw) : undefined,
+      axis: params.axis,
+      max_raw_rows_per_table: params.maxRawRowsPerTable,
+    });
+    const res = await fetch(`/api/export/dataset${qs}`);
+    if (!res.ok) {
+      let detail = `HTTP ${res.status} ${res.statusText}`.trim();
+      try {
+        const payload = (await res.json()) as { detail?: string };
+        if (payload.detail) detail = payload.detail;
+      } catch {
+        // fallback to status text
+      }
+      throw new ApiError(res.status, detail);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') ?? '';
+    const match = /filename="([^"]+)"/i.exec(disp);
+    const defaultExt = params.format === 'zip' ? 'zip' : 'jsonl';
+    const filename = match?.[1] ?? `reishi_rsi_dataset.${defaultExt}`;
+    const recordCount = Number(res.headers.get('X-Reishi-Export-Records') ?? '0') || 0;
+    const pairCount = Number(res.headers.get('X-Reishi-Export-Pairs') ?? '0') || 0;
+    const sha256 = res.headers.get('X-Reishi-Export-Sha256');
+    return { blob, filename, recordCount, pairCount, sha256 };
+  },
 };

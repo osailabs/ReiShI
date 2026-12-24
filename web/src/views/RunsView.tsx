@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { EChartsCoreOption } from 'echarts';
-import { Activity, AlertOctagon, GitCompare, Search, X } from 'lucide-react';
+import { Activity, AlertOctagon, GitCompare, Search, SlidersHorizontal, X } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import {
   RUN_STATUS_OPTIONS,
@@ -18,12 +18,15 @@ import {
   formatBpb,
   formatMultiplier,
   formatSci,
+  formatWallclockTick,
   toNumeric,
 } from '../utils/format';
 import {
   PRIME_COLORS,
   PRIME_MONO_FONT,
   createVerticalCurtainFill,
+  formatCompactFlops,
+  formatCompactTokens,
   primeDataZoomSlider,
   primeTooltipBase,
 } from '../utils/primeChartTheme';
@@ -140,6 +143,10 @@ export function RunsView({ refreshToken }: RunsViewProps) {
   const [forensics, setForensics] = useState<AnomalyForensicsResponse | null>(null);
   const [forensicsLoading, setForensicsLoading] = useState(false);
   const [forensicsError, setForensicsError] = useState<string | null>(null);
+
+  // Editorial chart axis / slider controls
+  const [stepXAxis, setStepXAxis] = useState<'tokens' | 'step'>('tokens');
+  const [showSliders, setShowSliders] = useState(false);
 
   const toggleCompareRun = useCallback((runId: string) => {
     setCompareRunIds((prev) => {
@@ -301,11 +308,13 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         pageIconColor: PRIME_COLORS.hero,
         pageTextStyle: { color: PRIME_COLORS.textMuted },
       },
-      grid: { top: 44, left: 70, right: 36, bottom: 86 },
+      grid: { top: 44, left: 70, right: showSliders ? 36 : 24, bottom: showSliders ? 84 : 56 },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
         { type: 'inside', yAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'shift' },
-        primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 }),
+        ...(showSliders
+          ? [primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 })]
+          : []),
       ],
       xAxis: {
         type: isLogX ? 'log' : 'value',
@@ -316,18 +325,22 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           color: PRIME_COLORS.textMuted,
           fontSize: 10,
           fontFamily: PRIME_MONO_FONT,
-          letterSpacing: 1,
+          letterSpacing: 1.1,
         },
         axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
-        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
-        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
+        axisTick: { show: true, length: 5, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { show: false },
         axisLabel: {
           color: PRIME_COLORS.textMuted,
           fontFamily: PRIME_MONO_FONT,
-          fontSize: 10,
+          fontSize: 10.5,
           margin: 10,
-          formatter: (val: number) =>
-            compareAxis === 'step' ? String(val) : formatSci(val, 1),
+          formatter: (val: number) => {
+            if (compareAxis === 'step') return String(Math.round(val));
+            if (compareAxis === 'tokens') return formatCompactTokens(val);
+            if (compareAxis === 'wallclock') return formatWallclockTick(val);
+            return formatCompactFlops(val);
+          },
         },
       },
       yAxis: {
@@ -335,22 +348,33 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         scale: true,
         axisLine: { show: false },
         axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
-        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
+        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: [1.5, 4] } },
         axisLabel: {
           color: PRIME_COLORS.textMuted,
           fontFamily: PRIME_MONO_FONT,
-          fontSize: 10,
+          fontSize: 10.5,
           margin: 10,
         },
       },
       series,
     };
-  }, [compareData, compareAxis, compareMetric]);
+  }, [compareData, compareAxis, compareMetric, showSliders]);
 
   const selectedRun = useMemo(
     () => runs.find((r) => r.run_id === selectedRunId) ?? null,
     [runs, selectedRunId],
   );
+
+  const hasTokensAxis = useMemo(() => {
+    const rows = telemetry?.step_metrics ?? [];
+    return rows.some((r) => {
+      const t = toNumeric(r.tokens_seen);
+      return t !== null && t > 0;
+    });
+  }, [telemetry]);
+
+  const effectiveStepXAxis: 'tokens' | 'step' =
+    stepXAxis === 'tokens' && hasTokensAxis ? 'tokens' : 'step';
 
   const stepChartOption = useMemo<EChartsCoreOption>(() => {
     const rows = telemetry?.step_metrics ?? [];
@@ -358,18 +382,25 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     const sorted = [...rows].sort(
       (a, b) => (toNumeric(a.step) ?? 0) - (toNumeric(b.step) ?? 0),
     );
-    const steps = sorted.map((r) => String(r.step ?? ''));
+    const getX = (r: Record<string, unknown>, idx: number): number => {
+      if (effectiveStepXAxis === 'tokens') {
+        const tok = toNumeric(r.tokens_seen);
+        if (tok !== null && tok >= 0) return tok;
+      }
+      return toNumeric(r.step) ?? idx;
+    };
+
     const denseCloud = sorted.length > 60;
     const series: Record<string, unknown>[] = [];
 
-    const cooldownIndices: number[] = [];
+    const cooldownXs: number[] = [];
     sorted.forEach((r, idx) => {
       if (r.is_wsd_cooldown === true || r.schedule_phase === 'wsd_cooldown') {
-        cooldownIndices.push(idx);
+        cooldownXs.push(getX(r, idx));
       }
     });
     const cooldownArea =
-      cooldownIndices.length >= 2
+      cooldownXs.length >= 2
         ? {
             silent: true,
             itemStyle: { color: 'rgba(147, 180, 255, 0.08)' },
@@ -379,26 +410,27 @@ export function RunsView({ refreshToken }: RunsViewProps) {
               formatter: 'LEARNING RATE DECAY',
               color: PRIME_COLORS.heroBright,
               fontFamily: PRIME_MONO_FONT,
-              fontSize: 9,
-              letterSpacing: 1,
+              fontSize: 9.5,
+              letterSpacing: 1.1,
             },
-            data: [
-              [
-                { xAxis: steps[cooldownIndices[0]] },
-                { xAxis: steps[cooldownIndices[cooldownIndices.length - 1]] },
-              ],
-            ],
+            data: [[{ xAxis: cooldownXs[0] }, { xAxis: cooldownXs[cooldownXs.length - 1] }]],
           }
         : undefined;
 
-    const trainBpb = sorted.map((r) => toNumeric(r.train_bpb));
-    if (trainBpb.some((v) => v !== null)) {
+    const trainBpb = sorted
+      .map((r, idx) => {
+        const y = toNumeric(r.train_bpb);
+        return y !== null ? [getX(r, idx), y] : null;
+      })
+      .filter((pt): pt is [number, number] => pt !== null);
+
+    if (trainBpb.length > 0) {
       if (denseCloud) {
         series.push({
           name: 'train_bpb',
           type: 'scatter',
           data: trainBpb,
-          symbolSize: 3.2,
+          symbolSize: 3.0,
           itemStyle: { color: 'rgba(147, 180, 255, 0.48)' },
           ...(cooldownArea ? { markArea: cooldownArea } : {}),
         });
@@ -409,12 +441,17 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           data: trainBpb,
           smooth: false,
           symbol: 'circle',
-          showSymbol: sorted.length <= 24,
-          symbolSize: 6,
-          lineStyle: { color: PRIME_COLORS.hero, width: 2.3 },
+          showSymbol: trainBpb.length <= 24,
+          symbolSize: 6.5,
+          lineStyle: {
+            color: PRIME_COLORS.hero,
+            width: 2.3,
+            shadowBlur: 10,
+            shadowColor: 'rgba(147, 180, 255, 0.28)',
+          },
           itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2 },
           areaStyle: {
-            color: createVerticalCurtainFill('rgba(147, 180, 255, 0.18)', 5),
+            color: createVerticalCurtainFill('rgba(147, 180, 255, 0.22)', 4),
             origin: 'start',
           },
           ...(cooldownArea ? { markArea: cooldownArea } : {}),
@@ -422,8 +459,14 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       }
     }
 
-    const valBpb = sorted.map((r) => toNumeric(r.val_bpb_overall));
-    if (valBpb.some((v) => v !== null)) {
+    const valBpb = sorted
+      .map((r, idx) => {
+        const y = toNumeric(r.val_bpb_overall);
+        return y !== null ? [getX(r, idx), y] : null;
+      })
+      .filter((pt): pt is [number, number] => pt !== null);
+
+    if (valBpb.length > 0) {
       series.push({
         name: 'val_bpb_overall',
         type: 'line',
@@ -431,23 +474,30 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         connectNulls: true,
         symbol: 'circle',
         symbolSize: 7,
-        lineStyle: { color: PRIME_COLORS.white, width: 2.2 },
+        lineStyle: { color: PRIME_COLORS.white, width: 2.1 },
         itemStyle: { color: '#000000', borderColor: PRIME_COLORS.white, borderWidth: 2 },
       });
     }
 
-    const trainLoss = sorted.map((r) => toNumeric(r.train_loss));
-    if (trainLoss.some((v) => v !== null)) {
+    const trainLoss = sorted
+      .map((r, idx) => {
+        const y = toNumeric(r.train_loss);
+        return y !== null ? [getX(r, idx), y] : null;
+      })
+      .filter((pt): pt is [number, number] => pt !== null);
+
+    if (trainLoss.length > 0) {
       series.push({
         name: 'train_loss',
         type: denseCloud ? 'scatter' : 'line',
         yAxisIndex: 1,
         data: trainLoss,
         ...(denseCloud
-          ? { symbolSize: 2.8, itemStyle: { color: 'rgba(203, 213, 225, 0.35)' } }
+          ? { symbolSize: 2.6, itemStyle: { color: 'rgba(203, 213, 225, 0.34)' } }
           : {
-              showSymbol: false,
-              lineStyle: { color: 'rgba(203, 213, 225, 0.65)', width: 1.4, type: 'dashed' },
+              showSymbol: trainLoss.length <= 4,
+              symbolSize: 5,
+              lineStyle: { color: 'rgba(203, 213, 225, 0.58)', width: 1.4, type: [4, 4] },
               itemStyle: { color: PRIME_COLORS.textPrimary },
             }),
       });
@@ -462,26 +512,34 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         itemGap: 14,
         textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
       },
-      grid: { top: 44, left: 60, right: 60, bottom: 76 },
+      grid: { top: 40, left: 62, right: 62, bottom: showSliders ? 76 : 52 },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
-        primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 }),
+        ...(showSliders ? [primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 })] : []),
       ],
       xAxis: {
-        type: 'category',
-        data: steps,
-        name: 'STEP',
+        type: 'value',
+        scale: true,
+        name: effectiveStepXAxis === 'tokens' ? 'TRAINING TOKENS' : 'TRAINING STEPS',
         nameLocation: 'middle',
-        nameGap: 26,
+        nameGap: 30,
         nameTextStyle: {
           color: PRIME_COLORS.textMuted,
           fontSize: 10,
           fontFamily: PRIME_MONO_FONT,
-          letterSpacing: 1,
+          letterSpacing: 1.2,
         },
         axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
-        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
-        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        axisTick: { show: true, length: 5, lineStyle: { color: PRIME_COLORS.spine } },
+        splitLine: { show: false },
+        axisLabel: {
+          color: PRIME_COLORS.textMuted,
+          fontFamily: PRIME_MONO_FONT,
+          fontSize: 10.5,
+          margin: 10,
+          formatter: (val: number) =>
+            effectiveStepXAxis === 'tokens' ? formatCompactTokens(val) : String(Math.round(val)),
+        },
       },
       yAxis: [
         {
@@ -492,8 +550,8 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           scale: true,
           axisLine: { show: false },
           axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
-          splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
-          axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+          splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: [1.5, 4] } },
+          axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10.5 },
         },
         {
           type: 'value',
@@ -513,16 +571,22 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       ],
       series,
     };
-  }, [telemetry]);
+  }, [telemetry, effectiveStepXAxis, showSliders]);
 
   const gradNormChartOption = useMemo<EChartsCoreOption | null>(() => {
     const stepRows = telemetry?.step_metrics ?? [];
     const points: [number, number][] = [];
     for (const r of stepRows) {
-      const s = toNumeric(r.step);
-      const g = toNumeric(r.grad_norm) ?? toNumeric(r.global_grad_norm);
-      if (s !== null && g !== null && g >= 0) {
-        points.push([s, g]);
+      const x =
+        effectiveStepXAxis === 'tokens'
+          ? (toNumeric(r.tokens_seen) ?? toNumeric(r.step))
+          : toNumeric(r.step);
+      const g =
+        toNumeric(r.grad_norm_global) ??
+        toNumeric(r.grad_norm) ??
+        toNumeric(r.global_grad_norm);
+      if (x !== null && g !== null && g >= 0) {
+        points.push([x, g]);
       }
     }
     if (points.length === 0) return null;
@@ -531,30 +595,38 @@ export function RunsView({ refreshToken }: RunsViewProps) {
     return {
       backgroundColor: PRIME_COLORS.stageBg,
       tooltip: primeTooltipBase('axis'),
-      grid: { top: 20, left: 60, right: 24, bottom: 44 },
+      grid: { top: 18, left: 62, right: 24, bottom: 48 },
       xAxis: {
         type: 'value',
-        name: 'STEP',
+        scale: true,
+        name: effectiveStepXAxis === 'tokens' ? 'TRAINING TOKENS' : 'TRAINING STEPS',
         nameLocation: 'middle',
-        nameGap: 26,
+        nameGap: 28,
         nameTextStyle: {
           color: PRIME_COLORS.textMuted,
           fontSize: 10,
           fontFamily: PRIME_MONO_FONT,
-          letterSpacing: 1,
+          letterSpacing: 1.2,
         },
         axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
-        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
+        axisTick: { show: true, length: 5, lineStyle: { color: PRIME_COLORS.spine } },
         splitLine: { show: false },
-        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        axisLabel: {
+          color: PRIME_COLORS.textMuted,
+          fontFamily: PRIME_MONO_FONT,
+          fontSize: 10.5,
+          margin: 10,
+          formatter: (val: number) =>
+            effectiveStepXAxis === 'tokens' ? formatCompactTokens(val) : String(Math.round(val)),
+        },
       },
       yAxis: {
         type: 'value',
         min: 0,
         axisLine: { show: false },
         axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
-        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
-        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: [1.5, 4] } },
+        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10.5 },
       },
       series: [
         {
@@ -563,23 +635,23 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           data: points,
           ...(dense
             ? {
-                symbolSize: 3,
-                itemStyle: { color: 'rgba(147, 180, 255, 0.45)' },
+                symbolSize: 2.6,
+                itemStyle: { color: 'rgba(147, 180, 255, 0.46)' },
               }
             : {
                 symbol: 'circle',
-                symbolSize: 5,
+                symbolSize: 5.5,
                 lineStyle: { color: PRIME_COLORS.hero, width: 1.8 },
                 itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 1.8 },
                 areaStyle: {
-                  color: createVerticalCurtainFill('rgba(147, 180, 255, 0.14)', 6),
+                  color: createVerticalCurtainFill('rgba(147, 180, 255, 0.16)', 5),
                   origin: 'start',
                 },
               }),
         },
       ],
     };
-  }, [telemetry]);
+  }, [telemetry, effectiveStepXAxis]);
 
   const resourceChartOption = useMemo<EChartsCoreOption>(() => {
     const rows = telemetry?.resource_profiles ?? [];
@@ -588,6 +660,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
       (a, b) => (toNumeric(a.step) ?? 0) - (toNumeric(b.step) ?? 0),
     );
     const steps = sorted.map((r) => String(r.step ?? ''));
+    const showDots = sorted.length <= 24;
 
     const smUtil = sorted.map((r) => toNumeric(r.gpu_sm_util_pct));
     const mfuPct = sorted.map((r) => {
@@ -608,26 +681,26 @@ export function RunsView({ refreshToken }: RunsViewProps) {
         itemGap: 14,
         textStyle: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
       },
-      grid: { top: 44, left: 56, right: 64, bottom: 76 },
+      grid: { top: 40, left: 56, right: 64, bottom: showSliders ? 76 : 52 },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0, filterMode: 'none' },
-        primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 }),
+        ...(showSliders ? [primeDataZoomSlider({ xAxisIndex: 0, bottom: 8, height: 14 })] : []),
       ],
       xAxis: {
         type: 'category',
         data: steps,
         name: 'STEP',
         nameLocation: 'middle',
-        nameGap: 26,
+        nameGap: 30,
         nameTextStyle: {
           color: PRIME_COLORS.textMuted,
           fontSize: 10,
           fontFamily: PRIME_MONO_FONT,
-          letterSpacing: 1,
+          letterSpacing: 1.2,
         },
         axisLine: { lineStyle: { color: PRIME_COLORS.spine } },
-        axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
-        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+        axisTick: { show: true, length: 5, lineStyle: { color: PRIME_COLORS.spine } },
+        axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10.5 },
       },
       yAxis: [
         {
@@ -639,8 +712,8 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           nameTextStyle: { color: PRIME_COLORS.hero, fontSize: 10, fontFamily: PRIME_MONO_FONT },
           axisLine: { show: false },
           axisTick: { show: true, length: 4, lineStyle: { color: PRIME_COLORS.spine } },
-          splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: 'dotted' } },
-          axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10 },
+          splitLine: { lineStyle: { color: PRIME_COLORS.gridDotted, type: [1.5, 4] } },
+          axisLabel: { color: PRIME_COLORS.textMuted, fontFamily: PRIME_MONO_FONT, fontSize: 10.5 },
         },
         {
           type: 'value',
@@ -663,39 +736,47 @@ export function RunsView({ refreshToken }: RunsViewProps) {
           name: 'gpu_sm_util_pct',
           type: 'line',
           data: smUtil,
-          showSymbol: false,
+          showSymbol: showDots,
+          symbol: 'circle',
+          symbolSize: 7,
           lineStyle: { color: PRIME_COLORS.hero, width: 2.2 },
-          itemStyle: { color: PRIME_COLORS.hero },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.hero, borderWidth: 2 },
         },
         {
           name: 'mfu_pct',
           type: 'line',
           data: mfuPct,
-          showSymbol: false,
+          showSymbol: showDots,
+          symbol: 'circle',
+          symbolSize: 7,
           lineStyle: { color: PRIME_COLORS.emerald, width: 2.2 },
-          itemStyle: { color: PRIME_COLORS.emerald },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.emerald, borderWidth: 2 },
         },
         {
           name: 'hbm_alloc_gb',
           type: 'line',
           yAxisIndex: 1,
           data: hbmAlloc,
-          showSymbol: false,
+          showSymbol: showDots,
+          symbol: 'diamond',
+          symbolSize: 7,
           lineStyle: { color: PRIME_COLORS.threshold, width: 1.8 },
-          itemStyle: { color: PRIME_COLORS.threshold },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.threshold, borderWidth: 1.8 },
         },
         {
           name: 'step_time_ms',
           type: 'line',
           yAxisIndex: 1,
           data: stepTimeMs,
-          showSymbol: false,
-          lineStyle: { color: PRIME_COLORS.rose, width: 1.5, type: 'dashed' },
-          itemStyle: { color: PRIME_COLORS.rose },
+          showSymbol: showDots,
+          symbol: 'circle',
+          symbolSize: 6,
+          lineStyle: { color: PRIME_COLORS.rose, width: 1.5, type: [4, 4] },
+          itemStyle: { color: '#000000', borderColor: PRIME_COLORS.rose, borderWidth: 1.6 },
         },
       ],
     };
-  }, [telemetry]);
+  }, [telemetry, showSliders]);
 
   return (
     <div className="space-y-5">
@@ -952,19 +1033,83 @@ export function RunsView({ refreshToken }: RunsViewProps) {
               <>
                 <div className="grid gap-5 lg:grid-cols-2">
                   <div className="prime-chart-stage p-5">
-                    <div className="mb-2 flex items-center gap-2">
-                      <span className="inline-block h-2 w-2 rounded-full bg-[#93b4ff]" />
-                      <span className="prime-axis-kicker">LOSS &amp; BPB · STEP TRAJECTORY</span>
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="inline-block h-2 w-2 rounded-full bg-[#93b4ff]" />
+                        <span className="prime-axis-kicker">
+                          LOSS &amp; BPB ·{' '}
+                          {effectiveStepXAxis === 'tokens' ? 'TOKENS' : 'STEP'} TRAJECTORY
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                        {hasTokensAxis && (
+                          <div className="flex items-center gap-0.5 rounded border border-white/10 bg-white/[0.03] p-0.5">
+                            {(['tokens', 'step'] as const).map((axisMode) => (
+                              <button
+                                key={axisMode}
+                                type="button"
+                                onClick={() => setStepXAxis(axisMode)}
+                                className={`rounded px-1.5 py-0.5 transition ${
+                                  effectiveStepXAxis === axisMode
+                                    ? 'bg-[#93b4ff]/20 text-[#c9dbff]'
+                                    : 'text-slate-400 hover:text-slate-200'
+                                }`}
+                              >
+                                {axisMode === 'tokens' ? 'Tokens' : 'Step'}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowSliders((prev) => !prev)}
+                          aria-pressed={showSliders}
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 transition ${
+                            showSliders
+                              ? 'border-[#93b4ff]/50 bg-[#93b4ff]/15 text-[#c9dbff]'
+                              : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <SlidersHorizontal className="h-2.5 w-2.5" />
+                          Sliders
+                        </button>
+                      </div>
                     </div>
                     {telemetry.step_metrics.length === 0 ? (
-                      <div className="flex h-60 items-center justify-center text-xs text-slate-500">
-                        No step_metrics emitted for this run yet.
+                      <div className="flex h-60 flex-col items-center justify-center gap-3 text-center text-xs text-slate-500">
+                        <div>No step_metrics emitted for this run yet.</div>
+                        {selectedRun &&
+                          (toNumeric(selectedRun.final_uncheatable_bpb) !== null ||
+                            toNumeric(selectedRun.realized_tokens) !== null) && (
+                            <div className="grid grid-cols-2 gap-3 rounded-lg border border-white/[0.07] bg-white/[0.02] px-4 py-2.5 font-mono text-[11px] tabular-nums">
+                              <div>
+                                <div className="text-[9px] uppercase text-slate-500">
+                                  Archive Final BPB
+                                </div>
+                                <div className="mt-0.5 text-[#93b4ff]">
+                                  {formatBpb(toNumeric(selectedRun.final_uncheatable_bpb))}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[9px] uppercase text-slate-500">
+                                  Realized Tokens
+                                </div>
+                                <div className="mt-0.5 text-slate-200">
+                                  {toNumeric(selectedRun.realized_tokens) !== null
+                                    ? formatCompactTokens(
+                                        toNumeric(selectedRun.realized_tokens)!,
+                                      )
+                                    : '—'}
+                                </div>
+                              </div>
+                            </div>
+                          )}
                       </div>
                     ) : (
                       <div className="space-y-4">
                         <EChart
                           option={stepChartOption}
-                          height={360}
+                          height={350}
                           ariaLabel={`Step loss and BPB chart for ${telemetry.run_id}`}
                           testId="run-step-chart"
                         />
@@ -978,7 +1123,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                             </div>
                             <EChart
                               option={gradNormChartOption}
-                              height={200}
+                              height={210}
                               ariaLabel={`Gradient L2 norm chart for ${telemetry.run_id}`}
                               testId="run-grad-norm-chart"
                             />
@@ -989,7 +1134,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                   </div>
 
                   <div className="prime-chart-stage p-5">
-                    <div className="mb-2 flex items-center gap-2">
+                    <div className="mb-3 flex items-center gap-2">
                       <span className="inline-block h-2 w-2 rounded-full bg-[#6ee7b7]" />
                       <span className="prime-axis-kicker">CONTINUOUS RESOURCE TIMELINE</span>
                     </div>
@@ -1000,7 +1145,7 @@ export function RunsView({ refreshToken }: RunsViewProps) {
                     ) : (
                       <EChart
                         option={resourceChartOption}
-                        height={360}
+                        height={350}
                         ariaLabel={`Resource timeline chart for ${telemetry.run_id}`}
                         testId="run-resource-chart"
                       />

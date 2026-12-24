@@ -125,15 +125,15 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
     <div className="space-y-5">
       {/* Human-Only Sealed Audit Panel */}
       <div className="telemetry-panel overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.075] px-4 py-3.5">
+          <div className="flex items-center gap-2.5">
             <Lock className="h-4 w-4 text-violet-400" />
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">
+              <h2 className="text-sm font-medium tracking-tight text-white">
                 Sealed Holdout Audit (Human-Only)
               </h2>
               <p className="text-[11px] text-slate-400">
-                Isolated from all MCP/operator roles. Enter an admin token to inspect in memory only.
+                Isolated from all MCP/operator roles and dataset exports. Enter an admin token to inspect in memory only.
               </p>
             </div>
           </div>
@@ -386,8 +386,8 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
       {/* Compute Connectors */}
       <div className="telemetry-panel p-4">
         <div className="mb-3 flex items-center gap-2">
-          <Server className="h-4 w-4 text-cyan-400" />
-          <h2 className="text-sm font-semibold text-slate-100">Compute Connectors &amp; Local Host</h2>
+          <Server className="h-4 w-4 text-[#93b4ff]" />
+          <h2 className="text-sm font-medium tracking-tight text-white">Compute Connectors &amp; Local Host</h2>
         </div>
 
         {infraLoading && !connectors ? (
@@ -397,27 +397,27 @@ export function AuditInfraView({ refreshToken }: AuditInfraViewProps) {
         ) : connectors ? (
           <div className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-3">
-              <div className="rounded-lg border border-slate-800 bg-obsidian-950 p-3">
+              <div className="telemetry-kpi-card p-3">
                 <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase text-slate-500">
                   <Cpu className="h-3.5 w-3.5" />
                   Local CPU Cores
                 </div>
-                <div className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">
+                <div className="mt-1 font-mono text-lg font-semibold text-white tabular-nums">
                   {connectors.local_host.cpu_count}
                 </div>
               </div>
-              <div className="rounded-lg border border-slate-800 bg-obsidian-950 p-3">
+              <div className="telemetry-kpi-card p-3">
                 <div className="font-mono text-[10px] uppercase text-slate-500">Local Host RAM</div>
-                <div className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">
+                <div className="mt-1 font-mono text-lg font-semibold text-white tabular-nums">
                   {connectors.local_host.ram_gb.toFixed(1)} GB
                 </div>
               </div>
-              <div className="rounded-lg border border-slate-800 bg-obsidian-950 p-3">
+              <div className="telemetry-kpi-card p-3">
                 <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase text-slate-500">
                   <HardDrive className="h-3.5 w-3.5" />
                   Free Disk
                 </div>
-                <div className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">
+                <div className="mt-1 font-mono text-lg font-semibold text-white tabular-nums">
                   {connectors.local_host.free_disk_gb.toFixed(1)} GB
                 </div>
               </div>

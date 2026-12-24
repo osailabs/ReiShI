@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
+import json
 import math
 import os
 import shutil
@@ -16,7 +18,7 @@ from typing import Annotated, Any
 
 import psutil
 import sqlalchemy as sa
-from fastapi import FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi import Path as FastAPIPath
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
@@ -37,6 +39,12 @@ from reishi.api.schemas import (
     ActiveAnchorItem,
     AnomalyForensicsResponse,
     AuthStatusResponse,
+    AutoIngestFileResultItem,
+    AutoIngestResponse,
+    AutoIngestScanPathRequest,
+    AutoIngestScanS3Request,
+    AutoIngestStatusResponse,
+    AutoIngestUploadRequest,
     CapabilityThresholdItem,
     ComparePointItem,
     CompareRunsResponse,
@@ -45,6 +53,7 @@ from reishi.api.schemas import (
     ConnectorItem,
     ConnectorsResponse,
     CredentialStatusItem,
+    DatasetExportSummaryResponse,
     DivergenceAlertItem,
     DivergenceAlertListResponse,
     ExperimentCreateRequest,
@@ -114,6 +123,16 @@ from reishi.common.enums import (
     StorageMode,
 )
 from reishi.common.flops import PowerLawFrontier
+from reishi.common.paths import resolve_path
+from reishi.connectors.auto_ingest import (
+    IngestArtifactInput,
+    UniversalAutoIngester,
+)
+from reishi.corpus.dataset_export import (
+    DatasetExportOptions,
+    ExportFormat,
+    RsiDatasetExporter,
+)
 from reishi.corpus.forensics import BadBatchForensicsIndex
 from reishi.storage.archive_repo import (
     ArchiveRepository,
@@ -557,9 +576,11 @@ def create_app(
     @app.get("/api/views/frontier", response_model=FrontierViewResponse)
     def get_frontier_view(
         eval_suite_id: Annotated[str | None, Query()] = None,
+        domain: Annotated[str | None, Query()] = None,
         x_axis: Annotated[XAxisType, Query()] = "direct_flops",
     ) -> FrontierViewResponse:
         explicit_suite = eval_suite_id.strip() if eval_suite_id and eval_suite_id.strip() else None
+        explicit_domain = domain.strip() if domain and domain.strip() else None
 
         with db.session() as sess:
             runs = list(sess.execute(sa.select(Run)).scalars())
@@ -697,25 +718,61 @@ def create_app(
                 created_at=selected_anchor.promoted_at.isoformat(),
             )
 
-        # Query DuckDB frontier view — isolate by resolved_suite by default so incompatible
-        # eval suites are never joined onto the same trajectory line.
+        # Discover available domains for the resolved eval suite so incompatible domains
+        # (e.g. code=0.43 vs web=1.38 at identical FLOPs) never collapse into vertical sawtooth spikes.
+        show_all_domains = explicit_domain == "__all__"
         if show_all_suites:
-            frontier_sql = (
-                "SELECT run_id, step, ts, eval_suite_id, schedule_phase, direct_flops, "
-                "all_in_flops, wallclock_gpu_hours, tokens_seen, bpb "
+            domains_sql = (
+                "SELECT domain, COUNT(*) AS n "
                 "FROM v_frontier_bpb_vs_flops "
                 "WHERE bpb IS NOT NULL "
-                "ORDER BY run_id ASC, eval_suite_id ASC, step ASC"
+                "GROUP BY domain "
+                "ORDER BY CASE WHEN domain = 'overall' THEN 0 ELSE 1 END, n DESC, domain ASC"
             )
         else:
             esc_suite = _escape_sql_literal(resolved_suite)
-            frontier_sql = (
-                "SELECT run_id, step, ts, eval_suite_id, schedule_phase, direct_flops, "
-                "all_in_flops, wallclock_gpu_hours, tokens_seen, bpb "
+            domains_sql = (
+                "SELECT domain, COUNT(*) AS n "
                 "FROM v_frontier_bpb_vs_flops "
                 f"WHERE eval_suite_id = '{esc_suite}' AND bpb IS NOT NULL "
-                "ORDER BY run_id ASC, step ASC"
+                "GROUP BY domain "
+                "ORDER BY CASE WHEN domain = 'overall' THEN 0 ELSE 1 END, n DESC, domain ASC"
             )
+        with reader_lock:
+            domains_q = reader.query_metrics_sql(
+                domains_sql,
+                limit=100,
+                max_bytes=128 * 1024,
+            )
+        available_domains_ordered: list[str] = [
+            str(r["domain"])
+            for r in _query_result_to_dicts(domains_q)
+            if r.get("domain") is not None and str(r["domain"]).strip()
+        ]
+        if explicit_domain is not None:
+            resolved_domain = explicit_domain
+        elif "overall" in available_domains_ordered:
+            resolved_domain = "overall"
+        elif available_domains_ordered:
+            resolved_domain = available_domains_ordered[0]
+        else:
+            resolved_domain = "overall"
+
+        # Query DuckDB frontier view — isolate by resolved_suite AND resolved_domain by default
+        # so incompatible eval suites or domains are never joined onto the same trajectory line.
+        where_parts: list[str] = ["bpb IS NOT NULL"]
+        if not show_all_suites:
+            where_parts.append(f"eval_suite_id = '{_escape_sql_literal(resolved_suite)}'")
+        if not show_all_domains:
+            where_parts.append(f"domain = '{_escape_sql_literal(resolved_domain)}'")
+
+        frontier_sql = (
+            "SELECT run_id, step, ts, eval_suite_id, domain, schedule_phase, direct_flops, "
+            "all_in_flops, wallclock_gpu_hours, tokens_seen, bpb "
+            "FROM v_frontier_bpb_vs_flops "
+            f"WHERE {' AND '.join(where_parts)} "
+            "ORDER BY run_id ASC, eval_suite_id ASC, domain ASC, step ASC, ts ASC"
+        )
         with reader_lock:
             q_res = reader.query_metrics_sql(
                 frontier_sql,
@@ -723,17 +780,20 @@ def create_app(
                 max_bytes=2 * 1024 * 1024,
             )
 
-        grouped_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        grouped_rows: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         for row_dict in _query_result_to_dicts(q_res):
             rid = str(row_dict["run_id"])
             sid = str(row_dict["eval_suite_id"])
-            grouped_rows.setdefault((rid, sid), []).append(row_dict)
+            dom = str(row_dict.get("domain") or "overall")
+            grouped_rows.setdefault((rid, sid, dom), []).append(row_dict)
 
         internal_series: list[FrontierSeriesItem] = []
-        for (rid, sid), pts in grouped_rows.items():
+        for (rid, sid, dom), pts in grouped_rows.items():
             run_obj = runs_by_id.get(rid)
             exp_obj = exps_by_id.get(run_obj.experiment_id) if run_obj is not None else None
-            points_out: list[FrontierPointItem] = []
+            # Deduplicate identical (step, x) rows within the same (run, suite, domain)
+            # keeping the latest timestamp so duplicate eval flushes never draw vertical spikes.
+            deduped_points: dict[tuple[int, float], FrontierPointItem] = {}
             for p in pts:
                 direct_f = float(p["direct_flops"])
                 all_in_f = float(p["all_in_flops"])
@@ -744,24 +804,25 @@ def create_app(
                     x_val = wall_h
                 else:
                     x_val = direct_f
-                points_out.append(
-                    FrontierPointItem(
-                        step=int(p["step"]),
-                        x=x_val,
-                        bpb=float(p["bpb"]),
-                        direct_flops=direct_f,
-                        all_in_flops=all_in_f,
-                        wallclock_gpu_hours=wall_h,
-                        tokens_seen=int(p["tokens_seen"]),
-                        ts=str(p["ts"]),
-                    )
+                step_int = int(p["step"])
+                deduped_points[(step_int, x_val)] = FrontierPointItem(
+                    step=step_int,
+                    x=x_val,
+                    bpb=float(p["bpb"]),
+                    direct_flops=direct_f,
+                    all_in_flops=all_in_f,
+                    wallclock_gpu_hours=wall_h,
+                    tokens_seen=int(p["tokens_seen"]),
+                    ts=str(p["ts"]),
+                    domain=dom,
                 )
-            points_out.sort(key=lambda item: (item.step, item.x))
+            points_out = sorted(deduped_points.values(), key=lambda item: (item.step, item.x))
             last_phase = str(pts[-1]["schedule_phase"]) if pts else "decayed"
             internal_series.append(
                 FrontierSeriesItem(
                     run_id=rid,
                     eval_suite_id=sid,
+                    domain=dom,
                     experiment_short_code=exp_obj.short_code if exp_obj is not None else None,
                     experiment_title=exp_obj.title if exp_obj is not None else None,
                     axis=exp_obj.axis if exp_obj is not None else None,
@@ -828,6 +889,8 @@ def create_app(
         return FrontierViewResponse(
             eval_suite_id=resolved_suite,
             available_eval_suites=available_suites_ordered,
+            domain=resolved_domain,
+            available_domains=available_domains_ordered,
             x_axis=x_axis,
             bootstrap_mode=bootstrap_mode,
             active_anchor=active_anchor_item,
@@ -880,6 +943,7 @@ def create_app(
                     run_id=rid,
                     experiment_short_code=exp_obj.short_code if exp_obj is not None else None,
                     ts=str(row_dict["ts"]),
+                    status=run_obj.status if run_obj is not None else "completed",
                     is_pareto_frontier=run_obj.is_pareto_frontier if run_obj is not None else False,
                     pretrain_log_ppl=row_dict["pretrain_log_ppl"],
                     eval_log_ppl=row_dict["eval_log_ppl"],
@@ -903,6 +967,7 @@ def create_app(
                     run_id=run_obj.run_id,
                     experiment_short_code=exp_obj.short_code if exp_obj is not None else None,
                     ts=(run_obj.ended_at or run_obj.created_at).isoformat(),
+                    status=run_obj.status,
                     is_pareto_frontier=run_obj.is_pareto_frontier,
                     pretrain_log_ppl=pre_ppl,
                     eval_log_ppl=eval_ppl,
@@ -1963,6 +2028,207 @@ def create_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(exc),
             ) from exc
+
+    # -----------------------------------------------------------------------
+    # 13. Universal Auto-Ingestion (/api/ingest/*) & RSI Dataset Export (/api/export/*)
+    # -----------------------------------------------------------------------
+
+    def _to_ingest_response(rep: Any) -> AutoIngestResponse:
+        return AutoIngestResponse(
+            dry_run=rep.dry_run,
+            files_processed=rep.files_processed,
+            files_skipped_unchanged=rep.files_skipped_unchanged,
+            experiments_created=rep.experiments_created,
+            experiments_updated=rep.experiments_updated,
+            runs_created=rep.runs_created,
+            runs_updated=rep.runs_updated,
+            step_metrics_written=rep.step_metrics_written,
+            eval_results_written=rep.eval_results_written,
+            resource_profiles_written=rep.resource_profiles_written,
+            loss_anomalies_written=rep.loss_anomalies_written,
+            error_events_logged=rep.error_events_logged,
+            incidents_created_or_linked=rep.incidents_created_or_linked,
+            external_models_upserted=rep.external_models_upserted,
+            parquet_files_flushed=rep.parquet_files_flushed,
+            affected_run_ids=list(rep.affected_run_ids),
+            file_results=[
+                AutoIngestFileResultItem(**item.model_dump(mode="json"))
+                for item in rep.file_results
+            ],
+            warnings=list(rep.warnings),
+        )
+
+    @app.get("/api/ingest/status", response_model=AutoIngestStatusResponse)
+    def get_auto_ingest_status() -> AutoIngestStatusResponse:
+        state_path = resolve_path(cfg.auto_ingest.state_file, base_dir)
+        tracked_count = 0
+        if state_path.is_file():
+            try:
+                raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(raw_state, dict):
+                    tracked_count = len(raw_state)
+            except (OSError, json.JSONDecodeError):
+                tracked_count = 0
+        s3_uri = (
+            cfg.artifact_store.remote_uri.strip()
+            if cfg.profile.mode == StorageMode.REMOTE
+            and cfg.artifact_store.remote_uri.strip().startswith("s3://")
+            else ""
+        )
+        return AutoIngestStatusResponse(
+            enabled=cfg.auto_ingest.enabled,
+            watch_dirs=list(cfg.auto_ingest.watch_dirs),
+            include_extensions=list(cfg.auto_ingest.include_extensions),
+            default_eval_suite_id=cfg.auto_ingest.default_eval_suite_id,
+            auto_create_incidents=cfg.auto_ingest.auto_create_incidents,
+            tracked_files_count=tracked_count,
+            state_file=str(state_path),
+            s3_artifacts_uri=s3_uri,
+        )
+
+    @app.post("/api/ingest/upload", response_model=AutoIngestResponse)
+    def ingest_uploaded_artifacts(payload: AutoIngestUploadRequest) -> AutoIngestResponse:
+        axis_enum: ExperimentAxis | None = None
+        if payload.axis is not None and payload.axis.strip():
+            try:
+                axis_enum = ExperimentAxis(payload.axis.strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Invalid axis '{payload.axis}'.",
+                ) from exc
+
+        ingester = UniversalAutoIngester(cfg, base_dir=base_dir, db=db)
+        report = ingester.ingest_artifacts(
+            [
+                IngestArtifactInput(
+                    filename=f.filename,
+                    content=f.content,
+                    format=f.format,
+                )
+                for f in payload.files
+            ],
+            run_id=payload.run_id,
+            experiment_short_code=payload.experiment_short_code,
+            eval_suite_id=payload.eval_suite_id,
+            axis=axis_enum,
+            dry_run=payload.dry_run,
+            auto_create_incidents=payload.auto_create_incidents,
+        )
+        if not payload.dry_run:
+            with reader_lock:
+                reader.refresh()
+        return _to_ingest_response(report)
+
+    @app.post("/api/ingest/scan-path", response_model=AutoIngestResponse)
+    def ingest_scan_path(payload: AutoIngestScanPathRequest) -> AutoIngestResponse:
+        axis_enum: ExperimentAxis | None = None
+        if payload.axis is not None and payload.axis.strip():
+            try:
+                axis_enum = ExperimentAxis(payload.axis.strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Invalid axis '{payload.axis}'.",
+                ) from exc
+
+        target_path = Path(payload.path).expanduser()
+        if not target_path.is_absolute() and base_dir is not None:
+            target_path = (base_dir / target_path).resolve()
+        else:
+            target_path = target_path.resolve()
+
+        if not target_path.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Path does not exist: {target_path}",
+            )
+
+        ingester = UniversalAutoIngester(cfg, base_dir=base_dir, db=db)
+        report = ingester.scan_path(
+            target_path,
+            recursive=payload.recursive,
+            dry_run=payload.dry_run,
+            force=payload.force,
+            eval_suite_id=payload.eval_suite_id,
+            axis=axis_enum,
+        )
+        if not payload.dry_run and report.files_processed > 0:
+            with reader_lock:
+                reader.refresh()
+        return _to_ingest_response(report)
+
+    @app.post("/api/ingest/scan-s3", response_model=AutoIngestResponse)
+    def ingest_scan_s3(payload: AutoIngestScanS3Request) -> AutoIngestResponse:
+        ingester = UniversalAutoIngester(cfg, base_dir=base_dir, db=db)
+        report = ingester.scan_s3_artifacts(
+            prefix=payload.prefix,
+            dry_run=payload.dry_run,
+            force=payload.force,
+            sync_error_events=payload.sync_error_events,
+        )
+        if not payload.dry_run and (report.files_processed > 0 or report.incidents_created_or_linked > 0):
+            with reader_lock:
+                reader.refresh()
+        return _to_ingest_response(report)
+
+    @app.get("/api/export/summary", response_model=DatasetExportSummaryResponse)
+    def get_dataset_export_summary(
+        include_positive: Annotated[bool, Query()] = True,
+        include_negative: Annotated[bool, Query()] = True,
+        include_neutral: Annotated[bool, Query()] = True,
+        include_raw: Annotated[bool, Query()] = True,
+        axis: Annotated[str | None, Query()] = None,
+        max_raw_rows_per_table: Annotated[int, Query(ge=0, le=200_000)] = 5000,
+    ) -> DatasetExportSummaryResponse:
+        opts = DatasetExportOptions(
+            include_positive=include_positive,
+            include_negative=include_negative,
+            include_neutral=include_neutral,
+            include_raw=include_raw,
+            axis=axis,
+            max_raw_rows_per_table=max_raw_rows_per_table,
+        )
+        with reader_lock:
+            exporter = RsiDatasetExporter(cfg, base_dir=base_dir, db=db, telemetry_reader=reader)
+            summary = exporter.get_summary(opts)
+        return DatasetExportSummaryResponse(**summary.model_dump(mode="json"))
+
+    @app.get("/api/export/dataset")
+    def download_rsi_dataset(
+        fmt: Annotated[ExportFormat, Query(alias="format")] = "zip",
+        include_positive: Annotated[bool, Query()] = True,
+        include_negative: Annotated[bool, Query()] = True,
+        include_neutral: Annotated[bool, Query()] = True,
+        include_raw: Annotated[bool, Query()] = True,
+        axis: Annotated[str | None, Query()] = None,
+        max_raw_rows_per_table: Annotated[int, Query(ge=0, le=200_000)] = 5000,
+    ) -> Response:
+        opts = DatasetExportOptions(
+            include_positive=include_positive,
+            include_negative=include_negative,
+            include_neutral=include_neutral,
+            include_raw=include_raw,
+            axis=axis,
+            max_raw_rows_per_table=max_raw_rows_per_table,
+        )
+        with reader_lock:
+            exporter = RsiDatasetExporter(cfg, base_dir=base_dir, db=db, telemetry_reader=reader)
+            raw_bytes, media_type, filename, summary = exporter.serialize_export(
+                fmt=fmt, options=opts
+            )
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        return Response(
+            content=raw_bytes,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Reishi-Export-Records": str(summary.total_records),
+                "X-Reishi-Export-Pairs": str(summary.preference_pairs),
+                "X-Reishi-Export-Sha256": sha256,
+                "X-Reishi-Sealed-Audit-Excluded": "true",
+            },
+        )
 
     # -----------------------------------------------------------------------
     # Optional SPA Static Fallback (registered AFTER all /api/* routes)

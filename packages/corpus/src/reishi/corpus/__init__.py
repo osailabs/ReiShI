@@ -14,6 +14,17 @@ from reishi.corpus.analytics import (
     hamming_distance64,
     verify_packing_attention_mask,
 )
+from reishi.corpus.dataset_export import (
+    EXPORT_SCHEMA_VERSION,
+    DatasetExportOptions,
+    DatasetExportPayload,
+    DatasetExportSummary,
+    ExportFormat,
+    PreferencePairRecord,
+    RsiDatasetExporter,
+    SignalPolarity,
+    SignalRecord,
+)
 from reishi.corpus.flywheel_guard import (
     CollapseRiskLevel,
     DiversityMetrics,
@@ -29,18 +40,27 @@ from reishi.corpus.forensics import (
 )
 
 __all__ = [
+    "EXPORT_SCHEMA_VERSION",
     "BadBatchForensicsIndex",
     "BatchDocumentRef",
     "BatchManifest",
     "CollapseRiskLevel",
     "CorpusWindowRow",
     "CorpusWindowTracker",
+    "DatasetExportOptions",
+    "DatasetExportPayload",
+    "DatasetExportSummary",
     "DedupSummary",
     "DiversityMetrics",
     "DocumentSample",
+    "ExportFormat",
     "FlywheelAuditReport",
     "FlywheelGuard",
     "PackingDiagnostics",
+    "PreferencePairRecord",
+    "RsiDatasetExporter",
+    "SignalPolarity",
+    "SignalRecord",
     "TokenizerDiagnostics",
     "audit_synthetic_flywheel",
     "compute_domain_loss_slope",

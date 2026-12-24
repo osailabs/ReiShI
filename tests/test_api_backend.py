@@ -1615,3 +1615,94 @@ def test_frontier_isolates_eval_suites_and_separates_all_suites(tmp_path: Path) 
         assert len(a["internal_series"]) == 2
         suites_returned = {s["eval_suite_id"]: [p["bpb"] for p in s["points"]] for s in a["internal_series"]}
         assert suites_returned == {"suite_dev": [0.62, 0.54], "suite_zeroshot": [4.25]}
+
+
+def test_frontier_isolates_domains_and_prevents_vertical_spikes(tmp_path: Path) -> None:
+    """Multi-domain eval_results (code/math/web/science/overall) at identical FLOPs must never merge into vertical spikes."""
+    cfg = _make_config(tmp_path)
+    app = create_app(cfg, base_dir=tmp_path)
+    repo = ArchiveRepository(app.state.db)
+
+    _seed_prereqs(
+        repo,
+        suite_id="osai_stem_4dom_v1",
+        snapshot_id="snap_dom",
+        fingerprint_hash="fp_dom",
+    )
+    exp, _ = repo.create_experiment(
+        ExperimentCreate(
+            title="Multi-domain stem eval",
+            axis=ExperimentAxis.ARCHITECTURE,
+            hypothesis="Per-domain BPB isolation prevents vertical sawtooth spikes.",
+            minimal_diff_summary="test",
+            base_git_sha="e" * 40,
+            config_json={"lr": 1e-3},
+        )
+    )
+    run = repo.create_run(
+        RunCreate(
+            run_id="exp0008-e1-r1-stem50m",
+            experiment_id=exp.experiment_id,
+            fingerprint_hash="fp_dom",
+            dataset_snapshot_id="snap_dom",
+            runner_adapter="bare_metal_torchrun",
+            hardware_sku="1xRTX-PRO-6000",
+            tier=RunTier.T2_SWEEP,
+            n_active_params=100_000_000,
+            n_total_params=100_000_000,
+            target_tokens=50_000_000,
+        )
+    )
+    now_iso = datetime.now(UTC).isoformat()
+    rows = []
+    for step, flops, vals in [
+        (381, 2.202e16, {"overall": 1.0936, "code": 0.4753, "math": 1.2905, "science": 1.2389, "web": 1.3695}),
+        (763, 4.410e16, {"overall": 1.0337, "code": 0.4340, "math": 1.2256, "science": 1.1342, "web": 1.3411}),
+    ]:
+        for dom, bpb_val in vals.items():
+            rows.append(
+                {
+                    "run_id": run.run_id,
+                    "step": step,
+                    "ts": now_iso,
+                    "eval_suite_id": "osai_stem_4dom_v1",
+                    "domain": dom,
+                    "metric_name": "bpb",
+                    "value": bpb_val,
+                    "direct_flops": flops,
+                    "all_in_flops": flops,
+                    "wallclock_gpu_hours": 0.25 if step == 381 else 0.50,
+                    "tokens_seen": 25_000_000 if step == 381 else 50_000_000,
+                }
+            )
+    _write_telemetry(cfg, tmp_path, "eval_results", rows)
+
+    with TestClient(app) as client:
+        # Default resolves strictly to `overall` — NO 0.43 code / 1.37 web vertical spike!
+        default_resp = client.get("/api/views/frontier")
+        assert default_resp.status_code == 200
+        d = default_resp.json()
+        assert d["domain"] == "overall"
+        assert d["available_domains"][0] == "overall"
+        assert set(d["available_domains"]) == {"overall", "code", "math", "science", "web"}
+        assert len(d["internal_series"]) == 1
+        assert d["internal_series"][0]["domain"] == "overall"
+        assert [p["bpb"] for p in d["internal_series"][0]["points"]] == [1.0936, 1.0337]
+
+        # Explicit domain=code isolates strictly to code
+        code_resp = client.get("/api/views/frontier?domain=code")
+        assert code_resp.status_code == 200
+        c = code_resp.json()
+        assert c["domain"] == "code"
+        assert len(c["internal_series"]) == 1
+        assert [p["bpb"] for p in c["internal_series"][0]["points"]] == [0.4753, 0.4340]
+
+        # Explicit domain=__all__ separates each domain into its own clean series (5 series, 2 pts each)
+        all_dom_resp = client.get("/api/views/frontier?domain=__all__")
+        assert all_dom_resp.status_code == 200
+        ad = all_dom_resp.json()
+        assert len(ad["internal_series"]) == 5
+        by_dom = {s["domain"]: [p["bpb"] for p in s["points"]] for s in ad["internal_series"]}
+        assert by_dom["overall"] == [1.0936, 1.0337]
+        assert by_dom["code"] == [0.4753, 0.4340]
+        assert by_dom["web"] == [1.3695, 1.3411]

@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import { reishiApi } from './api/client';
 import type { HealthResponse } from './api/types';
+import { AutoIngestModal } from './components/AutoIngestModal';
+import { DatasetExportModal } from './components/DatasetExportModal';
 import { ErrorBanner } from './components/ErrorBanner';
 import { TopStatusBar } from './components/TopStatusBar';
 import { ArchiveView } from './views/ArchiveView';
@@ -52,6 +54,8 @@ export function App() {
   const [healthLoading, setHealthLoading] = useState(true);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [autoIngestOpen, setAutoIngestOpen] = useState(false);
+  const [datasetExportOpen, setDatasetExportOpen] = useState(false);
 
   const fetchHealth = useCallback(async () => {
     setHealthLoading(true);
@@ -72,26 +76,28 @@ export function App() {
     void fetchHealth();
   }, [fetchHealth]);
 
-  const handleGlobalRefresh = () => {
+  const handleGlobalRefresh = useCallback(() => {
     void fetchHealth();
     setRefreshToken((prev) => prev + 1);
-  };
+  }, [fetchHealth]);
 
   return (
-    <div className="min-h-screen bg-obsidian-950 telemetry-grid-bg text-slate-100">
+    <div className="min-h-screen telemetry-grid-bg text-slate-100">
       <TopStatusBar
         health={health}
         connected={connected}
         loading={healthLoading}
         onRefresh={handleGlobalRefresh}
+        onOpenAutoIngest={() => setAutoIngestOpen(true)}
+        onOpenDatasetExport={() => setDatasetExportOpen(true)}
       />
 
-      {/* Navigation Tabs */}
+      {/* Sleek Editorial Navigation Strip */}
       <nav
         aria-label="Primary views"
-        className="border-b border-slate-800/80 bg-obsidian-900/75 backdrop-blur"
+        className="border-b border-white/[0.06] bg-[#06070a]/85 backdrop-blur-md"
       >
-        <div className="mx-auto flex max-w-[1600px] gap-1 overflow-x-auto px-4 sm:px-6">
+        <div className="mx-auto flex max-w-[1600px] items-center gap-1 overflow-x-auto px-4 py-1.5 sm:px-6">
           {NAV_ITEMS.map((item) => {
             const active = activeTab === item.id;
             return (
@@ -101,13 +107,13 @@ export function App() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => setActiveTab(item.id)}
-                className={`inline-flex shrink-0 items-center gap-2 border-b-2 px-3.5 py-2.5 text-xs font-medium transition ${
+                className={`inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                   active
-                    ? 'border-cyan-400 text-cyan-200'
-                    : 'border-transparent text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                    ? 'bg-white/[0.08] text-white ring-1 ring-white/[0.12]'
+                    : 'text-slate-400 hover:bg-white/[0.03] hover:text-slate-200'
                 }`}
               >
-                {item.icon}
+                <span className={active ? 'text-[#93b4ff]' : 'text-slate-500'}>{item.icon}</span>
                 {item.label}
               </button>
             );
@@ -115,9 +121,9 @@ export function App() {
         </div>
       </nav>
 
-      <main className="mx-auto max-w-[1600px] px-4 py-5 sm:px-6">
+      <main className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6">
         {healthError && (
-          <div className="mb-4">
+          <div className="mb-5">
             <ErrorBanner
               title="Backend Health Check Failed (/api/health)"
               message={healthError}
@@ -134,6 +140,16 @@ export function App() {
         {activeTab === 'notebooks' && <NotebooksView refreshToken={refreshToken} />}
         {activeTab === 'audit' && <AuditInfraView refreshToken={refreshToken} />}
       </main>
+
+      <AutoIngestModal
+        open={autoIngestOpen}
+        onClose={() => setAutoIngestOpen(false)}
+        onIngested={handleGlobalRefresh}
+      />
+      <DatasetExportModal
+        open={datasetExportOpen}
+        onClose={() => setDatasetExportOpen(false)}
+      />
     </div>
   );
 }

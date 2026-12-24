@@ -18,10 +18,12 @@ from reishi.common.enums import (
     HardwareValidityFlag,
     RunStatus,
     RunTier,
+    StorageMode,
     Verdict,
 )
 from reishi.common.flops import PowerLawFrontier
 from reishi.common.paths import resolve_path
+from reishi.connectors.auto_ingest import UniversalAutoIngester
 from reishi.orchestrator.budget_and_reaper import (
     BudgetEnforcer,
     detect_deadlocked_runs,
@@ -46,6 +48,8 @@ class DaemonTickReport(BaseModel):
     gc_deleted_artifacts: list[str] = Field(default_factory=list)
     gc_freed_bytes: int = Field(default=0, ge=0)
     budget_status: dict[str, Any] = Field(default_factory=dict)
+    auto_ingested_files: int = Field(default=0, ge=0)
+    auto_ingested_runs: list[str] = Field(default_factory=list)
     watchdog_alerts: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 
@@ -422,8 +426,43 @@ class ReishiDaemon:
         gc_deleted: list[str] = []
         gc_freed_bytes = 0
         budget_status: dict[str, Any] = {}
+        auto_ingested_files = 0
+        auto_ingested_runs: list[str] = []
         alerts: list[str] = []
         errors: list[str] = []
+
+        if self._cfg.auto_ingest.enabled:
+            has_local_watch = bool(self._cfg.auto_ingest.watch_dirs)
+            has_s3_artifacts = (
+                self._cfg.profile.mode == StorageMode.REMOTE
+                and self._cfg.artifact_store.remote_uri.strip().startswith("s3://")
+            )
+            if has_local_watch or has_s3_artifacts:
+                try:
+                    ingester = UniversalAutoIngester(
+                        self._cfg,
+                        base_dir=self._base_dir,
+                        db=self._db,
+                    )
+                    if has_local_watch:
+                        ingest_rep = ingester.scan_configured_watch_dirs(dry_run=False)
+                        auto_ingested_files += ingest_rep.files_processed
+                        for rid in ingest_rep.affected_run_ids:
+                            if rid not in auto_ingested_runs:
+                                auto_ingested_runs.append(rid)
+                    if has_s3_artifacts:
+                        s3_rep = ingester.scan_s3_artifacts(
+                            dry_run=False,
+                            sync_error_events=True,
+                        )
+                        auto_ingested_files += s3_rep.files_processed
+                        for rid in s3_rep.affected_run_ids:
+                            if rid not in auto_ingested_runs:
+                                auto_ingested_runs.append(rid)
+                    if auto_ingested_files > 0:
+                        self._telemetry_reader.refresh()
+                except Exception as exc:
+                    errors.append(f"auto_ingest: {exc}")
 
         try:
             self._reap_deadlocks(ref_now, reaped_runs, alerts)
@@ -454,6 +493,8 @@ class ReishiDaemon:
             gc_deleted_artifacts=gc_deleted,
             gc_freed_bytes=gc_freed_bytes,
             budget_status=budget_status,
+            auto_ingested_files=auto_ingested_files,
+            auto_ingested_runs=auto_ingested_runs,
             watchdog_alerts=alerts,
             errors=errors,
         )

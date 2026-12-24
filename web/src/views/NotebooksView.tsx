@@ -137,8 +137,8 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
       <div className="telemetry-panel flex flex-wrap items-center justify-between gap-3 p-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
-            <BookOpen className="h-4 w-4 text-cyan-400" />
-            <h2 className="text-sm font-semibold text-slate-100">Notebook Workbench</h2>
+            <BookOpen className="h-4 w-4 text-[#93b4ff]" />
+            <h2 className="text-sm font-medium tracking-tight text-white">Notebook Workbench</h2>
           </div>
           {gateway ? (
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -245,10 +245,10 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
         <div className="grid gap-5 xl:grid-cols-12">
           {/* Notebook List */}
           <div className="telemetry-panel overflow-hidden xl:col-span-3">
-            <div className="border-b border-slate-800 px-3.5 py-2.5 text-xs font-semibold text-slate-200">
+            <div className="border-b border-white/[0.075] px-3.5 py-2.5 text-xs font-medium text-slate-200">
               Notebooks ({notebooks.length})
             </div>
-            <div className="divide-y divide-slate-800/70">
+            <div className="divide-y divide-white/[0.05]">
               {notebooks.map((nb) => {
                 const active = nb.notebook_id === selectedId;
                 return (
@@ -258,8 +258,8 @@ export function NotebooksView({ refreshToken }: NotebooksViewProps) {
                     onClick={() => setSelectedId(nb.notebook_id)}
                     className={`w-full px-3.5 py-3 text-left transition ${
                       active
-                        ? 'border-l-2 border-cyan-400 bg-cyan-500/10'
-                        : 'hover:bg-obsidian-850/70'
+                        ? 'border-l-2 border-[#93b4ff] bg-[#93b4ff]/[0.08]'
+                        : 'hover:bg-white/[0.025]'
                     }`}
                   >
                     <div className="truncate text-xs font-semibold text-slate-100">

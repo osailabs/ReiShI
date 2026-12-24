@@ -32,11 +32,13 @@ export interface FrontierPoint {
   wallclock_gpu_hours: number;
   tokens_seen: number;
   ts: string;
+  domain?: string;
 }
 
 export interface FrontierInternalSeries {
   run_id: string;
   eval_suite_id?: string | null;
+  domain?: string | null;
   experiment_short_code: string | null;
   experiment_title: string | null;
   axis: string | null;
@@ -76,6 +78,8 @@ export interface WaterfallItem {
 export interface FrontierViewResponse {
   eval_suite_id: string;
   available_eval_suites?: string[];
+  domain?: string;
+  available_domains?: string[];
   x_axis: FrontierXAxis;
   bootstrap_mode: boolean;
   active_anchor: FrontierAnchor | null;
@@ -88,6 +92,7 @@ export interface MonorepoPoint {
   run_id: string;
   experiment_short_code: string | null;
   ts: string;
+  status?: string;
   is_pareto_frontier: boolean;
   pretrain_log_ppl: number | null;
   eval_log_ppl: number | null;
@@ -568,3 +573,117 @@ export const IDEA_STATUSES = [
   'skipped_duplicate',
   'deferred',
 ] as const;
+
+export type IngestFormat = 'auto' | 'log' | 'json' | 'jsonl' | 'yaml' | 'toml' | 'csv' | 'tsv';
+export type DatasetExportFormat = 'zip' | 'jsonl' | 'sft' | 'dpo';
+
+export interface IngestFilePayload {
+  filename: string;
+  content: string;
+  format?: IngestFormat;
+}
+
+export interface AutoIngestUploadRequest {
+  files: IngestFilePayload[];
+  run_id?: string;
+  experiment_short_code?: string;
+  eval_suite_id?: string;
+  axis?: string;
+  dry_run?: boolean;
+  auto_create_incidents?: boolean;
+}
+
+export interface AutoIngestScanPathRequest {
+  path: string;
+  recursive?: boolean;
+  dry_run?: boolean;
+  force?: boolean;
+  eval_suite_id?: string;
+  axis?: string;
+}
+
+export interface AutoIngestScanS3Request {
+  prefix?: string;
+  dry_run?: boolean;
+  force?: boolean;
+  sync_error_events?: boolean;
+}
+
+export interface AutoIngestFileResultItem {
+  filename: string;
+  detected_format: string;
+  run_id: string;
+  experiment_short_code: string | null;
+  skipped_unchanged: boolean;
+  step_metrics_rows: number;
+  eval_results_rows: number;
+  resource_profile_rows: number;
+  loss_anomalies_rows: number;
+  incidents_created_or_linked: number;
+  error_events_logged: number;
+  external_models_upserted: number;
+  warnings: string[];
+}
+
+export interface AutoIngestResponse {
+  dry_run: boolean;
+  files_processed: number;
+  files_skipped_unchanged: number;
+  experiments_created: number;
+  experiments_updated: number;
+  runs_created: number;
+  runs_updated: number;
+  step_metrics_written: number;
+  eval_results_written: number;
+  resource_profiles_written: number;
+  loss_anomalies_written: number;
+  error_events_logged: number;
+  incidents_created_or_linked: number;
+  external_models_upserted: number;
+  parquet_files_flushed: number;
+  affected_run_ids: string[];
+  file_results: AutoIngestFileResultItem[];
+  warnings: string[];
+}
+
+export interface AutoIngestStatusResponse {
+  enabled: boolean;
+  watch_dirs: string[];
+  include_extensions: string[];
+  default_eval_suite_id: string;
+  auto_create_incidents: boolean;
+  tracked_files_count: number;
+  state_file: string;
+  s3_artifacts_uri?: string;
+}
+
+export interface DatasetExportSummaryResponse {
+  export_schema_version: string;
+  lab_name: string;
+  sealed_audit_excluded: boolean;
+  total_records: number;
+  positive_signals: number;
+  negative_signals: number;
+  neutral_signals: number;
+  sft_examples: number;
+  preference_pairs: number;
+  experiments_count: number;
+  runs_count: number;
+  incidents_count: number;
+  error_events_count: number;
+  anomalies_count: number;
+  journal_entries_count: number;
+  skeptic_reviews_count: number;
+  raw_telemetry_rows: number;
+  counts_by_record_type: Record<string, number>;
+  counts_by_polarity: Record<string, number>;
+  generated_at: string;
+}
+
+export interface DatasetDownloadResult {
+  blob: Blob;
+  filename: string;
+  recordCount: number;
+  pairCount: number;
+  sha256: string | null;
+}

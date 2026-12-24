@@ -113,8 +113,44 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
     }
   };
 
+  const openIncidentsCount = incidents.filter(
+    (inc) => inc.status === 'open' || inc.status === 'investigating' || inc.status === 'regressed',
+  ).length;
+  const resolvedIncidentsCount = incidents.filter(
+    (inc) => inc.status === 'resolved' || inc.status === 'mitigated',
+  ).length;
+  const totalOccurrences = incidents.reduce((acc, inc) => acc + (inc.occurrence_count ?? 1), 0);
+
   return (
     <div className="space-y-5">
+      {/* Live Incident Feedback Signal Strip */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="telemetry-kpi-card px-4 py-3">
+          <div className="prime-axis-kicker">TOTAL INCIDENTS</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
+            {incidents.length}
+          </div>
+        </div>
+        <div className="telemetry-kpi-card px-4 py-3">
+          <div className="prime-axis-kicker text-rose-400/90">OPEN / ACTIVE (-)</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-rose-300 tabular-nums">
+            {openIncidentsCount}
+          </div>
+        </div>
+        <div className="telemetry-kpi-card px-4 py-3">
+          <div className="prime-axis-kicker text-emerald-400/90">RESOLVED WITH FIX (+)</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
+            {resolvedIncidentsCount}
+          </div>
+        </div>
+        <div className="telemetry-kpi-card px-4 py-3">
+          <div className="prime-axis-kicker text-amber-400/90">TOTAL OCCURRENCES</div>
+          <div className="mt-1 font-mono text-xl font-semibold text-amber-200 tabular-nums">
+            {totalOccurrences}
+          </div>
+        </div>
+      </div>
+
       {/* Header / Filters */}
       <div className="telemetry-panel flex flex-wrap items-center justify-between gap-3 p-4">
         <div className="flex flex-wrap items-center gap-2">
@@ -349,10 +385,10 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
 
       {/* Table */}
       <div className="telemetry-panel overflow-hidden">
-        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-white/[0.075] px-4 py-3.5">
           <div className="flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 text-amber-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <h2 className="text-sm font-medium tracking-tight text-white">
               Engineering Incident &amp; Error Memory ({incidents.length})
             </h2>
           </div>
@@ -373,7 +409,7 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 bg-obsidian-950/70 font-mono text-[10px] uppercase text-slate-400">
+              <thead className="border-b border-white/[0.075] bg-black/50 font-mono text-[10px] tracking-wider uppercase text-slate-400">
                 <tr>
                   <th className="px-4 py-2.5">Code</th>
                   <th className="px-4 py-2.5">Title &amp; Symptoms</th>
@@ -384,9 +420,9 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
                   <th className="px-4 py-2.5 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70 text-[11px]">
+              <tbody className="divide-y divide-white/[0.05] text-[11px]">
                 {incidents.map((inc) => (
-                  <tr key={inc.incident_id ?? inc.short_code} className="hover:bg-obsidian-850/60">
+                  <tr key={inc.incident_id ?? inc.short_code} className="transition hover:bg-white/[0.025]">
                     <td className="px-4 py-3 font-mono font-semibold text-amber-300 whitespace-nowrap">
                       {inc.short_code}
                     </td>

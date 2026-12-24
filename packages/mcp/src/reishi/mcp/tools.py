@@ -38,6 +38,8 @@ from reishi.common.flops import (
 )
 from reishi.common.paths import classify_code_zone, resolve_path
 from reishi.common.provenance import compute_config_hash
+from reishi.connectors.auto_ingest import IngestArtifactInput, UniversalAutoIngester
+from reishi.corpus.dataset_export import DatasetExportOptions, ExportFormat, RsiDatasetExporter
 from reishi.eval.metrics import ArchiveNoiseModel
 from reishi.mcp.charts import ChartRenderResult, ChartView, FrontierXAxis, render_frontier_chart
 from reishi.mcp.context import build_research_context
@@ -2003,6 +2005,111 @@ class ReishiMcpService:
             "created_at": created_at,
         }
         return self._store_idem("request_promotion", idem_key, out)
+
+    def auto_ingest_artifacts(
+        self,
+        *,
+        idempotency_key: str,
+        files: list[dict[str, Any]] | None = None,
+        scan_path: str | None = None,
+        scan_s3: bool = False,
+        s3_prefix: str = "runs/",
+        sync_error_events: bool = True,
+        run_id: str | None = None,
+        eval_suite_id: str | None = None,
+        axis: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Auto-ingest logs, JSON/JSONL, YAML, TOML, CSV, or remote S3 run logs into archive & Parquet telemetry."""
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("auto_ingest_artifacts", idem_key)
+        if cached is not None:
+            return cached
+
+        axis_enum = ExperimentAxis(axis) if axis else None
+        ingester = UniversalAutoIngester(self.cfg, base_dir=self.base_dir, db=self.write_db)
+        if scan_s3:
+            report = ingester.scan_s3_artifacts(
+                prefix=s3_prefix,
+                dry_run=dry_run,
+                sync_error_events=sync_error_events,
+            )
+        elif scan_path:
+            report = ingester.scan_path(
+                resolve_path(scan_path, self.base_dir),
+                dry_run=dry_run,
+                eval_suite_id=eval_suite_id,
+                axis=axis_enum,
+            )
+        elif files:
+            inputs = [
+                IngestArtifactInput(
+                    filename=str(item["filename"]),
+                    content=str(item["content"]),
+                    format=item.get("format", "auto"),
+                )
+                for item in files
+            ]
+            report = ingester.ingest_artifacts(
+                inputs,
+                run_id=run_id,
+                eval_suite_id=eval_suite_id,
+                axis=axis_enum,
+                dry_run=dry_run,
+            )
+        else:
+            report = ingester.scan_configured_watch_dirs(dry_run=dry_run)
+
+        if not dry_run:
+            self._refresh_telemetry()
+        out = report.model_dump(mode="json")
+        return self._store_idem("auto_ingest_artifacts", idem_key, out)
+
+    def export_rsi_dataset(
+        self,
+        *,
+        output_path: str | None = None,
+        fmt: ExportFormat = "zip",
+        include_positive: bool = True,
+        include_negative: bool = True,
+        include_neutral: bool = True,
+        include_raw: bool = True,
+        axis: str | None = None,
+        max_raw_rows_per_table: int = 5000,
+    ) -> dict[str, Any]:
+        """Return live RSI signal counts and optionally export a labelled dataset bundle (excludes sealed_audit)."""
+        opts = DatasetExportOptions(
+            include_positive=include_positive,
+            include_negative=include_negative,
+            include_neutral=include_neutral,
+            include_raw=include_raw,
+            axis=axis,
+            max_raw_rows_per_table=max_raw_rows_per_table,
+        )
+        exporter = RsiDatasetExporter(
+            self.cfg,
+            base_dir=self.base_dir,
+            db=self.read_db,
+            telemetry_reader=self.telemetry,
+        )
+        if not output_path:
+            summary = exporter.get_summary(opts)
+            return {
+                "exported": False,
+                "summary": summary.model_dump(mode="json"),
+            }
+        written_path, summary, sha256 = exporter.write_export_to_path(
+            resolve_path(output_path, self.base_dir),
+            fmt=fmt,
+            options=opts,
+        )
+        return {
+            "exported": True,
+            "output_path": str(written_path),
+            "format": fmt,
+            "sha256": sha256,
+            "summary": summary.model_dump(mode="json"),
+        }
 
 
 __all__ = ["ReishiMcpService"]

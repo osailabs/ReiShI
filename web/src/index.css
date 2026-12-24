@@ -7,8 +7,10 @@
   body,
   #root {
     min-height: 100%;
-    background-color: #070a0f;
-    color: #e2e8f0;
+    background-color: #040507;
+    color: #e5e7eb;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 }
 
@@ -17,55 +19,87 @@
 }
 
 .telemetry-panel {
-  @apply rounded-xl border border-slate-800/80 bg-obsidian-900/90 shadow-lg shadow-black/20 backdrop-blur-sm;
+  background-color: #090b0f;
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  border-radius: 0.75rem;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.03),
+    0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.telemetry-kpi-card {
+  background-color: #080a0e;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 0.75rem;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.telemetry-kpi-card:hover {
+  border-color: rgba(147, 180, 255, 0.22);
+  background-color: #0b0e14;
 }
 
 .prime-chart-stage {
   background-color: #000000;
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.085);
   border-radius: 0.75rem;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 16px 40px rgba(0, 0, 0, 0.55);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.035),
+    0 18px 44px rgba(0, 0, 0, 0.72);
 }
 
 .prime-axis-kicker {
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  letter-spacing: 0.1em;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: #9ca3af;
+  color: #8b95a7;
+}
+
+.prime-editorial-caption {
+  font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #8b95a7;
 }
 
 .telemetry-input {
-  @apply rounded-lg border border-slate-700/80 bg-obsidian-950 px-3 py-1.5 text-sm text-slate-100 placeholder-slate-500 transition focus:border-cyan-500/70 focus:outline-none focus:ring-1 focus:ring-cyan-500/40;
+  @apply rounded-lg border border-white/10 bg-[#050608] px-3 py-1.5 text-sm text-slate-100 placeholder-slate-500 transition focus:border-[#93b4ff]/60 focus:outline-none focus:ring-1 focus:ring-[#93b4ff]/30;
 }
 
 .telemetry-btn-primary {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-cyan-500/90 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50;
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#93b4ff] px-3.5 py-1.5 text-xs font-semibold text-[#04060b] shadow-sm shadow-[#93b4ff]/20 transition hover:bg-[#adc6ff] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-45;
 }
 
 .telemetry-btn-secondary {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700/80 bg-obsidian-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-obsidian-750 disabled:cursor-not-allowed disabled:opacity-50;
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-white/20 hover:bg-white/[0.07] hover:text-white disabled:cursor-not-allowed disabled:opacity-45;
+}
+
+.telemetry-btn-subtle {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#93b4ff]/25 bg-[#93b4ff]/10 px-3 py-1.5 text-xs font-medium text-[#b9d0ff] transition hover:border-[#93b4ff]/45 hover:bg-[#93b4ff]/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-45;
 }
 
 .telemetry-grid-bg {
+  background-color: #040507;
   background-image:
-    linear-gradient(to right, rgba(30, 41, 59, 0.22) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(30, 41, 59, 0.22) 1px, transparent 1px);
-  background-size: 40px 40px;
+    radial-gradient(ellipse 80% 42% at 50% -12%, rgba(147, 180, 255, 0.075), transparent 68%),
+    radial-gradient(ellipse 40% 25% at 88% 0%, rgba(16, 185, 129, 0.035), transparent 60%);
 }
 
 /* Custom subtle scrollbars */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-track {
-  background: #070a0f;
+  background: #050608;
 }
 ::-webkit-scrollbar-thumb {
-  background: #223047;
-  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: rgba(255, 255, 255, 0.22);
 }
