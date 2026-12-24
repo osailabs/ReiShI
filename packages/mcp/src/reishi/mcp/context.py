@@ -807,7 +807,18 @@ def build_research_context(
                 log_events=False,
                 limit_findings=10,
             )
+            evidence = {
+                rid: summary.telemetry_evidence for rid, summary in report.run_summaries.items()
+                if summary.telemetry_evidence is not None
+            }
             integrity_guard = {
+                "telemetry": {
+                    "runs_with_eval_conflicts": sum(ev.has_eval_conflicts for ev in evidence.values()),
+                    "runs_missing_eval_totals": sum(bool(ev.eval_missing_totals) for ev in evidence.values()),
+                    "runs_without_evals": sum(not ev.rows_by_table["eval_results"] for ev in evidence.values()),
+                    "inspect_with": "get_run_evidence",
+                    "conflict_run_ids": [rid for rid, ev in evidence.items() if ev.has_eval_conflicts][:5],
+                },
                 "overall_trust_score": report.overall_trust_score,
                 "critical_count": report.critical_count,
                 "warning_count": report.warning_count,
@@ -849,8 +860,8 @@ def build_research_context(
             }
         finally:
             auditor.close()
-    except Exception:
-        integrity_guard = None
+    except Exception as exc:
+        integrity_guard = {"trust_status": "unavailable", "error_type": type(exc).__name__}
 
     thread_saturation: dict[str, Any] | None = None
     try:

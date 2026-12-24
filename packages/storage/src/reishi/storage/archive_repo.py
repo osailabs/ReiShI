@@ -1431,7 +1431,7 @@ class ArchiveRepository:
     # Idempotent Registry & Backfill Upserts
     # -----------------------------------------------------------------------
 
-    def upsert_eval_suite(self, data: EvalSuiteCreate) -> EvalSuite:
+    def upsert_eval_suite(self, data: EvalSuiteCreate, *, update_existing: bool = True) -> EvalSuite:
         """Idempotently create or update an `EvalSuite` record."""
         with self._db.session() as session:
             suite = session.get(EvalSuite, data.eval_suite_id)
@@ -1446,7 +1446,7 @@ class ArchiveRepository:
                     notes=data.notes,
                 )
                 session.add(suite)
-            else:
+            elif update_existing:
                 suite.suite_kind = data.suite_kind
                 suite.manifest_sha256 = data.manifest_sha256
                 suite.cutoff_date = data.cutoff_date
@@ -1457,7 +1457,7 @@ class ArchiveRepository:
             session.refresh(suite)
             return suite
 
-    def upsert_dataset_snapshot(self, data: DatasetSnapshotCreate) -> DatasetSnapshot:
+    def upsert_dataset_snapshot(self, data: DatasetSnapshotCreate, *, update_existing: bool = True) -> DatasetSnapshot:
         """Idempotently create or update a `DatasetSnapshot` record."""
         with self._db.session() as session:
             snap = session.get(DatasetSnapshot, data.snapshot_id)
@@ -1484,7 +1484,7 @@ class ArchiveRepository:
                     upstream_prep_flops=data.upstream_prep_flops,
                 )
                 session.add(snap)
-            else:
+            elif update_existing:
                 snap.name = data.name
                 snap.hf_repo_id = data.hf_repo_id
                 snap.hf_revision_sha = data.hf_revision_sha
@@ -1507,7 +1507,7 @@ class ArchiveRepository:
             session.refresh(snap)
             return snap
 
-    def upsert_env_fingerprint(self, data: EnvFingerprintCreate) -> EnvFingerprint:
+    def upsert_env_fingerprint(self, data: EnvFingerprintCreate, *, update_existing: bool = True) -> EnvFingerprint:
         """Idempotently create or update an `EnvFingerprint` record."""
         with self._db.session() as session:
             env = session.get(EnvFingerprint, data.fingerprint_hash)
@@ -1533,7 +1533,7 @@ class ArchiveRepository:
                     verified_at=data.verified_at,
                 )
                 session.add(env)
-            else:
+            elif update_existing:
                 env.hardware_sku = data.hardware_sku
                 env.accelerator_family = data.accelerator_family.value
                 env.framework_backend = data.framework_backend.value

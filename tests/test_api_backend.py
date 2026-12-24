@@ -819,7 +819,7 @@ def test_ephemeral_worker_relay_e2e_and_security(tmp_path: Path) -> None:
                         "all_in_flops": 2e14,
                         "wallclock_gpu_hours": 0.02,
                         "train_loss": 2.9,
-                        "train_bpb": 1.5,
+                        "step_time_ms": 125.5,
                         "lr": 3e-4,
                     }
                 ],
@@ -833,7 +833,13 @@ def test_ephemeral_worker_relay_e2e_and_security(tmp_path: Path) -> None:
         tel_b = client.get(f"/api/runs/{run_b.run_id}/telemetry").json()
         assert len(tel_a["step_metrics"]) == 1
         assert tel_a["step_metrics"][0]["run_id"] == run_a.run_id
-        assert tel_b["step_metrics"] == []
+        assert tel_a["step_metrics"][0]["train_bpb"] is None
+        assert len(tel_a["resource_profiles"]) == 1
+        timing = tel_a["resource_profiles"][0]
+        assert timing["step_time_ms"] == 125.5 and timing["step"] == 10
+        assert timing["node_id"] == "colab-worker-a"
+        assert timing["hardware_sku"] == run_a.hardware_sku
+        assert tel_b["step_metrics"] == tel_b["resource_profiles"] == []
 
         # Cross-run spoofing rejected (worker B cannot upload to worker A's run)
         spoof_node = client.post(

@@ -134,6 +134,48 @@ Compact diagnostic report for a single run scored against its phase-matched arch
 * **Inputs:** `{ "run_id": "...", "reference_anchor_id"?: "..." }`
 * **Outputs:** Provenance + `env_fingerprint` match status, pre-flight flags (`causality_check_passed`, `gradcheck_passed`, `mup_check_passed`, `touches_protected_paths`), `hardware_validity_flag`, iso-FLOP / iso-wallclock / iso-token deltas, $M_{\text{FLOP}}$ and $M_{\text{wallclock}}$ with CIs (flagged if wallclock is hardware-confounded), shift-vs-slope tag, resource bottleneck summary, top-3 anomalies, and monorepo pretrain/eval log-PPL + BPB.
 
+#### `get_run_evidence`
+
+Retrieve a bounded page of measurements for an archived run or a run logged directly
+by the SDK. This read-only tool works without an idempotency key.
+
+| Argument | Behavior |
+| --- | --- |
+| `run_id` | Required. An SDK-only run has null archive provenance. |
+| `table` | Defaults to `eval_results`. Accepts all eleven table names from `coverage.rows_by_table`. |
+| `start_step`, `end_step` | Inclusive bounds on steps. Corpus windows must overlap this range. Kernel benchmarks have no step and reject these filters. |
+| `eval_suite_id`, `domain`, `issues_only` | Evaluation filters. Issue rows have invalid arithmetic or metadata, a mismatched score, or conflicting values at the same checkpoint and protocol. |
+| `limit`, `offset` | Defaults to 20 and 0. Limit is 1–100, subject to configured SQL row and byte caps. |
+
+`coverage` counts all eleven run-scoped tables and reports sample counts alongside
+throughput, gradient and step-time statistics. This covers the whole run regardless
+of page filters. Resource samples can include multiple ranks per step. A missing
+sample has no percentile. `refreshed_at` reports the reader's last refresh time.
+Use `refresh_telemetry_cache` when a remote cache may predate the latest flush.
+
+Rows are newest step first. Corpus windows use their end step and kernel benchmarks use their timestamp. Pass `next_offset` back with the same filters to continue.
+Offsets apply to unchanged data. For a live run, pin `end_step` while paging.
+If a single row exceeds the byte cap, `page_byte_limit_exceeded` is true. Request
+fewer columns through `query_metrics_sql` on the indicated `source`.
+
+`v_eval_evidence` recomputes BPB as `nll_sum / (byte_count * ln(2))` and
+log-perplexity as `nll_sum / token_count`. A difference exceeding
+`0.000001 + 0.00001 * abs(recomputed_value)` is a mismatch. The five arithmetic
+states are `consistent`, `mismatch`, `invalid`, `missing_totals` and `unsupported`.
+`invalid_metadata` and `conflicting_values` are independent flags and may overlap
+any arithmetic state. Identical arithmetic cannot establish holdout independence,
+dataset identity or reproducibility. Check the suite manifest, harness revision,
+tokenizer, seed and checkpoint separately. Importer-generated identifiers leave
+unavailable source hashes and seeds null in the evidence report.
+
+The integrity auditor logs content-deduplicated snapshots for completed, failed or
+pruned runs with telemetry. It marks incomplete detail scans and avoids evaluating a
+partial curve as a final result. The skeptic lists checks without observations in
+`unobserved_checks`. Missing optional checks alone do not change promotion policy.
+Before launching a local bare-metal command, the daemon calls the runner preflight
+gate on declared paths. The standard adapter checks zone governance. Mathematical
+checks require their corresponding inputs and are only reported when recorded.
+
 #### `check_idea_prior_art` *(Mandatory Pre-Execution Novelty & Precedent Gate)*
 Compares any newly proposed idea (agent-generated or dropped into `idea_inbox`) against the entire Research Archive to determine whether it has already been tried, surface the closest prior example of how it was attempted, or confirm it is genuinely novel.
 * **Inputs:**
@@ -241,7 +283,8 @@ Archive-as-Baseline decision engine for a running or completed run.
 * **Outputs:**
   ```json
   {
-    "recommendation": "kill | continue | extend_in_flight | fork_wsd_cooldown | scale_next_tier | confirm_seed | rebenchmark_clean_hw | promote",
+    "recommendation": "kill | continue | extend_in_flight | fork_wsd_cooldown | scale_next_tier | confirm_seed | rebenchmark_clean_hw | promote | review_evaluation | review_preflight | review_status",
+    "failed_checks": [],
     "confidence": 0.91,
     "within_grace_period": false,
     "frontier_delta_slope": -0.006,
@@ -261,7 +304,7 @@ Archive-as-Baseline decision engine for a running or completed run.
 ### Layer 3 — Unlimited Analytical Escape Hatch
 
 #### `query_metrics_sql`
-Executes read-only in-memory DuckDB SQL over Parquet-backed `step_metrics`, `layer_metrics`, `weight_spectrum_metrics`, `optimizer_metrics`, `precision_metrics`, `kernel_benchmarks`, `resource_profiles`, `loss_anomalies`, `eval_results`, `corpus_windows`, `inference_benchmarks`, `cluster_goodput_windows`, and views (`v_frontier_bpb_vs_flops`, `v_monorepo_progression`, `v_run_resource_summary`, `v_precision_health_summary`, `v_weight_grokking_signals`, `v_optimizer_efficiency_summary`, `v_nll_information_profile`, `v_inference_ptq_summary`).
+Executes read-only in-memory DuckDB SQL over Parquet-backed `step_metrics`, `layer_metrics`, `weight_spectrum_metrics`, `optimizer_metrics`, `precision_metrics`, `kernel_benchmarks`, `resource_profiles`, `loss_anomalies`, `eval_results`, `corpus_windows`, `inference_benchmarks`, `cluster_goodput_windows`, and views (`v_eval_evidence`, `v_frontier_bpb_vs_flops`, `v_monorepo_progression`, `v_run_resource_summary`, `v_precision_health_summary`, `v_weight_grokking_signals`, `v_optimizer_efficiency_summary`, `v_nll_information_profile`, `v_inference_ptq_summary`).
 * **Inputs:** `{ "sql": "SELECT ...", "limit"?: 200 }`
 * **Outputs:** `{ "columns": [...], "rows": [...], "truncated": false, "elapsed_ms": 42 }`
 

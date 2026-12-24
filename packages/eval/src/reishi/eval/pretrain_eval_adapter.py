@@ -201,55 +201,27 @@ def _build_rows_from_entry(
             )
         ]
 
-    # Implicit domain-dict entry: compute exact BPB and/or log_ppl from raw NLL counts (or explicit fields).
+    # Keep explicit claims and raw totals together so the evidence view can detect disagreement.
     rows: list[EvalResultRow] = []
-    explicit_bpb = _opt_float(entry.get("bpb"))
-    explicit_log_ppl = _opt_float(entry.get("log_ppl"))
+    bpb = _opt_float(entry.get("bpb"))
+    log_ppl = _opt_float(entry.get("log_ppl"))
     explicit_val = _opt_float(entry.get("value"))
+    if bpb is None and nll_sum is not None and byte_count is not None and byte_count > 0:
+        bpb = nll_to_bpb(nll_sum, byte_count)
+    if log_ppl is None and nll_sum is not None and token_count is not None and token_count > 0:
+        log_ppl = nll_to_log_ppl(nll_sum, token_count)
 
-    if nll_sum is not None and byte_count is not None and byte_count > 0:
-        bpb_val = nll_to_bpb(nll_sum, byte_count)
-        rows.append(
-            EvalResultRow(
-                metric_name="bpb",
-                value=bpb_val,
-                ci_low=ci_low,
-                ci_high=ci_high,
-                **common_kwargs,
+    for metric, score in (("bpb", bpb), ("log_ppl", log_ppl)):
+        if score is not None:
+            rows.append(
+                EvalResultRow(
+                    metric_name=metric,
+                    value=score,
+                    ci_low=None if rows else ci_low,
+                    ci_high=None if rows else ci_high,
+                    **common_kwargs,
+                )
             )
-        )
-    elif explicit_bpb is not None:
-        rows.append(
-            EvalResultRow(
-                metric_name="bpb",
-                value=explicit_bpb,
-                ci_low=ci_low,
-                ci_high=ci_high,
-                **common_kwargs,
-            )
-        )
-
-    if nll_sum is not None and token_count is not None and token_count > 0:
-        log_ppl_val = nll_to_log_ppl(nll_sum, token_count)
-        rows.append(
-            EvalResultRow(
-                metric_name="log_ppl",
-                value=log_ppl_val,
-                ci_low=None if rows else ci_low,
-                ci_high=None if rows else ci_high,
-                **common_kwargs,
-            )
-        )
-    elif explicit_log_ppl is not None:
-        rows.append(
-            EvalResultRow(
-                metric_name="log_ppl",
-                value=explicit_log_ppl,
-                ci_low=None if rows else ci_low,
-                ci_high=None if rows else ci_high,
-                **common_kwargs,
-            )
-        )
 
     if not rows:
         if explicit_val is not None:

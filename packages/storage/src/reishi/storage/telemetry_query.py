@@ -44,6 +44,42 @@ class QueryResult(BaseModel):
 
 # Verbatim analytical views from `schemas/analytics/001_telemetry_tables.sql`.
 TELEMETRY_VIEWS: dict[str, str] = {
+    "v_eval_evidence": """CREATE OR REPLACE VIEW v_eval_evidence AS
+WITH metrics AS (
+    SELECT *,
+        CASE
+            WHEN metric_name = 'bpb' AND byte_count > 0
+                THEN nll_sum / (byte_count * LN(2.0))
+            WHEN metric_name = 'log_ppl' AND token_count > 0
+                THEN nll_sum / token_count
+        END AS recomputed_value
+    FROM eval_results
+)
+SELECT *,
+    CASE
+        WHEN NOT isfinite(value) THEN 'invalid'
+        WHEN metric_name NOT IN ('bpb', 'log_ppl') THEN 'unsupported'
+        WHEN value < 0 OR nll_sum < 0 OR NOT isfinite(nll_sum)
+            OR (metric_name = 'bpb' AND byte_count <= 0)
+            OR (metric_name = 'log_ppl' AND token_count <= 0) THEN 'invalid'
+        WHEN recomputed_value IS NULL THEN 'missing_totals'
+        WHEN ABS(value - recomputed_value) > 0.000001 + 0.00001 * ABS(recomputed_value)
+            THEN 'mismatch'
+        ELSE 'consistent'
+    END AS arithmetic_status,
+    CASE
+        WHEN n_samples <= 0 OR eval_context_len <= 0
+            OR (ci_low IS NULL) <> (ci_high IS NULL)
+            OR NOT isfinite(ci_low) OR NOT isfinite(ci_high)
+            OR ci_low > ci_high THEN TRUE
+        ELSE FALSE
+    END AS invalid_metadata,
+    min(value) OVER same_eval IS DISTINCT FROM max(value) OVER same_eval AS conflicting_values
+FROM metrics
+WINDOW same_eval AS (
+    PARTITION BY run_id, step, eval_suite_id, domain, metric_name, context_mode,
+                 eval_context_len, schedule_phase, is_wsd_cooldown
+);""",
     "v_frontier_bpb_vs_flops": """CREATE OR REPLACE VIEW v_frontier_bpb_vs_flops AS
 SELECT
     run_id,
@@ -62,10 +98,13 @@ SELECT
         WHEN nll_sum IS NOT NULL AND byte_count > 0 THEN nll_sum / (byte_count * LN(2.0))
         ELSE NULL
     END AS bpb,
-    ci_low,
-    ci_high
+    CASE WHEN metric_name = 'bpb' THEN ci_low END AS ci_low,
+    CASE WHEN metric_name = 'bpb' THEN ci_high END AS ci_high
 FROM eval_results
-WHERE metric_name = 'bpb' OR (nll_sum IS NOT NULL AND byte_count > 0);""",
+WHERE metric_name = 'bpb' OR (nll_sum IS NOT NULL AND byte_count > 0)
+QUALIFY metric_name = 'bpb' OR NOT bool_or(metric_name = 'bpb') OVER (
+    PARTITION BY run_id, step, eval_suite_id, domain, context_mode, eval_context_len, schedule_phase, is_wsd_cooldown
+);""",
     "v_monorepo_progression": """CREATE OR REPLACE VIEW v_monorepo_progression AS
 SELECT
     p.run_id,
@@ -89,6 +128,7 @@ JOIN eval_results e
  AND p.step = e.step
  AND p.domain = e.domain
  AND p.context_mode = e.context_mode
+ AND p.eval_context_len IS NOT DISTINCT FROM e.eval_context_len
 WHERE p.eval_suite_id LIKE 'monorepo_pretrain%'
   AND e.eval_suite_id LIKE 'monorepo_eval%'
   AND p.metric_name = 'log_ppl'

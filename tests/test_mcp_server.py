@@ -87,6 +87,7 @@ EXPECTED_TOOLS = {
     "get_research_context",
     "get_frontier_state",
     "get_run_digest",
+    "get_run_evidence",
     "check_idea_prior_art",
     "search_archive",
     "search_incidents",
@@ -811,7 +812,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 91
+            assert len(tools) == 92
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )
@@ -1213,6 +1214,21 @@ def test_write_control_tools_and_security_isolation(tmp_path: Path) -> None:
             assert promo_ok["accepted"] is True
             assert promo_ok["status"] == "pending"
             assert promo_ok["skeptic_review_id"] == review["review_id"]
+
+            # A newer objection supersedes an earlier approval for subsequent requests.
+            svc.submit_skeptic_review(
+                idempotency_key="rev-2",
+                run_id=active_run_id,
+                experiment_id=exp_cand_id,
+                verdict="request_follow_up",
+                checks_json={},
+                summary="Repeat on a second seed.",
+            )
+            superseded = svc.request_promotion(
+                idempotency_key="promo-3", run_id=active_run_id, summary="Recheck candidate"
+            )
+            assert superseded["accepted"] is False
+            assert superseded["blocked_reason"] == "skeptic_objection"
 
             # Literature, connectors, providers
             lit = svc.query_literature_feed(axis_tag="optimizer_schedule")

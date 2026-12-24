@@ -19,7 +19,7 @@ from typing import Any, Self
 from numpy.typing import NDArray
 
 from reishi.common.config import ReishiConfig
-from reishi.common.flops import PowerLawFrontier
+from reishi.common.flops import PowerLawFrontier, nll_to_bpb, nll_to_log_ppl
 from reishi.common.paths import resolve_path
 from reishi.sdk.grokking_radar import GrokkingRadarTracker, WeightSpectrumSnapshot
 from reishi.sdk.nll_metrics import LossSpikeDetector
@@ -293,7 +293,7 @@ class TrainingTelemetrySession:
         wallclock_gpu_hours: float,
         lr: float,
         train_loss: float,
-        train_bpb: float,
+        train_bpb: float | None = None,
         val_bpb_overall: float | None = None,
         schedule_phase: str = "stable_trunk",
         is_wsd_cooldown: bool = False,
@@ -319,8 +319,8 @@ class TrainingTelemetrySession:
         live_m_flop_est: float | None = None
 
         if self.frontier is not None and direct_flops > 0.0:
-            observed_bpb = val_bpb_overall if val_bpb_overall is not None else train_bpb
-            if math.isfinite(observed_bpb):
+            observed_bpb = val_bpb_overall
+            if observed_bpb is not None and math.isfinite(observed_bpb):
                 frontier_ref_bpb = self.frontier.predict_bpb(direct_flops)
                 frontier_delta_bpb = observed_bpb - frontier_ref_bpb
                 self._delta_history.append((step, frontier_delta_bpb))
@@ -554,7 +554,7 @@ class TrainingTelemetrySession:
         eval_suite_id: str,
         domain: str,
         metric_name: str,
-        value: float,
+        value: float | None = None,
         schedule_phase: str = "decayed",
         is_wsd_cooldown: bool = False,
         context_mode: str = "file",
@@ -567,7 +567,19 @@ class TrainingTelemetrySession:
         token_count: int | None = None,
         ts: datetime | None = None,
     ) -> dict[str, Any]:
-        """Write an agent-visible evaluation checkpoint row to `eval_results`."""
+        """Log an evaluation. Omit value to compute BPB or log-PPL from measured totals.
+
+        Explicitly reported values are preserved so audits can check them independently.
+        """
+        if value is None:
+            if nll_sum is None or not math.isfinite(nll_sum):
+                raise ValueError("A finite nll_sum is required to compute an evaluation")
+            if metric_name == "bpb" and byte_count is not None:
+                value = nll_to_bpb(nll_sum, byte_count)
+            elif metric_name == "log_ppl" and token_count is not None:
+                value = nll_to_log_ppl(nll_sum, token_count)
+            else:
+                raise ValueError("Supply value or the matching byte_count (bpb) or token_count (log_ppl)")
         row: dict[str, Any] = {
             "run_id": self.run_id,
             "step": step,

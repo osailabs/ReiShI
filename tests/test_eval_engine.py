@@ -416,10 +416,17 @@ def test_parse_pretrain_eval_json_and_duckdb_views_roundtrip(tmp_path: Path) -> 
     assert report.failed_files == []
 
     with DuckDBTelemetryReader(parquet_root) as reader:
+        evidence = reader.query_metrics_sql(
+            "SELECT metric_name, arithmetic_status FROM v_eval_evidence "
+            "WHERE eval_suite_id = 'uncheatable_v1' ORDER BY metric_name"
+        )
+        assert evidence.rows == [["bpb", "consistent"], ["log_ppl", "consistent"]]
+
         frontier = reader.get_frontier_bpb_points(eval_suite_id="uncheatable_v1")
-        assert frontier.row_count == 2
-        bpb_idx = frontier.columns.index("bpb")
-        assert frontier.rows[0][bpb_idx] == pytest.approx(nll_to_bpb(120.0, 400))
+        assert frontier.row_count == 1
+        point = dict(zip(frontier.columns, frontier.rows[0], strict=True))
+        assert point["bpb"] == pytest.approx(nll_to_bpb(120.0, 400))
+        assert [point["ci_low"], point["ci_high"]] == pytest.approx([0.41, 0.45])
 
         mono = reader.query_metrics_sql("SELECT * FROM v_monorepo_progression")
         assert mono.row_count == 1

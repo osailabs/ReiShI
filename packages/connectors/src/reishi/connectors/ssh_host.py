@@ -799,6 +799,7 @@ def reishi_log_step(
     loss,
     *,
     val_bpb=None,
+    train_bpb=None,
     lr=None,
     tokens=None,
     flops=None,
@@ -807,6 +808,8 @@ def reishi_log_step(
 ):
     """Emit a ReiShI UniversalAutoIngester-parseable step line (auto-ingested into Postgres + S3)."""
     parts = [f"step={{int(step)}}", f"loss={{float(loss):.6f}}"]
+    if train_bpb is not None:
+        parts.append(f"train_bpb={{float(train_bpb):.8g}}")
     if val_bpb is not None:
         parts.append(f"val_bpb={{float(val_bpb):.6f}}")
     if lr is not None:
@@ -832,7 +835,7 @@ def reishi_log_step(
             "direct_flops": float(flops) if flops is not None else 0.0,
             "all_in_flops": float(flops) if flops is not None else 0.0,
             "train_loss": float(loss),
-            "train_bpb": float(loss) / 0.6931471805599453,
+            "train_bpb": float(train_bpb) if train_bpb is not None else None,
         }}
         if val_bpb is not None:
             row["val_bpb_overall"] = float(val_bpb)

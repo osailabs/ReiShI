@@ -28,6 +28,7 @@ from reishi.storage.archive_repo import (
 )
 from reishi.storage.database import DatabaseManager, DatabaseRole, RolePermissionError
 from reishi.storage.models import AgentReview, Experiment, Run
+from reishi.storage.verification import recorded_checks
 
 _VERSION_TAG_RE = re.compile(r"^frontier-v(\d+)$")
 _ALLOWED_FRONTIER_PHASES: frozenset[str] = frozenset({"decayed", "stable_trunk", "anneal"})
@@ -307,6 +308,12 @@ class PromotionPipeline:
                         f"Run '{run_id}' has invalid hardware_validity_flag "
                         f"'{run.hardware_validity_flag}'; rebenchmark on clean hardware."
                     ),
+                )
+            failed = sorted(name for name, ok in recorded_checks(run).items() if not ok)
+            if failed:
+                return PromotionOutcome(
+                    promoted=False,
+                    reason=f"Run '{run_id}' has failed preflight checks ({', '.join(failed)}).",
                 )
             if incremental_m_flop <= 1.0:
                 return PromotionOutcome(

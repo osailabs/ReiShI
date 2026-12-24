@@ -129,13 +129,16 @@ from reishi.storage.models import (
     ClusterNode,
     DatasetSnapshot,
     EnvFingerprint,
+    EvalSuite,
     Experiment,
     ExternalLiteratureFeed,
     FrontierAnchor,
     ModelProvider,
     Run,
 )
+from reishi.storage.run_evidence import RUN_TABLES, RunTable, load_run_evidence
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
+from reishi.storage.verification import manifest_digest, recorded_checks, run_provenance
 
 _ALLOWED_READ_ROLES = frozenset({DatabaseRole.MCP_READONLY})
 _ALLOWED_WRITE_ROLES = frozenset({DatabaseRole.MCP_OPERATOR})
@@ -356,6 +359,10 @@ class ReishiMcpService:
     @staticmethod
     def _compact_integrity_summary(summary: EntityIntegritySummary) -> dict[str, Any]:
         return {
+            "telemetry_evidence": (
+                summary.telemetry_evidence.model_dump(mode="json")
+                if summary.telemetry_evidence is not None else None
+            ),
             "trust_status": summary.trust_status,
             "trust_score": summary.trust_score,
             "critical_count": summary.critical_count,
@@ -376,6 +383,21 @@ class ReishiMcpService:
                 for f in summary.findings[:5]
             ],
         }
+
+    def _inline_audit(
+        self, entity: Literal["run", "experiment"], entity_id: str,
+    ) -> dict[str, Any]:
+        """Keep a missing audit distinguishable from a clean result without exposing SQL errors."""
+        try:
+            self._refresh_telemetry()
+            with contextlib.closing(self._get_integrity_auditor(write=False)) as auditor:
+                summary = (
+                    auditor.audit_run(entity_id, include_info=False)
+                    if entity == "run" else auditor.audit_experiment(entity_id, include_info=False)
+                )
+                return self._compact_integrity_summary(summary)
+        except Exception as exc:
+            return {"trust_status": "unavailable", "error_type": type(exc).__name__}
 
     def _get_colab_manager(self) -> ColabCliManager:
         if self._colab_manager is None:
@@ -617,7 +639,7 @@ class ReishiMcpService:
         esc = _escape_sql(run_id)
         step_q = self.telemetry.query_metrics_sql(
             f"SELECT step, tokens_seen, direct_flops, all_in_flops, wallclock_gpu_hours, "
-            f"train_bpb, val_bpb_overall, mfu, frontier_delta_bpb, frontier_delta_slope, "
+            f"train_loss, train_bpb, val_bpb_overall, mfu, frontier_delta_bpb, frontier_delta_slope, "
             f"frontier_z_score, live_m_flop_est FROM step_metrics WHERE run_id = '{esc}' "
             f"ORDER BY step DESC LIMIT 1",
             limit=1,
@@ -684,6 +706,7 @@ class ReishiMcpService:
                 "reference_anchor_id": anchor.anchor_id if anchor else None,
                 "env_fingerprint_match": fp_match,
             },
+            "recorded_checks": recorded_checks(run),
             "preflight_flags": {
                 "layering_dag_passed": run.layering_dag_passed,
                 "causality_check_passed": run.causality_check_passed,
@@ -719,12 +742,98 @@ class ReishiMcpService:
             "top_anomalies": top_anomalies,
             "monorepo": monorepo,
         }
-        with contextlib.suppress(Exception):
-            summary = self._get_integrity_auditor(write=False).audit_run(
-                run.run_id, include_info=False
-            )
-            out["integrity_audit"] = self._compact_integrity_summary(summary)
+        out["integrity_audit"] = self._inline_audit("run", run.run_id)
         return out
+
+    def get_run_evidence(
+        self,
+        run_id: str,
+        *,
+        table: RunTable = "eval_results",
+        eval_suite_id: str | None = None,
+        domain: str | None = None,
+        issues_only: bool = False,
+        start_step: int | None = None,
+        end_step: int | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Full coverage and a bounded page of observations, including SDK-only runs."""
+        if table not in RUN_TABLES:
+            raise ValueError("Unsupported evidence table")
+        source = "v_eval_evidence" if table == "eval_results" else table
+        newest = "step"
+        if table == "kernel_benchmarks":
+            if start_step is not None or end_step is not None:
+                raise ValueError("Kernel benchmarks have timestamps but no training step")
+            newest = "ts"
+        elif table == "corpus_windows":
+            newest = "step_end"
+        if table != "eval_results" and (eval_suite_id is not None or domain is not None or issues_only):
+            raise ValueError("Suite, domain and issue filters require eval_results")
+        if start_step is not None and end_step is not None and start_step > end_step:
+            raise ValueError("start_step must not exceed end_step")
+        if limit < 1 or limit > 100 or offset < 0:
+            raise ValueError("Use limit 1 to 100 and a nonnegative offset")
+        self._refresh_telemetry()
+        facts = load_run_evidence(self.telemetry, [run_id])[run_id]
+        filters = [f"run_id = '{_escape_sql(run_id)}'"]
+        for column, value in (("eval_suite_id", eval_suite_id), ("domain", domain)):
+            if value is not None:
+                filters.append(f"{column} = '{_escape_sql(value)}'")
+        if issues_only:
+            filters.append(
+                "(arithmetic_status IN ('mismatch', 'invalid') OR invalid_metadata OR conflicting_values)"
+            )
+        if start_step is not None:
+            filters.append(f"{newest} >= {int(start_step)}")
+        if end_step is not None:
+            earliest = "step_start" if table == "corpus_windows" else "step"
+            filters.append(f"{earliest} <= {int(end_step)}")
+        # Use every column to break ties, so pages are stable for unchanged data.
+        result = self.telemetry.query_metrics_sql(
+            f"SELECT * FROM {source} AS observations WHERE {' AND '.join(filters)} "
+            f"ORDER BY {newest} DESC, hash(observations) OFFSET {int(offset)}",
+            limit=min(limit, self.cfg.mcp.sql_max_rows),
+            max_bytes=self.cfg.mcp.sql_max_bytes,
+        )
+        rows = _rows_as_dicts(result.columns, result.rows)
+        provenance: dict[str, Any] | None = None
+        suites: dict[str, Any] = {}
+        with self.read_db.session() as session:
+            run = session.get(Run, run_id)
+            if run is not None:
+                fp = session.get(EnvFingerprint, run.fingerprint_hash)
+                exp = session.get(Experiment, run.experiment_id)
+                provenance = run_provenance(run, exp, fp)
+            elif not any(facts.rows_by_table.values()):
+                raise LookupError(f"Run '{run_id}' not found in archive or telemetry.")
+            if table == "eval_results" and rows:
+                ids = {row["eval_suite_id"] for row in rows}
+                suites = {
+                    suite.eval_suite_id: {
+                        "kind": suite.suite_kind, "manifest_sha256": manifest_digest(suite),
+                        "is_active": suite.is_active,
+                    }
+                    for suite in session.scalars(sa.select(EvalSuite).where(EvalSuite.eval_suite_id.in_(ids)))
+                }
+        actions = facts.next_actions()
+        if provenance and False in provenance["recorded_checks"].values():
+            actions.insert(0, "Resolve failed preflight checks before scaling or promoting the run.")
+        return {
+            "run_id": run_id,
+            "provenance": provenance,
+            "registered_suites_on_page": suites,
+            "coverage": facts.model_dump(mode="json"),
+            "next_actions": actions,
+            "source": source,
+            "rows": rows,
+            "row_count": len(rows),
+            "truncated": result.truncated,
+            "next_offset": offset + len(rows) if rows and result.truncated else None,
+            "page_byte_limit_exceeded": result.truncated and not rows,
+            "refreshed_at": self.telemetry.get_lifecycle_stats()["last_refresh_at"],
+        }
 
     def check_idea_prior_art(
         self,
@@ -1256,7 +1365,7 @@ class ReishiMcpService:
 
         esc = _escape_sql(run_id)
         step_q = self.telemetry.query_metrics_sql(
-            f"SELECT step, tokens_seen, direct_flops, val_bpb_overall, train_bpb, "
+            f"SELECT step, tokens_seen, direct_flops, val_bpb_overall, "
             f"frontier_delta_bpb, frontier_delta_slope, frontier_z_score "
             f"FROM step_metrics WHERE run_id = '{esc}' ORDER BY step DESC LIMIT 1",
             limit=1,
@@ -1276,8 +1385,9 @@ class ReishiMcpService:
         cand_bpb = (
             run.final_uncheatable_bpb
             if run.final_uncheatable_bpb is not None
-            else _finite(latest.get("val_bpb_overall")) or _finite(latest.get("train_bpb"))
+            else _finite(latest.get("val_bpb_overall"))
         )
+        facts = load_run_evidence(self.telemetry, [run_id])[run_id]
         slope = _finite(latest.get("frontier_delta_slope"))
         z_score = _finite(latest.get("frontier_z_score"))
 
@@ -1321,10 +1431,23 @@ class ReishiMcpService:
 
         # Decision policy
         confidence = 0.5
-        if not hw_clean:
+        failed_checks = sorted(name for name, ok in recorded_checks(run).items() if not ok)
+        if failed_checks:
+            rec = "review_preflight"
+            confidence = 0.0
+            rationale = f"Resolve failed verification checks before scaling ({', '.join(failed_checks)})."
+        elif not hw_clean:
             rec = "rebenchmark_clean_hw"
             confidence = 0.90
             rationale = f"Hardware flagged '{run.hardware_validity_flag}'; re-run on clean hardware before deciding."
+        elif facts.has_eval_conflicts:
+            rec = "review_evaluation"
+            confidence = 0.0
+            rationale = "Evaluation evidence conflicts. Inspect get_run_evidence with issues_only=true."
+        elif run.status not in (RunStatus.RUNNING.value, RunStatus.COMPLETED.value):
+            rec = "review_status"
+            confidence = 0.0
+            rationale = f"Run status is {run.status}. Scaling requires a running or completed run."
         elif frontier is None or cand_bpb is None or cand_compute <= 0.0:
             rec = "continue"
             confidence = 0.35
@@ -1378,6 +1501,7 @@ class ReishiMcpService:
 
         return {
             "recommendation": rec,
+            "failed_checks": failed_checks,
             "confidence": round(confidence, 4),
             "within_grace_period": within_grace,
             "frontier_delta_slope": slope,
@@ -1605,16 +1729,7 @@ class ReishiMcpService:
             "failure_mode_tags": exp.failure_mode_tags,
             "decided_at": exp.decided_at.isoformat() if exp.decided_at else None,
         }
-        with contextlib.suppress(Exception):
-            self._refresh_telemetry()
-            post_auditor = self._get_integrity_auditor(write=False)
-            try:
-                summary = post_auditor.audit_experiment(
-                    exp.experiment_id, include_info=False
-                )
-                out["integrity_audit"] = self._compact_integrity_summary(summary)
-            finally:
-                post_auditor.close()
+        out["integrity_audit"] = self._inline_audit("experiment", exp.experiment_id)
         return self._store_idem("archive_record_verdict", idem_key, out)
 
     def log_error_event(
@@ -1938,6 +2053,7 @@ class ReishiMcpService:
                 preflight_report={
                     "code_zone": zone.value,
                     "matched_paths": matched_paths,
+                    "changed_paths": list(changed_paths or []),
                     "config_hash": eff_config_hash,
                     "base_git_sha": base_git_sha,
                 },
@@ -2185,23 +2301,34 @@ class ReishiMcpService:
                 raise LookupError(f"Run '{run_id}' not found.")
             experiment_id = run.experiment_id
             est_gpu_hours = float(run.wallclock_gpu_hours or 0.0)
-            approved_review: AgentReview | None = session.execute(
+            latest_review = session.execute(
                 sa.select(AgentReview)
                 .where(
                     AgentReview.run_id == run_id,
+                    AgentReview.experiment_id == experiment_id,
                     AgentReview.reviewer_role == "skeptic",
-                    AgentReview.verdict == "approve_promotion",
                 )
                 .order_by(AgentReview.created_at.desc())
             ).scalars().first()
 
-        if self.cfg.rsi.enable_adversarial_skeptic and approved_review is None:
+        def blocked(reason: str) -> dict[str, Any]:
             return {
                 "accepted": False,
-                "blocked_reason": "missing_skeptic_approval",
+                "blocked_reason": reason,
                 "run_id": run_id,
                 "experiment_id": experiment_id,
             }
+
+        approved_review = (
+            latest_review if latest_review and latest_review.verdict == "approve_promotion" else None
+        )
+        if self.cfg.rsi.enable_adversarial_skeptic and approved_review is None:
+            return blocked("missing_skeptic_approval" if latest_review is None else "skeptic_objection")
+        if False in recorded_checks(run).values():
+            return blocked("failed_preflight")
+        self._refresh_telemetry()
+        if load_run_evidence(self.telemetry, [run_id])[run_id].has_eval_conflicts:
+            return blocked("conflicting_evaluation")
 
         with self.write_db.session() as session:
             req = ApprovalRequest(
@@ -2748,12 +2875,7 @@ class ReishiMcpService:
             "checkpoint_sha256": run.checkpoint_sha256,
             "is_pareto_frontier": run.is_pareto_frontier,
         }
-        with contextlib.suppress(Exception):
-            self._refresh_telemetry()
-            summary = self._get_integrity_auditor(write=False).audit_run(
-                run.run_id, include_info=False
-            )
-            out["integrity_audit"] = self._compact_integrity_summary(summary)
+        out["integrity_audit"] = self._inline_audit("run", run.run_id)
         return self._store_idem("update_run_summary", idem_key, out)
 
     def register_cluster_node(

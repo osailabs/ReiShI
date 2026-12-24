@@ -33,6 +33,7 @@ from reishi.common.provenance import compute_sha256_hex
 from reishi.storage.artifacts import ArtifactStore, RetentionPolicy, create_artifact_store
 
 IntegrityEventKind = Literal[
+    "telemetry_snapshot",
     "finding",
     "feedback",
     "custom_rule_taught",

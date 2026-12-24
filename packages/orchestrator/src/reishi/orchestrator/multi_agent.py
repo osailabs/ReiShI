@@ -33,7 +33,9 @@ from reishi.storage.models import (
     ExternalLiteratureFeed,
     Run,
 )
+from reishi.storage.run_evidence import load_run_evidence
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
+from reishi.storage.verification import recorded_checks
 
 AgentRoleName = Literal[
     "architect", "implementer", "skeptic", "corpus_scientist", "strategist"
@@ -101,6 +103,7 @@ class SkepticAuditResult(BaseModel):
     experiment_id: str
     verdict: SkepticVerdict
     checks_json: dict[str, bool]
+    unobserved_checks: list[str] = Field(default_factory=list)
     objections: list[str]
     summary: str
     llm_provider_used: str | None = None
@@ -207,8 +210,7 @@ class MultiAgentOrchestrator:
             exp_hypothesis = exp.hypothesis
             run_status = run.status
             run_hw_flag = run.hardware_validity_flag
-            run_preflight = dict(run.preflight_report or {})
-            run_causality_col = run.causality_check_passed
+            verification = recorded_checks(run)
             run_direct_flops = float(run.direct_flops)
             run_all_in_flops = float(run.all_in_flops)
             run_m_flop = run.m_flop
@@ -225,11 +227,9 @@ class MultiAgentOrchestrator:
                 f"Hardware validity flag is '{run_hw_flag}' (potential throttle/straggler confound)."
             )
 
-        causality_passed = (run_causality_col is not False) and (
-            run_preflight.get("causality_check_passed", True) is not False
-        )
-        if not causality_passed:
-            objections.append("Causal leakage check failed in pre-flight or run record.")
+        failed = [name for name, passed in verification.items() if not passed]
+        if failed:
+            objections.append(f"Failed preflight checks include {', '.join(failed)}.")
 
         no_hidden_flops = (run_direct_flops > 0.0) and (run_all_in_flops >= run_direct_flops)
         if not no_hidden_flops:
@@ -238,8 +238,15 @@ class MultiAgentOrchestrator:
                 f"direct_flops={run_direct_flops:.3e} (expected all_in >= direct > 0)."
             )
 
-        precision_healthy = True
+        precision_healthy: bool | None = None
+        evaluation_consistent: bool | None = None
         if telemetry_reader is not None:
+            facts = load_run_evidence(telemetry_reader, [run_id])[run_id]
+            if facts.has_eval_conflicts:
+                evaluation_consistent = False
+                objections.append("Evaluation evidence conflicts. Inspect get_run_evidence.")
+            elif facts.eval_consistent and not facts.eval_missing_totals:
+                evaluation_consistent = True
             res = telemetry_reader.query_metrics_sql(
                 "SELECT COUNT(*), MIN(sqnr_db) FROM precision_metrics "
                 f"WHERE run_id = '{_esc_sql(run_id)}'",
@@ -250,15 +257,15 @@ class MultiAgentOrchestrator:
                 min_sqnr_raw = res.rows[0][1]
                 if count_val > 0 and min_sqnr_raw is not None:
                     min_sqnr = float(min_sqnr_raw)
-                    if min_sqnr < min_sqnr_db:
-                        precision_healthy = False
+                    precision_healthy = min_sqnr >= min_sqnr_db
+                    if not precision_healthy:
                         objections.append(
                             f"Low precision health: MIN(sqnr_db)={min_sqnr:.2f} dB "
                             f"< threshold {min_sqnr_db:.2f} dB."
                         )
 
         no_domain_cherry_picking = (
-            domain_regression_report.passed if domain_regression_report is not None else True
+            domain_regression_report.passed if domain_regression_report is not None else None
         )
         if domain_regression_report is not None and not no_domain_cherry_picking:
             domains = ", ".join(domain_regression_report.regressed_domains)
@@ -266,14 +273,18 @@ class MultiAgentOrchestrator:
                 f"Capability regression detected on domains: {domains}."
             )
 
-        checks: dict[str, bool] = {
+        observations = {
             "run_completed": run_completed,
             "hardware_clean": hardware_clean,
-            "causality_passed": causality_passed,
+            "causality_passed": verification.get("future_token_causality"),
+            "eval_arithmetic_consistent": evaluation_consistent,
             "no_hidden_flops": no_hidden_flops,
             "precision_healthy": precision_healthy,
             "no_domain_cherry_picking": no_domain_cherry_picking,
+            **{f"preflight.{k}": v for k, v in verification.items() if k != "future_token_causality"},
         }
+        checks = {name: ok for name, ok in observations.items() if ok is not None}
+        unobserved = [name for name, ok in observations.items() if ok is None]
 
         llm_provider_used: str | None = None
         llm_verdict: SkepticVerdict | None = None
@@ -282,7 +293,7 @@ class MultiAgentOrchestrator:
                 f"Audit candidate run '{run_id}' for experiment '{exp_title}' "
                 f"(axis={exp_axis}, m_flop={run_m_flop}).\n"
                 f"Hypothesis: {exp_hypothesis}\n"
-                f"Deterministic checks: {json.dumps(checks)}\n"
+                f"Deterministic checks (null means unobserved): {json.dumps(observations)}\n"
                 f"Current objections: {json.dumps(objections)}\n"
                 'Respond with JSON: {"verdict": "approve_promotion" | '
                 '"request_follow_up" | "reject_confounded", "objections": [...]}.'
@@ -320,26 +331,29 @@ class MultiAgentOrchestrator:
 
         critical_failed = not (
             hardware_clean
-            and causality_passed
+            and not failed
+            and evaluation_consistent is not False
             and no_hidden_flops
-            and no_domain_cherry_picking
+            and no_domain_cherry_picking is not False
         )
         verdict: SkepticVerdict
         if critical_failed or llm_verdict == "reject_confounded":
             verdict = "reject_confounded"
-        elif not run_completed or not precision_healthy or llm_verdict == "request_follow_up":
+        elif not run_completed or precision_healthy is False or llm_verdict == "request_follow_up":
             verdict = "request_follow_up"
         else:
             verdict = "approve_promotion"
 
         if verdict == "approve_promotion":
-            summary = f"Skeptic approved run '{run_id}': all {len(checks)} checks passed."
+            summary = f"Skeptic approved run '{run_id}': {len(checks)} observed checks passed."
         else:
             summary = (
                 f"Skeptic verdict '{verdict}' for run '{run_id}': "
                 + "; ".join(objections[:3])
             )
 
+        if unobserved:
+            summary += f" No result for {', '.join(unobserved)}."
         with self._db.session() as sess:
             review = AgentReview(
                 run_id=run_id,
@@ -362,6 +376,7 @@ class MultiAgentOrchestrator:
             experiment_id=exp_id,
             verdict=verdict,
             checks_json=checks,
+            unobserved_checks=unobserved,
             objections=objections,
             summary=summary,
             llm_provider_used=llm_provider_used,

@@ -460,7 +460,7 @@ def test_schema_and_view_parity_with_sql_file() -> None:
                 f"Nullability mismatch in {table_name}.{col_name}"
             )
 
-    assert len(sql_views) == 8
+    assert len(sql_views) == 9
     assert set(TELEMETRY_VIEWS.keys()) == set(sql_views.keys())
     for view_name, sql_def in sql_views.items():
         assert TELEMETRY_VIEWS[view_name].strip() == sql_def.strip(), (

@@ -22,11 +22,12 @@ from reishi.orchestrator.integrity import FeedbackVerdict
 from reishi.orchestrator.integrity_learner import CustomRuleOperator, CustomRuleTarget
 from reishi.storage.incident_repo import ErrorPhase, IncidentSeverity
 from reishi.storage.mcp_traces import McpTraceLogger
+from reishi.storage.run_evidence import RunTable
 
 _SERVER_INSTRUCTIONS = (
     "ReiShI autonomous pretraining research control & observability server. "
     "Start with `get_research_context` (Layer 0) for full situational awareness, "
-    "drill down via Layer 1/2 tools, or use `query_metrics_sql` (Layer 3) for "
+    "check measurements with `get_run_evidence`, or use `query_metrics_sql` (Layer 3) for "
     "read-only DuckDB SQL over Parquet telemetry. All mutating calls require an "
     "`idempotency_key`."
 )
@@ -168,6 +169,29 @@ def create_mcp_server(
         return _text_block(
             svc.get_run_digest(run_id, reference_anchor_id=reference_anchor_id)
         )
+
+    @server.tool(description=(
+        "Check a run's full telemetry coverage, provenance and recommended follow-ups. "
+        "Page through evaluations with recomputed BPB/log-PPL or any other run telemetry table. "
+        "Suite, domain and issues_only filter evaluation rows only. "
+        "Use next_offset for more rows. Arithmetic consistency does not prove test independence."
+    ))
+    def get_run_evidence(
+        run_id: str,
+        table: RunTable = "eval_results",
+        eval_suite_id: str | None = None,
+        domain: str | None = None,
+        issues_only: bool = False,
+        start_step: int | None = None,
+        end_step: int | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[types.TextContent]:
+        return _text_block(svc.get_run_evidence(
+            run_id, table=table, eval_suite_id=eval_suite_id, domain=domain,
+            issues_only=issues_only, start_step=start_step, end_step=end_step,
+            limit=limit, offset=offset,
+        ))
 
     @server.tool(description="Pre-execution novelty & prior-art check against the archive.")
     def check_idea_prior_art(

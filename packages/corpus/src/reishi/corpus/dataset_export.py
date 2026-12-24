@@ -39,7 +39,9 @@ from reishi.storage.mcp_traces import (
 )
 from reishi.storage.models import (
     AgentReview,
+    EnvFingerprint,
     ErrorEvent,
+    EvalSuite,
     Experiment,
     ExternalLiteratureFeed,
     HeadroomSnapshot,
@@ -53,7 +55,9 @@ from reishi.storage.models import (
     WatchdogAlert,
     WeightIntervention,
 )
+from reishi.storage.run_evidence import RUN_TABLES, load_run_evidence, run_filter
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
+from reishi.storage.verification import manifest_digest, recorded_checks, run_provenance
 
 SignalPolarity = Literal["positive", "negative", "neutral"]
 ExportFormat = Literal["zip", "jsonl", "sft", "dpo"]
@@ -61,19 +65,7 @@ ExportFormat = Literal["zip", "jsonl", "sft", "dpo"]
 EXPORT_SCHEMA_VERSION = "reishi.rsi_dataset.v1"
 
 # Explicit allowlist of non-sealed Parquet tables exported as raw / structured telemetry.
-_RAW_PARQUET_TABLES: tuple[str, ...] = (
-    "loss_anomalies",
-    "kernel_benchmarks",
-    "eval_results",
-    "step_metrics",
-    "resource_profiles",
-    "optimizer_metrics",
-    "precision_metrics",
-    "weight_spectrum_metrics",
-    "corpus_windows",
-    "inference_benchmarks",
-    "cluster_goodput_windows",
-)
+_RAW_PARQUET_TABLES = (*RUN_TABLES, "cluster_goodput_windows")
 
 
 class _StrictModel(BaseModel):
@@ -257,34 +249,40 @@ def _to_sft_message(rec: SignalRecord) -> dict[str, Any]:
     }
 
 
+def _raw_tables(opts: DatasetExportOptions) -> list[str]:
+    if not opts.include_raw or not opts.max_raw_rows_per_table:
+        return []
+    return [
+        table for table in _RAW_PARQUET_TABLES
+        if (opts.include_negative if table == "loss_anomalies" else opts.include_neutral)
+        and (table in RUN_TABLES or not (opts.axis and opts.axis.strip()))
+    ]
+
+
 def _query_parquet_rows(
     reader: DuckDBTelemetryReader,
     table_name: str,
     *,
     limit: int,
+    run_ids: list[str] | None,
 ) -> list[dict[str, Any]]:
     if limit <= 0 or table_name not in _RAW_PARQUET_TABLES:
         return []
-    res = reader.query_metrics_sql(
-        f"SELECT * FROM {table_name} LIMIT {int(limit)}",
-        limit=limit,
-        max_bytes=64 * 1024 * 1024,
-    )
-    if not res.rows:
-        return []
-    cols = list(res.columns)
-    return [
-        {col: _json_safe(val) for col, val in zip(cols, row, strict=True)}
-        for row in res.rows
-    ]
-
-
-def _query_parquet_counts(reader: DuckDBTelemetryReader) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for tbl in _RAW_PARQUET_TABLES:
-        res = reader.query_metrics_sql(f"SELECT COUNT(*) FROM {tbl}", limit=1)
-        counts[tbl] = int(res.rows[0][0]) if res.rows and res.rows[0] else 0
-    return counts
+    where = f" WHERE {run_filter(run_ids)}" if run_ids is not None else ""
+    relation = "v_eval_evidence" if table_name == "eval_results" else table_name
+    rows: list[dict[str, Any]] = []
+    # Stable order across parallel Parquet scans. Apply the axis before the cap.
+    while len(rows) < limit:
+        res = reader.query_metrics_sql(
+            f"SELECT * FROM {relation}{where} ORDER BY ALL LIMIT {limit - len(rows)} OFFSET {len(rows)}",
+            limit=limit - len(rows), max_bytes=64 * 1024 * 1024,
+        )
+        rows.extend(dict(zip(res.columns, row, strict=True)) for row in res.rows)
+        if not res.truncated:
+            break
+        if not res.rows:
+            raise ValueError(f"One {table_name} row exceeds the export byte budget")
+    return rows
 
 
 class RsiDatasetExporter:
@@ -338,6 +336,8 @@ class RsiDatasetExporter:
                 sess.execute(sa.select(Experiment).order_by(Experiment.created_at.asc())).scalars()
             )
             runs = list(sess.execute(sa.select(Run).order_by(Run.created_at.asc())).scalars())
+            fingerprints = {fp.fingerprint_hash: fp for fp in sess.scalars(sa.select(EnvFingerprint))}
+            suites = {ev.eval_suite_id: ev for ev in sess.scalars(sa.select(EvalSuite))}
             incidents = list(
                 sess.execute(sa.select(Incident).order_by(Incident.first_seen_at.asc())).scalars()
             )
@@ -397,10 +397,23 @@ class RsiDatasetExporter:
             experiments = [e for e in experiments if e.axis == axis_filter]
             exp_id_set = {e.experiment_id for e in experiments}
             runs = [r for r in runs if r.experiment_id in exp_id_set]
+            reviews = [rev for rev in reviews if rev.experiment_id in exp_id_set]
             waterfalls = [w for w in waterfalls if w.axis == axis_filter]
             ideas = [i for i in ideas if i.axis == axis_filter]
             threads = [t for t in threads if t.axis == axis_filter]
 
+        run_ids = [run.run_id for run in runs]
+        raw_run_ids = run_ids if axis_filter else None
+        evidence = load_run_evidence(self._reader, run_ids)
+        # Reviews are ordered oldest first. An earlier approval can be superseded.
+        latest_verdict = {r.run_id: r.verdict for r in reviews if r.reviewer_role == "skeptic"}
+        conflicts = {
+            run.run_id for run in runs
+            if evidence[run.run_id].has_eval_conflicts
+            or False in recorded_checks(run).values()
+            or latest_verdict.get(run.run_id) in {"request_follow_up", "reject_confounded"}
+        }
+        disputed_experiments = {r.experiment_id for r in runs if r.run_id in conflicts}
         exp_by_id: dict[str, Experiment] = {e.experiment_id: e for e in experiments}
         runs_by_exp: dict[str, list[Run]] = {}
         for r in runs:
@@ -449,6 +462,8 @@ class RsiDatasetExporter:
                 default=None,
             )
             polarity, strength = _experiment_polarity(exp, best_run)
+            if exp.experiment_id in disputed_experiments and polarity == "positive":
+                polarity, strength = "neutral", 0.0
             prompt = (
                 f"Experiment {exp.short_code} [{exp.axis}] — {exp.title}\n"
                 f"Hypothesis: {exp.hypothesis}\n"
@@ -459,6 +474,8 @@ class RsiDatasetExporter:
             resp_parts = [
                 f"Verdict: {exp.verdict} (novelty={exp.novelty_status}, confounded={exp.is_confounded})",
             ]
+            if exp.experiment_id in disputed_experiments:
+                resp_parts.append("Linked evidence or a skeptic review raises concerns. Check the run before relying on this verdict.")
             if best_run is not None:
                 resp_parts.append(
                     f"Best run {best_run.run_id}: status={best_run.status}, "
@@ -522,6 +539,10 @@ class RsiDatasetExporter:
         for run in runs:
             exp_for_run = exp_by_id.get(run.experiment_id)
             polarity, strength = _run_polarity(run)
+            facts = evidence[run.run_id]
+            fp = fingerprints.get(run.fingerprint_hash)
+            if run.run_id in conflicts and polarity == "positive":
+                polarity, strength = "neutral", 0.0
             prompt = (
                 f"Training Run {run.run_id} (exp={exp_for_run.short_code if exp_for_run else run.experiment_id}, "
                 f"tier={run.tier}, sku={run.hardware_sku}, phase={run.schedule_phase})\n"
@@ -547,8 +568,19 @@ class RsiDatasetExporter:
                     signal_polarity=polarity,
                     signal_strength=strength,
                     prompt=prompt,
-                    response=response,
+                    response=(
+                        f"{response}\nEvidence covers {facts.distinct_steps} training steps and "
+                        f"{facts.eval_checkpoints} evaluation checkpoints. "
+                        f"{facts.eval_consistent} evaluations match their totals, "
+                        f"{facts.eval_missing_totals} lack totals, "
+                        f"{facts.eval_mismatches} disagree and {facts.eval_invalid} are invalid. "
+                        + " ".join(facts.next_actions())
+                    ).strip(),
                     labels={
+                        "telemetry_evidence": facts.model_dump(mode="json"),
+                        "has_eval_conflicts": facts.has_eval_conflicts,
+                        "latest_skeptic_verdict": latest_verdict.get(run.run_id),
+                        "requires_review": run.run_id in conflicts,
                         "run_id": run.run_id,
                         "experiment_short_code": exp_for_run.short_code if exp_for_run else None,
                         "axis": exp_for_run.axis if exp_for_run else None,
@@ -586,12 +618,16 @@ class RsiDatasetExporter:
                             "m_flop": run.m_flop,
                             "m_wallclock": run.m_wallclock,
                             "is_pareto_frontier": run.is_pareto_frontier,
-                            "preflight_report": run.preflight_report,
+                            # The full report can contain a launch command and worker environment.
+                            "preflight_report": {"recorded_checks": recorded_checks(run)},
                             "optimizer_spec": run.optimizer_spec,
                             "numeric_precision_spec": run.numeric_precision_spec,
                         }
                     ),
-                    provenance=_prov("reishi.runs", run.run_id, run.created_at),
+                    provenance={
+                        **_prov("reishi.runs", run.run_id, run.created_at),
+                        **run_provenance(run, exp_for_run, fp),
+                    },
                 )
             )
 
@@ -742,12 +778,16 @@ class RsiDatasetExporter:
         # 5. Skeptic Adversarial Reviews (approve = positive, reject/follow_up = negative corrective feedback)
         for rev in reviews:
             is_approved = rev.verdict == "approve_promotion"
+            disputed = is_approved and rev.run_id in conflicts
             _maybe_add(
                 SignalRecord(
                     record_id=_stable_record_id("skeptic_review", rev.review_id),
                     record_type="skeptic_review",
-                    signal_polarity="positive" if is_approved else "negative",
-                    signal_strength=0.80 if is_approved else (-0.90 if rev.verdict == "reject_confounded" else -0.45),
+                    signal_polarity="neutral" if disputed else ("positive" if is_approved else "negative"),
+                    signal_strength=(
+                        0.0 if disputed else 0.80 if is_approved
+                        else -0.90 if rev.verdict == "reject_confounded" else -0.45
+                    ),
                     prompt=(
                         f"Adversarial Skeptic Audit for run={rev.run_id}, experiment={rev.experiment_id}.\n"
                         f"Verification checks: {_compact_json(rev.checks_json)}\n"
@@ -760,6 +800,8 @@ class RsiDatasetExporter:
                     labels={
                         "verdict": rev.verdict,
                         "reviewer_role": rev.reviewer_role,
+                        "disputed_approval": disputed,
+                        "latest_skeptic_verdict": latest_verdict.get(rev.run_id),
                         "run_id": rev.run_id,
                         "experiment_id": rev.experiment_id,
                         "objection_count": len(rev.objections),
@@ -785,8 +827,11 @@ class RsiDatasetExporter:
                 SignalRecord(
                     record_id=_stable_record_id("waterfall_promotion", wf.waterfall_id),
                     record_type="waterfall_promotion",
-                    signal_polarity="positive",
-                    signal_strength=_clamp_strength(0.75 + min(0.25, 0.25 * max(0.0, math.log(max(wf.incremental_m_flop, 1e-6))))),
+                    signal_polarity="neutral" if wf.promoted_run_id in conflicts else "positive",
+                    signal_strength=(
+                        0.0 if wf.promoted_run_id in conflicts else
+                        _clamp_strength(0.75 + min(0.25, 0.25 * max(0.0, math.log(max(wf.incremental_m_flop, 1e-6)))))
+                    ),
                     prompt=(
                         f"Frontier Promotion Generation #{wf.generation_seq} [{wf.axis}]: {wf.label} "
                         f"(run={wf.promoted_run_id}). Report incremental and cumulative compute multipliers."
@@ -1099,7 +1144,7 @@ class RsiDatasetExporter:
 
         # 12. High-signal Parquet tables (`loss_anomalies`, `kernel_benchmarks`) + Optional Raw Telemetry
         anomalies_rows = _query_parquet_rows(
-            self._reader, "loss_anomalies", limit=max(1000, opts.max_raw_rows_per_table)
+            self._reader, "loss_anomalies", limit=max(1000, opts.max_raw_rows_per_table), run_ids=raw_run_ids,
         )
         for idx, row in enumerate(anomalies_rows):
             src_id = f"{row.get('run_id')}:{row.get('step')}:{row.get('anomaly_type')}:{idx}"
@@ -1130,7 +1175,7 @@ class RsiDatasetExporter:
             )
 
         kernel_rows = _query_parquet_rows(
-            self._reader, "kernel_benchmarks", limit=max(1000, opts.max_raw_rows_per_table)
+            self._reader, "kernel_benchmarks", limit=max(1000, opts.max_raw_rows_per_table), run_ids=raw_run_ids,
         )
         for idx, row in enumerate(kernel_rows):
             passed = bool(row.get("sanitizer_passed")) and bool(row.get("equiv_passed"))
@@ -1205,10 +1250,13 @@ class RsiDatasetExporter:
                 exp_obj = exp_by_id.get(eid)
                 if exp_obj is None:
                     continue
-                linked_verdicts.append(exp_obj.verdict)
+                if eid not in disputed_experiments:
+                    linked_verdicts.append(exp_obj.verdict)
                 if exp_obj.verdict in {"refuted", "invalid"} or exp_obj.is_confounded:
                     has_failure = True
                 for er in runs_by_exp.get(eid, []):
+                    if er.run_id in conflicts:
+                        continue
                     if er.is_pareto_frontier:
                         has_pareto = True
                     if er.m_flop is not None and (best_m_flop is None or er.m_flop > best_m_flop):
@@ -1218,7 +1266,7 @@ class RsiDatasetExporter:
 
             for rid in r_ids:
                 r_obj = run_by_id.get(rid)
-                if r_obj is None:
+                if r_obj is None or rid in conflicts:
                     continue
                 if r_obj.is_pareto_frontier:
                     has_pareto = True
@@ -1404,7 +1452,17 @@ class RsiDatasetExporter:
             entity_label = iev.short_code or iev.entity_id or iev.entity_type
             prec = iev.rule_precision if iev.rule_precision is not None else 0.75
 
-            if iev.event_kind == "finding":
+            if iev.event_kind == "telemetry_snapshot":
+                _maybe_add(SignalRecord(
+                    record_id=_stable_record_id("telemetry_snapshot", iev.event_id),
+                    record_type="telemetry_snapshot", signal_polarity="neutral", signal_strength=0.0,
+                    prompt=f"Report the telemetry coverage for {iev.entity_id} as of {iev.ts}.",
+                    response=_compact_json(iev.evidence),
+                    labels={"run_id": iev.entity_id, "axis": iev.axis, "event_id": iev.event_id},
+                    raw=iev.model_dump(mode="json"),
+                    provenance=_prov("integrity_logs.telemetry_snapshot", iev.event_id, iev.ts),
+                ))
+            elif iev.event_kind == "finding":
                 integrity_findings_events.append(iev)
                 if iev.dismissed_as == "false_positive":
                     pol_i: SignalPolarity = "neutral"
@@ -1533,44 +1591,48 @@ class RsiDatasetExporter:
                 )
 
         # Raw Parquet telemetry rows (for raw_telemetry.jsonl / offline training & analytics)
-        raw_telemetry_count = 0
-        if opts.include_raw and opts.max_raw_rows_per_table > 0:
-            for tbl in _RAW_PARQUET_TABLES:
-                rows = (
-                    anomalies_rows
-                    if tbl == "loss_anomalies"
-                    else (kernel_rows if tbl == "kernel_benchmarks" else _query_parquet_rows(self._reader, tbl, limit=opts.max_raw_rows_per_table))
+        for tbl in _raw_tables(opts):
+            if tbl == "loss_anomalies":
+                rows = anomalies_rows[:opts.max_raw_rows_per_table]
+            elif tbl == "kernel_benchmarks":
+                rows = kernel_rows[:opts.max_raw_rows_per_table]
+            else:
+                rows = _query_parquet_rows(
+                    self._reader, tbl, limit=opts.max_raw_rows_per_table, run_ids=raw_run_ids,
                 )
-                for idx, row in enumerate(rows):
-                    if axis_filter and "run_id" in row and not any(r.run_id == row.get("run_id") for r in runs):
-                        continue
-                    raw_telemetry_count += 1
-                    src_id = f"{row.get('run_id') or row.get('node_id') or 'global'}:{row.get('step', idx)}:{idx}"
-                    rec_type = f"raw_{tbl}"
-                    raw_pol: SignalPolarity = "negative" if tbl == "loss_anomalies" else "neutral"
-                    raw_str = -0.75 if tbl == "loss_anomalies" else 0.0
-                    _maybe_add(
-                        SignalRecord(
-                            record_id=_stable_record_id(rec_type, src_id),
-                            record_type=rec_type,
-                            signal_polarity=raw_pol,
-                            signal_strength=raw_str,
-                            prompt=f"Raw telemetry row from {tbl} ({src_id})",
-                            response=_compact_json(row),
-                            labels={
-                                "table": tbl,
-                                "run_id": row.get("run_id"),
-                                "step": row.get("step"),
-                            },
-                            raw=row,
-                            provenance=_prov(f"parquet.{tbl}", src_id, row.get("ts") or row.get("window_start")),
-                        ),
-                        is_raw=True,
-                    )
+            occurrences: Counter[str] = Counter()
+            for row in rows:
+                labels = {"table": tbl, "run_id": row.get("run_id"), "step": row.get("step")}
+                if tbl == "eval_results":
+                    for key in ("recomputed_value", "arithmetic_status", "invalid_metadata", "conflicting_values"):
+                        labels[key] = row.pop(key)
+                    suite = suites.get(row["eval_suite_id"])
+                    labels["manifest_sha256"] = manifest_digest(suite)
+                content = _compact_json(row)
+                digest = compute_sha256_hex(content)
+                occurrences[digest] += 1
+                src_id = f"{digest}:{occurrences[digest]}"
+                rec_type = f"raw_{tbl}"
+                _maybe_add(
+                    SignalRecord(
+                        record_id=_stable_record_id(rec_type, src_id),
+                        record_type=rec_type,
+                        signal_polarity="negative" if tbl == "loss_anomalies" else "neutral",
+                        signal_strength=-0.75 if tbl == "loss_anomalies" else 0.0,
+                        prompt=f"Raw telemetry row from {tbl} ({src_id})",
+                        response=content,
+                        labels=labels,
+                        raw=row,
+                        provenance=_prov(f"parquet.{tbl}", src_id, row.get("ts") or row.get("window_start")),
+                    ),
+                    is_raw=True,
+                )
 
         # 13. Build Contrastive DPO / ORPO Preference Pairs (positive vs negative on same axis / DAG)
         # 13a. Parent-refuted -> child-confirmed causal refinement pairs
         for exp in experiments:
+            if exp.experiment_id in disputed_experiments:
+                continue
             if exp.verdict == "confirmed" and exp.parent_experiment_id and exp.parent_experiment_id in exp_by_id:
                 parent = exp_by_id[exp.parent_experiment_id]
                 if parent.verdict in {"refuted", "invalid"}:
@@ -1594,6 +1656,8 @@ class RsiDatasetExporter:
         # 13b. Same-axis positive-run vs negative/worse-run pairs (capped cleanly to avoid quadratic blowup)
         runs_by_axis: dict[str, list[tuple[Run, Experiment | None]]] = {}
         for r in runs:
+            if r.run_id in conflicts:
+                continue
             exp_r = exp_by_id.get(r.experiment_id)
             ax = exp_r.axis if exp_r is not None else "unknown"
             runs_by_axis.setdefault(ax, []).append((r, exp_r))
@@ -1602,9 +1666,10 @@ class RsiDatasetExporter:
             pos_runs = [
                 (r, e)
                 for r, e in ax_runs
-                if r.is_pareto_frontier
-                or (r.m_flop is not None and r.m_flop > 1.0)
-                or (e is not None and e.verdict == "confirmed")
+                if r.status == "completed" and r.hardware_validity_flag == "clean"
+                and (e is None or (not e.is_confounded and e.verdict not in {"refuted", "invalid"}))
+                and (r.is_pareto_frontier or (r.m_flop is not None and r.m_flop > 1.0)
+                     or (e is not None and e.verdict == "confirmed"))
             ]
             neg_runs = [
                 (r, e)
@@ -1618,9 +1683,11 @@ class RsiDatasetExporter:
                 scored = [
                     (r, e)
                     for r, e in ax_runs
-                    if r.final_uncheatable_bpb is not None and math.isfinite(r.final_uncheatable_bpb)
+                    if r.status == "completed" and r.hardware_validity_flag == "clean"
+                    and (e is None or not e.is_confounded)
+                    and r.final_uncheatable_bpb is not None and math.isfinite(r.final_uncheatable_bpb)
                 ]
-                scored.sort(key=lambda pair: float(pair[0].final_uncheatable_bpb or 999.0))
+                scored.sort(key=lambda pair: float(pair[0].final_uncheatable_bpb or 0.0))
                 if len(scored) >= 2:
                     pos_runs = scored[: max(1, len(scored) // 3)]
                     neg_runs = scored[max(1, len(scored) // 2) :]
@@ -1817,7 +1884,7 @@ class RsiDatasetExporter:
             integrity_events_count=len(integrity_events),
             integrity_findings_count=len(integrity_findings_events),
             integrity_feedback_count=len(integrity_feedback_events),
-            raw_telemetry_rows=raw_telemetry_count,
+            raw_telemetry_rows=len(raw_records),
             counts_by_record_type=dict(sorted(type_counts.items())),
             counts_by_polarity={
                 "positive": polarity_counts.get("positive", 0),
@@ -1841,7 +1908,22 @@ class RsiDatasetExporter:
         structured_payload = self.build_dataset(
             opts.model_copy(update={"include_raw": False})
         )
-        pq_counts = _query_parquet_counts(self._reader) if opts.include_raw else {}
+        pq_counts: dict[str, int] = {}
+        tables = _raw_tables(opts)
+        if tables:
+            where = ""
+            if opts.axis and opts.axis.strip():
+                with self._db.session() as sess:
+                    selected = sess.scalars(
+                        sa.select(Run.run_id).join(Experiment, Run.experiment_id == Experiment.experiment_id)
+                        .where(Experiment.axis == opts.axis.strip())
+                    )
+                    where = f" WHERE {run_filter(selected)}"
+            for tbl in tables:
+                res = self._reader.query_metrics_sql(f"SELECT count(*) FROM {tbl}{where}", limit=1)
+                if not res.rows:
+                    raise ValueError(f"Cannot count {tbl} within the query budget")
+                pq_counts[tbl] = int(res.rows[0][0])
         capped_raw = sum(min(c, opts.max_raw_rows_per_table) for c in pq_counts.values())
         summary = structured_payload.summary
         counts_by_type = dict(summary.counts_by_record_type)
@@ -1955,6 +2037,10 @@ class RsiDatasetExporter:
             "mcp_tool_traces.jsonl": mcp_jsonl.encode("utf-8"),
             "raw_telemetry.jsonl": raw_jsonl.encode("utf-8"),
         }
+        files["run_evidence.jsonl"] = b"".join(
+            (_compact_json(rec.model_dump(mode="json")) + "\n").encode("utf-8")
+            for rec in payload.signals if rec.record_type in {"run_trajectory", "telemetry_snapshot"}
+        )
         manifest = {
             "export_schema_version": EXPORT_SCHEMA_VERSION,
             "sealed_audit_excluded": True,

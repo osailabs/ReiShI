@@ -37,6 +37,7 @@ from reishi.common.enums import (
     StorageMode,
     Verdict,
 )
+from reishi.common.flops import nll_to_bpb, nll_to_log_ppl
 from reishi.common.paths import atomic_write_text, resolve_path
 from reishi.common.provenance import compute_sha256_hex
 from reishi.storage.archive_repo import (
@@ -60,6 +61,7 @@ from reishi.storage.incident_repo import (
 )
 from reishi.storage.models import ErrorEvent
 from reishi.storage.parquet_sink import ParquetTelemetryWriter, TelemetrySpoolFlusher
+from reishi.storage.run_evidence import comparable_bpb
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
 
 IngestFormat = Literal["auto", "log", "json", "jsonl", "yaml", "toml", "csv", "tsv"]
@@ -194,7 +196,6 @@ _WARNING_LOG_PATTERNS: tuple[tuple[re.Pattern[str], IncidentCategory, IncidentSe
         "RuntimeWarning",
     ),
 )
-_LN2 = math.log(2.0)
 
 
 class _StrictModel(BaseModel):
@@ -383,6 +384,16 @@ def _finite_int(raw: Any) -> int | None:
     if val is None:
         return None
     return round(val)
+
+
+def _optional_bool(value: Any) -> bool | None:
+    """Handle boolean strings from CSV and logs without treating 'false' as true."""
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes"}:
+        return True
+    if text in {"false", "0", "no"}:
+        return False
+    return None
 
 
 def _first_present(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
@@ -580,7 +591,7 @@ def _extract_metadata_from_dict(
         "all_in_flops": ("all_in_flops",),
         "wallclock_gpu_hours": ("wallclock_gpu_hours", "gpu_hours"),
         "mean_mfu": ("mean_mfu", "mfu"),
-        "final_uncheatable_bpb": ("final_uncheatable_bpb", "final_bpb", "val_bpb", "eval_bpb", "bpb"),
+        "final_uncheatable_bpb": ("final_uncheatable_bpb", "final_bpb"),
         "final_monorepo_pretrain_log_ppl": (
             "final_monorepo_pretrain_log_ppl",
             "monorepo_pretrain_log_ppl",
@@ -736,7 +747,11 @@ def _classify_and_append_record(
     gpu_hours = _finite_float(_first_present(rec, ("wallclock_gpu_hours", "gpu_hours")))
     if gpu_hours is None:
         elapsed_sec = _finite_float(_first_present(rec, ("elapsed_sec", "steady_train_s")))
-        gpu_hours = (elapsed_sec / 3600.0) if elapsed_sec is not None else 0.0
+        gpu_hours = (elapsed_sec / 3600.0) if elapsed_sec is not None else None
+    step_gpu_hours = gpu_hours
+    # Evaluation rows still require a numeric axis in the historical schema.
+    if gpu_hours is None:
+        gpu_hours = 0.0
     sched = str(rec.get("schedule_phase") or default_schedule_phase).strip() or default_schedule_phase
 
     # 3b. OSAI / model1-recipe structured eval lines (`eval_step` + `val_r2`/`val_r3`/`val_r4` or `extrap` / `reasoning_swa`)
@@ -894,9 +909,18 @@ def _classify_and_append_record(
                         }
                     )
 
-    # 4. Explicit eval_results record (`metric_name` + `value`)
-    if "metric_name" in rec and "value" in rec:
+    # Preserve explicit claims for auditing. Only derive a score if it was omitted.
+    if "metric_name" in rec:
+        metric = str(rec["metric_name"]).strip()
         val = _finite_float(rec.get("value"))
+        nll_sum = _finite_float(rec.get("nll_sum"))
+        byte_count = _finite_int(rec.get("byte_count"))
+        token_count = _finite_int(rec.get("token_count"))
+        if rec.get("value") is None and nll_sum is not None and nll_sum >= 0:
+            if metric == "bpb" and byte_count and byte_count > 0:
+                val = nll_to_bpb(nll_sum, byte_count)
+            elif metric == "log_ppl" and token_count and token_count > 0:
+                val = nll_to_log_ppl(nll_sum, token_count)
         if val is not None:
             eval_results.append(
                 {
@@ -908,15 +932,19 @@ def _classify_and_append_record(
                     "all_in_flops": all_in_flops,
                     "wallclock_gpu_hours": gpu_hours,
                     "schedule_phase": sched,
-                    "is_wsd_cooldown": bool(rec.get("is_wsd_cooldown", False)),
+                    "is_wsd_cooldown": _optional_bool(rec.get("is_wsd_cooldown")) is True,
                     "eval_suite_id": str(rec.get("eval_suite_id") or rec.get("suite_id") or default_eval_suite).strip(),
                     "domain": str(rec.get("domain") or "overall").strip() or "overall",
-                    "metric_name": str(rec["metric_name"]).strip(),
+                    "metric_name": metric,
                     "context_mode": str(rec.get("context_mode") or "file").strip(),
                     "value": val,
-                    "nll_sum": _finite_float(rec.get("nll_sum")),
-                    "byte_count": _finite_int(rec.get("byte_count")),
-                    "token_count": _finite_int(rec.get("token_count")),
+                    "eval_context_len": _finite_int(rec.get("eval_context_len")),
+                    "n_samples": _finite_int(rec.get("n_samples")),
+                    "ci_low": _finite_float(rec.get("ci_low")),
+                    "ci_high": _finite_float(rec.get("ci_high")),
+                    "nll_sum": nll_sum,
+                    "byte_count": byte_count,
+                    "token_count": token_count,
                 }
             )
             return
@@ -937,7 +965,7 @@ def _classify_and_append_record(
         x is not None for x in (loss_num, bpb_num, val_bpb_num, grad_num)
     ) or (step is not None and raw_lr is not None)
 
-    if has_step_signal and "eval_step" not in rec:
+    if has_step_signal and ("eval_step" not in rec or val_bpb_num is not None):
         step_val = step if step is not None else len(step_metrics) + 1
         nan_detected = any(
             x is not None and not math.isfinite(x) for x in (loss_num, bpb_num, val_bpb_num, grad_num)
@@ -954,13 +982,8 @@ def _classify_and_append_record(
                 }
             )
         else:
-            train_loss = float(loss_num) if loss_num is not None else (
-                float(bpb_num) * _LN2 if bpb_num is not None else (float(val_bpb_num) * _LN2 if val_bpb_num is not None else 0.0)
-            )
-            train_bpb = float(bpb_num) if bpb_num is not None else (
-                float(val_bpb_num) if val_bpb_num is not None else (train_loss / _LN2)
-            )
-            lr_val = _finite_float(raw_lr) or 0.0
+            # Nats/token alone cannot determine BPB. Keep missing observations null.
+            lr_val = _finite_float(raw_lr)
             mfu_raw = _finite_float(rec.get("mfu"))
             if mfu_raw is not None and mfu_raw > 1.0:
                 mfu_raw = mfu_raw / 100.0
@@ -1003,11 +1026,11 @@ def _classify_and_append_record(
                 "tokens_seen": tokens_seen,
                 "direct_flops": direct_flops,
                 "all_in_flops": all_in_flops,
-                "wallclock_gpu_hours": gpu_hours,
+                "wallclock_gpu_hours": step_gpu_hours,
                 "schedule_phase": sched,
-                "is_wsd_cooldown": bool(rec.get("is_wsd_cooldown", False)),
-                "train_loss": train_loss,
-                "train_bpb": train_bpb,
+                "is_wsd_cooldown": _optional_bool(rec.get("is_wsd_cooldown")) is True,
+                "train_loss": loss_num,
+                "train_bpb": bpb_num,
                 "val_bpb_overall": float(val_bpb_num) if val_bpb_num is not None else None,
                 "val_bpb_by_domain": domain_bpbs if isinstance(domain_bpbs, (dict, str)) else None,
                 "aux_losses": aux_dict if aux_dict else None,
@@ -1017,6 +1040,21 @@ def _classify_and_append_record(
                 "tokens_per_sec_per_gpu": tok_s,
                 "mfu": mfu_raw,
             }
+            for key in (
+                "loss_p50", "loss_p90", "loss_p99", "pred_entropy", "calibration_gap",
+                "decision_tok_nll", "boilerplate_tok_nll", "icl_context_slope", "top1_acc",
+                "top5_acc", "true_tok_mrr", "logit_z_loss", "excess_rho_loss",
+                "memorization_canary_nll", "grad_clip_rate", "loss_scale", "hfu",
+                "joules_per_token", "jit_compile_sec",
+            ):
+                if key in rec:
+                    step_row[key] = _finite_float(rec[key])
+            if isinstance(rec.get("aux_losses"), Mapping):
+                step_row["aux_losses"] = {**aux_dict, **rec["aux_losses"]}
+            if "fp8_overflow_count" in rec:
+                step_row["fp8_overflow_count"] = _finite_int(rec["fp8_overflow_count"])
+            if isinstance(rec.get("loss_by_pos_bucket"), (dict, str)):
+                step_row["loss_by_pos_bucket"] = rec["loss_by_pos_bucket"]
             step_metrics.append(step_row)
 
             # Auto-emit overall & per-domain eval_results so BPB vs FLOPs graphs populate automatically!
@@ -1031,12 +1069,19 @@ def _classify_and_append_record(
                         "all_in_flops": all_in_flops,
                         "wallclock_gpu_hours": gpu_hours,
                         "schedule_phase": sched,
-                        "is_wsd_cooldown": bool(rec.get("is_wsd_cooldown", False)),
+                        "is_wsd_cooldown": _optional_bool(rec.get("is_wsd_cooldown")) is True,
                         "eval_suite_id": str(rec.get("eval_suite_id") or default_eval_suite).strip(),
                         "domain": str(rec.get("domain") or "overall").strip() or "overall",
                         "metric_name": "bpb",
-                        "context_mode": "file",
+                        "context_mode": str(rec.get("context_mode") or "file"),
+                        "eval_context_len": _finite_int(rec.get("eval_context_len")),
                         "value": float(val_bpb_num),
+                        "n_samples": _finite_int(rec.get("eval_n_samples")),
+                        "ci_low": _finite_float(rec.get("val_bpb_ci_low")),
+                        "ci_high": _finite_float(rec.get("val_bpb_ci_high")),
+                        "nll_sum": _finite_float(rec.get("eval_nll_sum")),
+                        "byte_count": _finite_int(rec.get("eval_byte_count")),
+                        "token_count": _finite_int(rec.get("eval_token_count")),
                     }
                 )
             if isinstance(domain_bpbs, Mapping):
@@ -1053,11 +1098,12 @@ def _classify_and_append_record(
                                 "all_in_flops": all_in_flops,
                                 "wallclock_gpu_hours": gpu_hours,
                                 "schedule_phase": sched,
-                                "is_wsd_cooldown": bool(rec.get("is_wsd_cooldown", False)),
+                                "is_wsd_cooldown": _optional_bool(rec.get("is_wsd_cooldown")) is True,
                                 "eval_suite_id": str(rec.get("eval_suite_id") or default_eval_suite).strip(),
                                 "domain": str(dom).strip() or "overall",
                                 "metric_name": "bpb",
-                                "context_mode": "file",
+                                "context_mode": str(rec.get("context_mode") or "file"),
+                                "eval_context_len": _finite_int(rec.get("eval_context_len")),
                                 "value": dom_f,
                             }
                         )
@@ -1116,7 +1162,33 @@ def _classify_and_append_record(
     if mfu_rp is not None and mfu_rp > 1.0:
         mfu_rp = mfu_rp / 100.0
 
-    if any(x is not None for x in (gpu_sm, hbm_gb, step_ms, temp_c, power_w, comm_ms, dl_ms)):
+    measurements: dict[str, Any] = {
+        "gpu_sm_util_pct": gpu_sm,
+        "hbm_alloc_gb": hbm_gb,
+        "step_time_ms": step_ms,
+        "comm_wait_ms": comm_ms,
+        "dataloader_stall_ms": dl_ms,
+        "gpu_temp_c": temp_c,
+        "gpu_power_w": power_w,
+        "clock_throttled": _optional_bool(rec.get("clock_throttled")),
+        "ecc_xid_count": _finite_int(rec.get("ecc_xid_count")),
+        "compile_graph_breaks": _finite_int(rec.get("compile_graph_breaks")),
+    }
+    for key in (
+        "tensor_core_util_pct", "accel_matrix_util_pct", "hbm_reserved_gb", "hbm_frag_ratio",
+        "hbm_bw_util_pct", "hbm_read_gbps", "hbm_write_gbps", "l2_hit_rate_pct", "pcie_h2d_gbps",
+        "pcie_d2h_gbps", "fwd_ms", "bwd_ms", "opt_ms", "checkpoint_pause_ms", "nvlink_gbps",
+        "ib_gbps", "accel_fabric_gbps", "comm_algbw_gbps", "comm_busbw_gbps",
+        "comm_hidden_overlap_frac", "straggler_skew_ms", "nvme_read_mbps", "nvme_write_mbps",
+        "page_cache_hit_pct", "dataloader_tok_per_s_per_core", "wan_tailscale_mbps",
+        "wan_rtt_ms", "cpu_util_pct", "host_ram_gb", "tflops_per_watt", "tok_per_sec_per_watt",
+    ):
+        if key in rec:
+            measurements[key] = _finite_float(rec[key])
+    for key in ("comm_op_breakdown_json", "pipeline_stage_ms_json"):
+        if isinstance(rec.get(key), (dict, str)):
+            measurements[key] = rec[key]
+    if any(v is not None for v in measurements.values()) or rec.get("hardware_validity_flag"):
         resource_profiles.append(
             {
                 "run_id": rec_run_id,
@@ -1125,15 +1197,10 @@ def _classify_and_append_record(
                 "node_id": str(rec.get("node_id") or "auto-ingest-node"),
                 "hardware_sku": str(rec.get("hardware_sku") or default_hardware_sku),
                 "rank": _finite_int(rec.get("rank")) or 0,
-                "gpu_sm_util_pct": gpu_sm,
                 "mfu": mfu_rp,
-                "hbm_alloc_gb": hbm_gb,
-                "step_time_ms": step_ms,
-                "comm_wait_ms": comm_ms,
-                "dataloader_stall_ms": dl_ms,
-                "gpu_temp_c": temp_c,
-                "gpu_power_w": power_w,
+                "roofline_regime": str(rec["roofline_regime"]) if rec.get("roofline_regime") else None,
                 "hardware_validity_flag": str(rec.get("hardware_validity_flag") or "clean"),
+                **measurements,
             }
         )
 
@@ -1180,8 +1247,11 @@ def _extract_from_structured_payload(
             for item in val:
                 if isinstance(item, Mapping):
                     merged = dict(item)
-                    if list_key in {"eval_results", "evals"} and "eval_suite_id" not in merged and "eval_suite_id" in payload:
-                        merged["eval_suite_id"] = payload["eval_suite_id"]
+                    if list_key in {"eval_results", "evals", "results"}:
+                        for field in ("eval_suite_id", "context_mode", "eval_context_len",
+                                      "schedule_phase", "is_wsd_cooldown"):
+                            if field in payload:
+                                merged.setdefault(field, payload[field])
                     if "run_id" not in merged and "run_id" in payload:
                         merged["run_id"] = payload["run_id"]
                     records_out.append(merged)
@@ -1600,6 +1670,8 @@ def _detect_statistical_loss_spikes(
     existing_steps = {int(a["step"]) for a in loss_anomalies}
     history: list[float] = []
     for row in sorted(step_metrics, key=lambda r: int(r["step"])):
+        if row.get("train_loss") is None:
+            continue
         loss = float(row["train_loss"])
         step = int(row["step"])
         if len(history) >= 5:
@@ -1751,7 +1823,7 @@ def parse_artifacts_to_bundle(
             default_eval_suite=resolved_eval_suite,
             default_hardware_sku=resolved_sku,
             default_schedule_phase=schedule_phase.value,
-            n_active_params=n_active,
+            n_active_params=_finite_int(meta.get("n_active_params")) or 0,
             now=now,
             step_metrics=step_metrics,
             eval_results=eval_results,
@@ -1773,45 +1845,61 @@ def parse_artifacts_to_bundle(
             by_step[int(row["step"])] = row
         step_metrics = [by_step[s] for s in sorted(by_step)]
 
-    # Deduplicate eval_results by (step, eval_suite_id, domain, metric_name) keeping latest
+    # Collapse exact repeats but retain conflicting scores for the integrity auditor.
     if eval_results:
-        by_ev: dict[tuple[int, str, str, str], dict[str, Any]] = {}
+        by_ev: dict[tuple[int, str, str, str, str, int | None, str, bool, float], dict[str, Any]] = {}
         for er in eval_results:
             ev_key = (
                 int(er["step"]),
                 str(er["eval_suite_id"]),
                 str(er["domain"]),
                 str(er["metric_name"]),
+                str(er["context_mode"]),
+                er.get("eval_context_len"),
+                er["schedule_phase"],
+                er["is_wsd_cooldown"],
+                float(er["value"]),
             )
-            by_ev[ev_key] = er
+            # Prefer the measurement with arithmetic evidence over a bare summary.
+            old = by_ev.get(ev_key)
+            if old is None or old.get("nll_sum") is None or er.get("nll_sum") is not None:
+                by_ev[ev_key] = er
         eval_results = list(by_ev.values())
 
-    # Deduplicate resource_profiles by (step, rank) keeping latest
+    # Rank IDs may be local to a worker, so include the node in the observation key.
     if resource_profiles:
-        by_rp: dict[tuple[int, int], dict[str, Any]] = {}
+        by_rp: dict[tuple[int, str, int], dict[str, Any]] = {}
         for rp in resource_profiles:
-            by_rp[(int(rp["step"]), int(rp["rank"]))] = rp
+            by_rp[(int(rp["step"]), str(rp["node_id"]), int(rp["rank"]))] = rp
         resource_profiles = [by_rp[k] for k in sorted(by_rp)]
 
-    # Attach overall & per-domain eval BPB onto matching step_metrics rows for rich RunsView plotting
+    # Do not flatten competing evaluation protocols into a single training curve.
     if step_metrics and eval_results:
-        ev_overall_by_step: dict[int, float] = {}
-        ev_doms_by_step: dict[int, dict[str, float]] = {}
-        for er in eval_results:
-            if er["metric_name"] != "bpb":
-                continue
-            st = int(er["step"])
-            dom = str(er["domain"])
-            if dom == "overall":
-                ev_overall_by_step[st] = float(er["value"])
-            elif dom not in {"r2", "r4", "r5", "r6"}:
-                ev_doms_by_step.setdefault(st, {})[dom] = float(er["value"])
-        for row in step_metrics:
-            st = int(row["step"])
-            if row.get("val_bpb_overall") is None and st in ev_overall_by_step:
-                row["val_bpb_overall"] = ev_overall_by_step[st]
-            if row.get("val_bpb_by_domain") is None and st in ev_doms_by_step:
-                row["val_bpb_by_domain"] = ev_doms_by_step[st]
+        candidates = [
+            er for er in eval_results
+            if er["metric_name"] == "bpb"
+            and _infer_suite_kind(er["eval_suite_id"]) == "uncheatable"
+            and (eval_suite_override is None or er["eval_suite_id"] == eval_suite_override)
+            and er["domain"] not in {"r2", "r4", "r5", "r6"}
+        ]
+        protocols = {
+            (er["eval_suite_id"], er["context_mode"], er.get("eval_context_len"),
+             er["schedule_phase"], er["is_wsd_cooldown"])
+            for er in candidates
+        }
+        if len(protocols) == 1:
+            values: dict[int, dict[str, set[float]]] = {}
+            for er in candidates:
+                scores = values.setdefault(er["step"], {})
+                scores.setdefault(er["domain"], set()).add(er["value"])
+            for row in step_metrics:
+                scores = values.get(row["step"], {})
+                unique = {dom: next(iter(v)) for dom, v in scores.items() if len(v) == 1}
+                overall = unique.pop("overall", None)
+                if row.get("val_bpb_overall") is None:
+                    row["val_bpb_overall"] = overall
+                if row.get("val_bpb_by_domain") is None and unique:
+                    row["val_bpb_by_domain"] = unique
 
     # Detect quantitative training warnings (restarts, compile/throughput stalls, MoE imbalance, spikes)
     _detect_telemetry_warnings(
@@ -1832,7 +1920,7 @@ def parse_artifacts_to_bundle(
         max_step_tokens = max(int(r["tokens_seen"]) for r in step_metrics)
         max_step_flops = max(float(r["direct_flops"]) for r in step_metrics)
         max_step_all_in = max(float(r["all_in_flops"]) for r in step_metrics)
-        max_step_gh = max(float(r["wallclock_gpu_hours"]) for r in step_metrics)
+        max_step_gh = max(float(r["wallclock_gpu_hours"] or 0.0) for r in step_metrics)
         realized_tokens = max(realized_tokens, max_step_tokens)
         direct_flops = max(direct_flops, max_step_flops)
         all_in_flops = max(all_in_flops, max_step_all_in, direct_flops)
@@ -1848,40 +1936,12 @@ def parse_artifacts_to_bundle(
     target_tokens = _finite_int(meta.get("target_tokens")) or realized_tokens
 
     final_bpb = _finite_float(meta.get("final_uncheatable_bpb"))
-    bpb_evals = [
-        r for r in eval_results
-        if r["metric_name"] == "bpb" and r["domain"] == "overall"
-    ]
-    if bpb_evals:
-        bpb_evals.sort(key=lambda r: int(r["step"]))
+    bpb_evals = comparable_bpb(
+        (r for r in eval_results if _infer_suite_kind(r["eval_suite_id"]) == "uncheatable"),
+        suite_id=eval_suite_override,
+    )
+    if bpb_evals and final_bpb is None:
         final_bpb = float(bpb_evals[-1]["value"])
-    elif final_bpb is None and step_metrics:
-        val_bpbs = [float(r["val_bpb_overall"]) for r in step_metrics if r.get("val_bpb_overall") is not None]
-        if val_bpbs:
-            final_bpb = val_bpbs[-1]
-        else:
-            final_bpb = float(step_metrics[-1]["train_bpb"])
-            # Emit a summary eval point if we have positive FLOPs so Frontier chart plots this run
-            if direct_flops > 0.0 and not eval_results:
-                last_step = step_metrics[-1]
-                eval_results.append(
-                    {
-                        "run_id": resolved_run_id,
-                        "step": int(last_step["step"]),
-                        "ts": last_step["ts"],
-                        "tokens_seen": int(last_step["tokens_seen"]),
-                        "direct_flops": float(last_step["direct_flops"]),
-                        "all_in_flops": float(last_step["all_in_flops"]),
-                        "wallclock_gpu_hours": float(last_step["wallclock_gpu_hours"]),
-                        "schedule_phase": str(last_step["schedule_phase"]),
-                        "is_wsd_cooldown": False,
-                        "eval_suite_id": resolved_eval_suite,
-                        "domain": "overall",
-                        "metric_name": "bpb",
-                        "context_mode": "file",
-                        "value": final_bpb,
-                    }
-                )
 
     final_pre_ppl = _finite_float(meta.get("final_monorepo_pretrain_log_ppl"))
     final_eval_ppl = _finite_float(meta.get("final_monorepo_eval_log_ppl"))
@@ -2026,6 +2086,51 @@ def parse_artifacts_to_bundle(
     return bundle, detected_formats
 
 
+_REPLAY_KEYS = {
+    "step_metrics": ("step",),
+    "eval_results": (
+        "step", "eval_suite_id", "domain", "metric_name", "context_mode", "eval_context_len",
+        "schedule_phase", "is_wsd_cooldown", "value", "nll_sum", "byte_count", "token_count",
+        "n_samples", "ci_low", "ci_high",
+    ),
+    "resource_profiles": ("step", "node_id", "rank"),
+    "loss_anomalies": ("step", "anomaly_type"),
+}
+
+
+def _exclude_replays(
+    reader: DuckDBTelemetryReader,
+    table: str,
+    run_id: str,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Check the incoming step range against all pages, retaining new evaluation evidence."""
+    if not rows:
+        return []
+    columns = _REPLAY_KEYS[table]
+    keys = [tuple(row.get(col) for col in columns) for row in rows]
+    first_step = min(int(row["step"]) for row in rows)
+    last_step = max(int(row["step"]) for row in rows)
+    unseen = set(keys)
+    escaped = run_id.replace("'", "''")
+    sql = (
+        f"SELECT DISTINCT {', '.join(columns)} FROM {table} WHERE run_id = '{escaped}' "
+        f"AND step BETWEEN {first_step} AND {last_step} ORDER BY ALL"
+    )
+    offset = 0
+    while unseen:
+        page = reader.query_metrics_sql(
+            f"{sql} OFFSET {offset}", limit=10_000, max_bytes=4 * 1024 * 1024,
+        )
+        unseen.difference_update(tuple(row) for row in page.rows)
+        if not page.truncated:
+            break
+        if not page.rows:
+            raise ValueError(f"A {table} replay key exceeds the query byte limit")
+        offset += len(page.rows)
+    return [row for key, row in zip(keys, rows, strict=True) if key in unseen]
+
+
 class UniversalAutoIngester:
     """Persists parsed multi-format artifacts into ReiShI Postgres/SQLite + Parquet/S3."""
 
@@ -2080,7 +2185,8 @@ class UniversalAutoIngester:
                 tokenizer_hash=compute_sha256_hex(bundle.dataset_snapshot_id),
                 total_tokens=max(1, bundle.target_tokens or bundle.realized_tokens or 1_000_000),
                 mixture_spec={"auto_ingested": 1.0},
-            )
+            ),
+            update_existing=False,
         )
 
         # Env fingerprint
@@ -2098,7 +2204,8 @@ class UniversalAutoIngester:
                 tokenizer_hash=compute_sha256_hex(bundle.dataset_snapshot_id),
                 eval_harness_sha=compute_sha256_hex("auto-ingest-harness"),
                 dataloader_seed=0,
-            )
+            ),
+            update_existing=False,
         )
 
         # Eval suites referenced by bundle & eval rows
@@ -2113,7 +2220,8 @@ class UniversalAutoIngester:
                     eval_suite_id=suite_id,
                     suite_kind=_infer_suite_kind(suite_id),
                     manifest_sha256=compute_sha256_hex(f"suite:{suite_id}"),
-                )
+                ),
+                update_existing=False,
             )
         return fp_hash
 
@@ -2159,69 +2267,12 @@ class UniversalAutoIngester:
         profiles_to_write = list(bundle.resource_profiles)
         anomalies_to_write = list(bundle.loss_anomalies)
         if existing_run is not None and any((steps_to_write, evals_to_write, profiles_to_write, anomalies_to_write)):
-            escaped_rid = bundle.run_id.replace("'", "''")
-            reader = DuckDBTelemetryReader.from_config(self._cfg, base_dir=self._base_dir)
-            try:
-                if steps_to_write:
-                    ex_steps = {
-                        int(r[0])
-                        for r in reader.query_metrics_sql(
-                            f"SELECT DISTINCT step FROM step_metrics WHERE run_id = '{escaped_rid}'",
-                            limit=50_000,
-                        ).rows
-                    }
-                    steps_to_write = [r for r in steps_to_write if int(r["step"]) not in ex_steps]
-                if evals_to_write:
-                    ex_eval_rows = reader.query_metrics_sql(
-                        f"SELECT DISTINCT step, eval_suite_id, domain, metric_name FROM eval_results WHERE run_id = '{escaped_rid}'",
-                        limit=50_000,
-                    ).rows
-                    ex_evals_exact = {
-                        (int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in ex_eval_rows
-                    }
-                    ex_evals_semantic: set[tuple[int, str, str]] = set()
-                    for r in ex_eval_rows:
-                        r_step, r_suite, r_dom, r_metric = int(r[0]), str(r[1]), str(r[2]), str(r[3])
-                        ex_evals_semantic.add((r_step, r_dom, r_metric))
-                        m_rtag = re.search(r"_(r\d+)$", r_suite.lower())
-                        if m_rtag and r_dom == "overall":
-                            ex_evals_semantic.add((r_step, m_rtag.group(1), r_metric))
-                    evals_to_write = [
-                        r
-                        for r in evals_to_write
-                        if (int(r["step"]), str(r["eval_suite_id"]), str(r["domain"]), str(r["metric_name"]))
-                        not in ex_evals_exact
-                        and (
-                            eval_suite_id is not None
-                            or (int(r["step"]), str(r["domain"]), str(r["metric_name"])) not in ex_evals_semantic
-                        )
-                    ]
-                if profiles_to_write:
-                    ex_rps = {
-                        (int(r[0]), int(r[1]))
-                        for r in reader.query_metrics_sql(
-                            f"SELECT DISTINCT step, rank FROM resource_profiles WHERE run_id = '{escaped_rid}'",
-                            limit=50_000,
-                        ).rows
-                    }
-                    profiles_to_write = [
-                        r for r in profiles_to_write if (int(r["step"]), int(r["rank"])) not in ex_rps
-                    ]
-                if anomalies_to_write:
-                    ex_anoms = {
-                        (int(r[0]), str(r[1]))
-                        for r in reader.query_metrics_sql(
-                            f"SELECT DISTINCT step, anomaly_type FROM loss_anomalies WHERE run_id = '{escaped_rid}'",
-                            limit=50_000,
-                        ).rows
-                    }
-                    anomalies_to_write = [
-                        r
-                        for r in anomalies_to_write
-                        if (int(r["step"]), str(r["anomaly_type"])) not in ex_anoms
-                    ]
-            finally:
-                reader.close()
+            with DuckDBTelemetryReader.from_config(self._cfg, base_dir=self._base_dir) as reader:
+                rid = bundle.run_id
+                steps_to_write = _exclude_replays(reader, "step_metrics", rid, steps_to_write)
+                evals_to_write = _exclude_replays(reader, "eval_results", rid, evals_to_write)
+                profiles_to_write = _exclude_replays(reader, "resource_profiles", rid, profiles_to_write)
+                anomalies_to_write = _exclude_replays(reader, "loss_anomalies", rid, anomalies_to_write)
 
         if dry_run:
             file_results = [
@@ -2280,7 +2331,8 @@ class UniversalAutoIngester:
                         eval_suite_id=suite_id,
                         suite_kind=_infer_suite_kind(suite_id),
                         manifest_sha256=compute_sha256_hex(f"suite:{suite_id}"),
-                    )
+                    ),
+                    update_existing=False,
                 )
 
         exp_obj = None

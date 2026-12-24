@@ -112,13 +112,32 @@ uv run reishi setup-mcp --client claude-code --write   # or cursor | claude-desk
 
 ReiShI's MCP server enforces **strict 3-tier DB role isolation** (`MCP_READONLY` + `MCP_OPERATOR` only—`sealed_audit`, `frontier_anchors` writes, `multiplier_waterfall` writes, and `DELETE` on runs/experiments are physically blocked) and mandatory `idempotency_key` deduplication on every mutating tool:
 
-| Control Area | Representative MCP Tools (60 Total) |
+| Control Area | Representative MCP Tools |
 | :--- | :--- |
-| **Layer 0–3 Observation & Charts** | `get_research_context` (with `store_lifecycle` & `active_sweeps`), `get_frontier_state`, `get_run_digest`, `render_frontier_chart`, `compare_runs`, `inspect_resource_profile`, `inspect_precision_health`, `inspect_weight_space`, `inspect_optimizer_dynamics`, `inspect_inference_ptq`, `inspect_kernel_benchmark`, `inspect_anomaly`, `query_corpus`, `query_metrics_sql` |
+| **Layer 0–3 Observation & Charts** | `get_research_context` (with `store_lifecycle` & `active_sweeps`), `get_frontier_state`, `get_run_digest`, `get_run_evidence`, `render_frontier_chart`, `compare_runs`, `inspect_resource_profile`, `inspect_precision_health`, `inspect_weight_space`, `inspect_optimizer_dynamics`, `inspect_inference_ptq`, `inspect_kernel_benchmark`, `inspect_anomaly`, `query_corpus`, `query_metrics_sql` |
 | **Archive, Prior-Art, Ideas & Threads** | `check_idea_prior_art`, `search_archive`, `archive_create_experiment`, `archive_update_experiment`, `archive_record_verdict`, `enqueue_idea`, `list_ideas`, `update_idea_status`, `create_research_thread`, `list_research_threads`, `check_thread_saturation`, `record_journal_entry` |
 | **Preflight, Sweeps, Surrogate & Execution** | `run_zero_cost_probe`, `check_code_zone_and_preflight`, `check_calibration_canary`, `predict_with_surrogate`, `plan_sweep`, `list_sweeps`, `advance_sweep`, `submit_experiment`, `list_runs`, `update_run_summary`, `steer_run`, `plan_wsd_cooldown_fork`, `get_headroom_attribution`, `get_budget_and_pool_status`, `register_cluster_node` |
 | **Autopilot, Skeptic, Drift & RSI** | `run_daemon_tick`, `run_autopilot_cycle`, `run_skeptic_audit`, `submit_skeptic_review`, `request_promotion`, `sync_literature_feed`, `query_literature_feed`, `check_transfer_drift`, `evaluate_operator_metrics`, `auto_ingest_artifacts`, `export_rsi_dataset`, `refresh_telemetry_cache` |
 | **Incidents & Infrastructure** | `log_error_event`, `upsert_incident`, `resolve_incident`, `search_incidents`, `list_compute_connectors`, `list_model_providers` |
+
+### Checking a result before acting on it
+
+Start with `get_research_context` and look under `integrity_guard.telemetry`. Use
+[`get_run_evidence`](docs/MCP_SPEC.md#get_run_evidence) for a run's measurement counts,
+reported and recomputed evaluation values, provenance and recorded checks. Set
+`issues_only=true` to inspect arithmetic errors, malformed intervals or duplicate scores
+that disagree. Missing loss totals appear in the unfiltered results.
+
+To make scores reproducible, supply `nll_sum` in nats and the matching UTF-8 byte or
+token count to `TrainingTelemetrySession.log_eval`. Omit `value` to compute BPB or
+log-perplexity from those totals. Pass an explicit score to retain it for comparison.
+Training loss alone no longer creates a validation point. Old Parquet segments are
+readable as written, including any previously inferred values.
+
+The ZIP export includes `run_evidence.jsonl` with current run records and historical
+audit snapshots. Each run's coverage uses all available observations before the raw
+row limit. Raw telemetry now includes per-layer measurements. Axis-filtered telemetry
+excludes node-wide cluster windows because they have no run ID.
 
 ### Hands-Off Autopilot, Sweeps, Auto-Ingestion & RSI Dataset Export
 

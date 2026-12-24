@@ -53,6 +53,7 @@ _OBSERVE_TOOLS: frozenset[str] = frozenset(
         "get_research_context",
         "get_frontier_state",
         "get_run_digest",
+        "get_run_evidence",
         "render_frontier_chart",
         "compare_runs",
         "inspect_resource_profile",

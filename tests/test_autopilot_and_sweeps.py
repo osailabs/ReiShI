@@ -614,6 +614,23 @@ def test_reishi_daemon_autopilot_dispatch_sweep_and_promotion_orchestrator(tmp_p
                 "working_dir": str(tmp_path),
             },
         )
+        cfg.runner.zone_c_immutable_paths.append("protected/")
+        blocked_marker = tmp_path / "should_not_run"
+        _, blocked_run_id = _create_exp_and_run(
+            archive,
+            run_id="run_protected",
+            title="Protected launch",
+            axis=ExperimentAxis.KERNELS,
+            fp_hash=fp_hash,
+            snap_id=snap_id,
+            status=RunStatus.QUEUED,
+            preflight_report={
+                "changed_paths": ["protected/eval.py"],
+                "launch_command": [
+                    sys.executable, "-c", f"from pathlib import Path; Path({str(blocked_marker)!r}).touch()"
+                ],
+            },
+        )
         _, routed_run_id = _create_exp_and_run(
             archive,
             run_id="run_queued_pull",
@@ -753,6 +770,15 @@ def test_reishi_daemon_autopilot_dispatch_sweep_and_promotion_orchestrator(tmp_p
             launched_row = archive.get_run(launch_run_id)
             assert launched_row is not None
             assert launched_row.status == RunStatus.RUNNING.value
+            gate = launched_row.preflight_report["dispatch_preflight"]
+            assert gate["passed"] and gate["checks"][0]["name"] == "three_zone_governance"
+            assert launched_row.preflight_report["launch_command"] == launch_cmd
+            blocked = archive.get_run(blocked_run_id)
+            assert blocked is not None and blocked.status == "failed"
+            assert blocked.preflight_report["dispatch_preflight"]["passed"] is False
+            assert blocked.exit_classification == "protected_path_blocked"
+            assert blocked_run_id not in tick1.dispatched_runs
+            assert not blocked_marker.exists()
             assert launched_row.node_id == "h100-node-01"
             assert launched_row.started_at is not None
             assert launched_row.heartbeat_at is not None

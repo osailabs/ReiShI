@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from reishi.storage.run_evidence import RunEvidence
+
 XAxisType = Literal["direct_flops", "all_in_flops", "wallclock"]
 CompareXAxisType = Literal["step", "tokens", "direct_flops", "all_in_flops", "wallclock"]
 
@@ -1253,6 +1255,7 @@ class IntegrityFindingItem(_ApiModel):
 
 
 class EntityIntegritySummaryResponse(_ApiModel):
+    telemetry_evidence: RunEvidence | None = None
     entity_type: Literal["run", "experiment"]
     entity_id: str
     short_code: str | None = None

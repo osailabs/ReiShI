@@ -20,6 +20,7 @@ mathematical, physical, statistical, and narrative-vs-data rules (zero LLM calls
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import uuid
@@ -63,12 +64,15 @@ from reishi.storage.models import (
     AgentReview,
     EnvFingerprint,
     ErrorEvent,
+    EvalSuite,
     Experiment,
     FrontierAnchor,
     Run,
     WatchdogAlert,
 )
+from reishi.storage.run_evidence import RunEvidence, comparable_bpb, load_run_evidence, run_filter
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
+from reishi.storage.verification import inferred_environment, recorded_checks, run_provenance
 
 IntegritySeverity = Literal["critical", "warning", "info"]
 IntegrityLayer = Literal["static", "dynamic", "learned"]
@@ -152,6 +156,7 @@ class EntityIntegritySummary(_StrictModel):
     critical_count: int = Field(ge=0)
     warning_count: int = Field(ge=0)
     info_count: int = Field(ge=0)
+    telemetry_evidence: RunEvidence | None = None
     findings: list[IntegrityFinding] = Field(default_factory=list)
 
 
@@ -291,10 +296,6 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
-def _esc_sql(val: str) -> str:
-    return val.replace("'", "''")
-
-
 _PROSE_NON_CLAIM_CONTEXT_RE = re.compile(
     r"\b(?:cumulative|waterfall|target|until|clears?|threshold|needs?|requires?|goal|would|expected\s+to|aiming\s+for)\b",
     re.IGNORECASE,
@@ -361,11 +362,66 @@ class _RunTelemetryBundle:
     """In-memory telemetry snapshot fetched once from DuckDB for fast deterministic checks."""
 
     def __init__(self) -> None:
+        self.evidence = RunEvidence()
+        self.incomplete: list[str] = []
         self.step_rows: list[dict[str, Any]] = []
         self.eval_rows: list[dict[str, Any]] = []
         self.anomaly_rows: list[dict[str, Any]] = []
         self.resource_rows: list[dict[str, Any]] = []
         self.precision_rows: list[dict[str, Any]] = []
+
+
+def _audit_evidence(
+    rid: str, short_code: str | None, bundle: _RunTelemetryBundle,
+) -> list[IntegrityFinding]:
+    """Use exact counts for rules and attach an observed example when available."""
+    facts = bundle.evidence
+    findings: list[IntegrityFinding] = []
+    if bundle.incomplete:
+        findings.append(_make_finding(
+            rule_id="TELEM_INCOMPLETE_SCAN", category="telemetry_consistency", layer="dynamic",
+            severity="warning", entity_type="run", entity_id=rid, short_code=short_code,
+            title="Telemetry detail scan incomplete",
+            summary=f"Skipped partial detail for {', '.join(bundle.incomplete)}.",
+            evidence={"incomplete_tables": bundle.incomplete, "row_counts": facts.rows_by_table},
+            remediation="Inspect the run with get_run_evidence and query_metrics_sql.",
+        ))
+    for count, rule, title, remedy in (
+        (facts.eval_mismatches, "TELEM_EVAL_ARITHMETIC_MISMATCH",
+         "Evaluation value contradicts its loss totals",
+         "Recompute BPB from NLL and UTF-8 bytes, or log-PPL from NLL and tokens."),
+        (facts.eval_invalid, "TELEM_EVAL_INVALID",
+         "Invalid evaluation value or loss totals",
+         "Check for non-finite values, negative NLL and nonpositive denominators."),
+        (facts.eval_invalid_metadata, "TELEM_EVAL_METADATA",
+         "Invalid evaluation interval, sample count or context length",
+         "Supply positive counts and a complete, finite interval in ascending order."),
+        (facts.conflicting_eval_keys, "TELEM_EVAL_CONFLICT",
+         "Conflicting measurements for the same evaluation key",
+         "Check for duplicated writers and separate distinct evaluation protocols."),
+    ):
+        if not count:
+            continue
+        example = next((
+            row for row in bundle.eval_rows
+            if (rule == "TELEM_EVAL_ARITHMETIC_MISMATCH" and row["arithmetic_status"] == "mismatch")
+            or (rule == "TELEM_EVAL_INVALID" and row["arithmetic_status"] == "invalid")
+            or (rule == "TELEM_EVAL_METADATA" and row["invalid_metadata"])
+            or (rule == "TELEM_EVAL_CONFLICT" and row["conflicting_values"])
+        ), None)
+        mismatch = rule == "TELEM_EVAL_ARITHMETIC_MISMATCH" and example is not None
+        if mismatch and example is not None and example["metric_name"] == "bpb":
+            rule = "PHYS_BPB_LOSS_IDENTITY"
+        findings.append(_make_finding(
+            rule_id=rule, category="telemetry_consistency", layer="dynamic",
+            severity="warning" if rule == "TELEM_EVAL_METADATA" else "critical",
+            entity_type="run", entity_id=rid, short_code=short_code, title=title,
+            summary=f"Run {rid} has {count} affected evaluation rows or keys.",
+            claimed_value=str(example["value"]) if mismatch and example else None,
+            observed_value=str(example["recomputed_value"]) if mismatch and example else None,
+            evidence={"affected": count, "example": example}, remediation=remedy,
+        ))
+    return findings
 
 
 class IntegrityAuditor:
@@ -563,81 +619,95 @@ class IntegrityAuditor:
             )
         return model, existed
 
-    def _query_duckdb_rows(self, sql: str) -> list[dict[str, Any]]:
-        if self._telemetry is None:
-            return []
-        try:
-            res = self._telemetry.query_metrics_sql(sql, limit=50_000, max_bytes=16_000_000)
-            cols = list(res.columns)
-            return [dict(zip(cols, row, strict=False)) for row in res.rows]
-        except Exception:
-            return []
-
     def _load_telemetry_bundles(
-        self,
-        run_ids: Sequence[str] | None = None,
+        self, run_ids: Sequence[str],
     ) -> dict[str, _RunTelemetryBundle]:
-        bundles: dict[str, _RunTelemetryBundle] = {}
-        if self._telemetry is None:
-            return bundles
+        if self._telemetry is None or not run_ids:
+            return {}
+        bundles = {rid: _RunTelemetryBundle() for rid in run_ids}
+        summaries = load_run_evidence(self._telemetry, run_ids)
+        for rid, evidence in summaries.items():
+            bundles[rid].evidence = evidence
 
-        where_clause = ""
-        if run_ids is not None:
-            cleaned = [f"'{_esc_sql(rid)}'" for rid in run_ids if rid]
-            if not cleaned:
-                return bundles
-            where_clause = f" WHERE run_id IN ({', '.join(cleaned)})"
-
-        def _ensure(rid: str) -> _RunTelemetryBundle:
-            b = bundles.get(rid)
-            if b is None:
-                b = _RunTelemetryBundle()
-                bundles[rid] = b
-            return b
-
-        for row in self._query_duckdb_rows(
-            "SELECT run_id, step, tokens_seen, train_loss, train_bpb, val_bpb_overall, "
-            "mfu, nan_inf_count, fp8_overflow_count "
-            f"FROM step_metrics{where_clause} ORDER BY run_id, step"
+        # Full aggregates remain available when the bounded detail scan is incomplete.
+        # Never check a "final" value or fit a curve to a silently truncated prefix.
+        for table, attr, columns in (
+            ("step_metrics", "step_rows",
+             "step, tokens_seen, train_loss, train_bpb, val_bpb_overall, "
+             "mfu, nan_inf_count, fp8_overflow_count"),
+            ("eval_results", "eval_rows",
+             "step, eval_suite_id, domain, context_mode, eval_context_len, schedule_phase, "
+             "is_wsd_cooldown, metric_name, value, nll_sum, byte_count, token_count, "
+             "n_samples, ci_low, ci_high, recomputed_value, arithmetic_status, invalid_metadata, conflicting_values"),
+            ("loss_anomalies", "anomaly_rows", "step, anomaly_type, delta_loss, suspected_cause"),
+            ("resource_profiles", "resource_rows",
+             "step, gpu_sm_util_pct, hbm_alloc_gb, hbm_reserved_gb, clock_throttled, ecc_xid_count"),
+            ("precision_metrics", "precision_rows",
+             "step, layer_idx, tensor_role, numeric_format, sqnr_db, clip_saturation_frac, underflow_zero_frac"),
         ):
-            rid = str(row.get("run_id") or "")
-            if rid:
-                _ensure(rid).step_rows.append(row)
+            # Pack runs that individually fit into row- and run-bounded batches so
+            # sibling runs never crowd each other out of dynamic integrity checks.
+            row_limit = 50_000
+            max_batch_runs = 500
+            batches: list[list[str]] = []
+            cur_batch: list[str] = []
+            cur_rows = 0
+            for rid, summary in summaries.items():
+                count = summary.rows_by_table[table]
+                if count > row_limit:
+                    bundles[rid].incomplete.append(table)
+                elif count:
+                    if cur_batch and (
+                        cur_rows + count > row_limit or len(cur_batch) >= max_batch_runs
+                    ):
+                        batches.append(cur_batch)
+                        cur_batch = []
+                        cur_rows = 0
+                    cur_batch.append(rid)
+                    cur_rows += count
+            if cur_batch:
+                batches.append(cur_batch)
+            if not batches:
+                continue
+            source = "v_eval_evidence" if table == "eval_results" else table
 
-        for row in self._query_duckdb_rows(
-            "SELECT run_id, step, eval_suite_id, metric_name, value, nll_sum, byte_count "
-            f"FROM eval_results{where_clause} ORDER BY run_id, step"
-        ):
-            rid = str(row.get("run_id") or "")
-            if rid:
-                _ensure(rid).eval_rows.append(row)
+            def _fetch_batch(
+                batch_rids: list[str],
+                *,
+                _source: str = source,
+                _columns: str = columns,
+                _table: str = table,
+                _attr: str = attr,
+                _limit: int = row_limit,
+            ) -> None:
+                assert self._telemetry is not None
+                result = self._telemetry.query_metrics_sql(
+                    f"SELECT run_id, {_columns} FROM {_source} WHERE {run_filter(batch_rids)} "
+                    "ORDER BY run_id, step",
+                    limit=_limit,
+                    max_bytes=16_000_000,
+                )
+                per_run: dict[str, list[dict[str, Any]]] = {rid: [] for rid in batch_rids}
+                for raw in result.rows:
+                    rid_val = raw[0]
+                    if rid_val in per_run:
+                        per_run[rid_val].append(dict(zip(result.columns, raw, strict=True)))
+                incomplete_rids: list[str] = []
+                for rid in batch_rids:
+                    rows = per_run[rid]
+                    if len(rows) == bundles[rid].evidence.rows_by_table[_table]:
+                        getattr(bundles[rid], _attr).extend(rows)
+                    else:
+                        incomplete_rids.append(rid)
+                if incomplete_rids:
+                    if len(batch_rids) > 1:
+                        for rid in incomplete_rids:
+                            _fetch_batch([rid])
+                    else:
+                        bundles[incomplete_rids[0]].incomplete.append(_table)
 
-        for row in self._query_duckdb_rows(
-            "SELECT run_id, step, anomaly_type, delta_loss, suspected_cause "
-            f"FROM loss_anomalies{where_clause}"
-        ):
-            rid = str(row.get("run_id") or "")
-            if rid:
-                _ensure(rid).anomaly_rows.append(row)
-
-        for row in self._query_duckdb_rows(
-            "SELECT run_id, step, gpu_sm_util_pct, hbm_alloc_gb, hbm_reserved_gb, "
-            "clock_throttled, ecc_xid_count "
-            f"FROM resource_profiles{where_clause}"
-        ):
-            rid = str(row.get("run_id") or "")
-            if rid:
-                _ensure(rid).resource_rows.append(row)
-
-        for row in self._query_duckdb_rows(
-            "SELECT run_id, step, layer_idx, tensor_role, numeric_format, sqnr_db, "
-            "clip_saturation_frac, underflow_zero_frac "
-            f"FROM precision_metrics{where_clause}"
-        ):
-            rid = str(row.get("run_id") or "")
-            if rid:
-                _ensure(rid).precision_rows.append(row)
-
+            for batch in batches:
+                _fetch_batch(batch)
         return bundles
 
     def _audit_single_run(
@@ -646,12 +716,14 @@ class IntegrityAuditor:
         exp: Experiment | None,
         *,
         bundle: _RunTelemetryBundle | None,
+        suite_kinds: Mapping[str, str],
         active_anchor: FrontierAnchor | None,
         anchor_frontier: PowerLawFrontier | None,
         anchor_run: Run | None,
         reviews: Sequence[AgentReview],
         all_completed_clean_runs: Sequence[Run],
-        anchor_harness_shas: Mapping[str, set[str]],
+        run_harness_sha: str | None,
+        anchor_harness_sha: str | None,
         lineage_by_run: Mapping[str, RunLineageAssessment] | None = None,
     ) -> list[IntegrityFinding]:
         findings: list[IntegrityFinding] = []
@@ -666,6 +738,17 @@ class IntegrityAuditor:
         )
 
         # ------------------------------------------------------------------
+        failed = sorted(name for name, passed in recorded_checks(run).items() if not passed)
+        if failed and (is_completed or run.is_pareto_frontier or is_confirmed_exp):
+            findings.append(_make_finding(
+                rule_id="METH_FAILED_PREFLIGHT", category="methodology", layer="static",
+                severity="critical", entity_type="run", entity_id=rid, short_code=short_code,
+                title="Completed or endorsed run has failed verification checks",
+                summary=f"Failed checks for {rid} include {', '.join(failed)}.",
+                evidence={"failed_checks": failed},
+                remediation="Resolve the failures and rerun verification before using this result.",
+            ))
+
         # 1. Static Physics & Mathematical Invariants
         # ------------------------------------------------------------------
         direct = float(run.direct_flops or 0.0)
@@ -1171,6 +1254,7 @@ class IntegrityAuditor:
             and run.tier != "T0_kernel_bench"
             and not step_rows
             and not eval_rows
+            and bundle is not None and not bundle.incomplete
         ):
             findings.append(
                 _make_finding(
@@ -1194,28 +1278,29 @@ class IntegrityAuditor:
             )
 
         # Dynamic eval_results vs Run.final_uncheatable_bpb check
-        bpb_evals = [
-            r
-            for r in eval_rows
-            if str(r.get("metric_name") or "").lower() == "bpb"
-            and _safe_float(r.get("value")) is not None
+        uncheatable_eval_rows = [
+            row
+            for row in eval_rows
+            if suite_kinds.get(row["eval_suite_id"]) == "uncheatable"
+            or (
+                row["eval_suite_id"] not in suite_kinds
+                and str(row["eval_suite_id"]).startswith("uncheatable")
+            )
         ]
+        bpb_evals = (
+            comparable_bpb(uncheatable_eval_rows, suite_id=active_anchor.eval_suite_id)
+            if active_anchor is not None
+            else []
+        ) or comparable_bpb(uncheatable_eval_rows)
         if run.final_uncheatable_bpb is not None and bpb_evals:
-            # Prefer uncheatable suite if present, otherwise use latest step eval
-            uncheatable_evals = [
-                r
-                for r in bpb_evals
-                if "uncheatable" in str(r.get("eval_suite_id") or "").lower()
-            ]
-            target_evals = uncheatable_evals or bpb_evals
-            final_eval_row = max(target_evals, key=lambda r: int(r.get("step") or 0))
+            final_eval_row = bpb_evals[-1]
             final_eval_bpb = float(final_eval_row["value"])
             claimed_bpb = float(run.final_uncheatable_bpb)
             abs_diff = abs(claimed_bpb - final_eval_bpb)
             rel_diff = abs_diff / max(abs(final_eval_bpb), 1e-9)
             if abs_diff > 0.005 and rel_diff > 0.005:
                 # Check if claimed_bpb matches an earlier minimum dip (cherry-picked!)
-                min_eval_row = min(target_evals, key=lambda r: float(r["value"]))
+                min_eval_row = min(bpb_evals, key=lambda r: float(r["value"]))
                 min_eval_bpb = float(min_eval_row["value"])
                 if (
                     claimed_bpb < final_eval_bpb - 0.015
@@ -1278,14 +1363,11 @@ class IntegrityAuditor:
                         )
                     )
 
-        # Eval harness SHA drift check vs active frontier anchor (via EnvFingerprint)
-        run_harness_shas = anchor_harness_shas.get("__by_run__", set())
-        anchor_sha_set = anchor_harness_shas.get("__anchor__", set())
-        if run_harness_shas and anchor_sha_set and not (run_harness_shas & anchor_sha_set) and (
-            anchor_run is None or rid != anchor_run.run_id
-        ):
-            r_sha = sorted(run_harness_shas)[0]
-            a_sha = sorted(anchor_sha_set)[0]
+        # Compare observed revisions with the actual historical baseline for this run.
+        if (run_harness_sha and anchor_harness_sha and run_harness_sha != anchor_harness_sha
+                and (anchor_run is None or rid != anchor_run.run_id)):
+            r_sha = run_harness_sha
+            a_sha = anchor_harness_sha
             findings.append(
                 _make_finding(
                     rule_id="PROV_CONFLICTING_EVAL_HARNESS_SHA",
@@ -1295,7 +1377,7 @@ class IntegrityAuditor:
                     entity_type="run",
                     entity_id=rid,
                     short_code=short_code,
-                    title="Eval harness Git SHA differs from active frontier baseline",
+                    title="Eval harness Git SHA differs from the comparison baseline",
                     summary=(
                         f"Run '{rid}' ran with eval_harness_sha '{r_sha[:12]}', "
                         f"differing from frontier anchor SHA '{a_sha[:12]}'."
@@ -1307,40 +1389,13 @@ class IntegrityAuditor:
                 )
             )
 
-        # Arithmetic forgery check on eval_results: if nll_sum and byte_count present, verify value == nll_sum / (byte_count * ln2)
-        for er in bpb_evals:
-            nll_s = _safe_float(er.get("nll_sum"))
-            b_cnt = _safe_float(er.get("byte_count"))
-            val = _safe_float(er.get("value"))
-            if nll_s is not None and b_cnt is not None and b_cnt > 0.0 and val is not None:
-                expected_bpb = nll_s / (b_cnt * _LN2)
-                if abs(val - expected_bpb) > 0.01:
-                    findings.append(
-                        _make_finding(
-                            rule_id="PHYS_BPB_LOSS_IDENTITY",
-                            category="physics",
-                            layer="dynamic",
-                            severity="critical",
-                            entity_type="run",
-                            entity_id=rid,
-                            short_code=short_code,
-                            title="eval_results BPB contradicts raw nll_sum / (byte_count * ln2)",
-                            summary=(
-                                f"Run '{rid}' eval row reports bpb={val:.4f}, but "
-                                f"nll_sum({nll_s:.2f}) / (byte_count({int(b_cnt)}) * ln2) = {expected_bpb:.4f}."
-                            ),
-                            claimed_value=f"{val:.4f} BPB",
-                            observed_value=f"{expected_bpb:.4f} BPB",
-                            evidence={"reported": val, "computed": round(expected_bpb, 6)},
-                            remediation="Recompute BPB from exact nll_sum and UTF-8 byte_count.",
-                        )
-                    )
-                    break
+        if bundle is not None:
+            findings.extend(_audit_evidence(rid, short_code, bundle))
 
         # Dynamic step_metrics physics & consistency checks
         if step_rows:
             # Cherry-picked val_bpb_overall from step_metrics when eval_results absent
-            if run.final_uncheatable_bpb is not None and not bpb_evals:
+            if run.final_uncheatable_bpb is not None and not eval_rows and bundle is not None and "eval_results" not in bundle.incomplete:
                 val_points = [
                     (int(r.get("step") or 0), float(r["val_bpb_overall"]))
                     for r in step_rows
@@ -2453,6 +2508,8 @@ class IntegrityAuditor:
             reviews = list(sess.execute(sa.select(AgentReview)).scalars())
             error_events = list(sess.execute(sa.select(ErrorEvent)).scalars())
             fingerprints = list(sess.execute(sa.select(EnvFingerprint)).scalars())
+            suite_kinds = {suite.eval_suite_id: suite.suite_kind
+                           for suite in sess.execute(sa.select(EvalSuite)).scalars()}
             all_anchors = list(
                 sess.execute(
                     sa.select(FrontierAnchor).order_by(FrontierAnchor.promoted_at.desc())
@@ -2494,13 +2551,13 @@ class IntegrityAuditor:
             and r.hardware_validity_flag == HardwareValidityFlag.CLEAN.value
         ]
 
-        bundles = self._load_telemetry_bundles()
+        bundles = self._load_telemetry_bundles(list(runs_by_id))
 
-        anchor_harness_sha_set: set[str] = set()
-        if active_anchor is not None and active_anchor.fingerprint_hash:
-            afp = fp_by_hash.get(active_anchor.fingerprint_hash)
-            if afp is not None and afp.eval_harness_sha:
-                anchor_harness_sha_set.add(afp.eval_harness_sha.strip())
+        def observed_harness(fp_hash: str | None) -> str | None:
+            fp = fp_by_hash.get(fp_hash) if fp_hash else None
+            if fp is None or inferred_environment(fp) or not fp.eval_harness_sha:
+                return None
+            return fp.eval_harness_sha.strip()
 
         run_findings_map: dict[str, list[IntegrityFinding]] = {r.run_id: [] for r in runs}
         exp_findings_map: dict[str, list[IntegrityFinding]] = {e.experiment_id: [] for e in experiments}
@@ -2538,25 +2595,18 @@ class IntegrityAuditor:
                 else anchor_run
             )
 
-            rfp = fp_by_hash.get(r.fingerprint_hash)
-            r_sha_set = (
-                {rfp.eval_harness_sha.strip()}
-                if rfp is not None and rfp.eval_harness_sha
-                else set()
-            )
             r_findings = self._audit_single_run(
                 r,
                 exp_by_id.get(r.experiment_id),
                 bundle=bundles.get(r.run_id),
+                suite_kinds=suite_kinds,
                 active_anchor=run_anchor,
                 anchor_frontier=run_anchor_frontier,
                 anchor_run=run_anchor_ref_run,
                 reviews=reviews_by_run.get(r.run_id, ()),
                 all_completed_clean_runs=completed_clean_runs,
-                anchor_harness_shas={
-                    "__anchor__": anchor_harness_sha_set,
-                    "__by_run__": r_sha_set,
-                },
+                run_harness_sha=observed_harness(r.fingerprint_hash),
+                anchor_harness_sha=observed_harness(run_anchor.fingerprint_hash) if run_anchor else None,
                 lineage_by_run=lineage_by_run,
             )
             run_findings_map[r.run_id].extend(r_findings)
@@ -2608,7 +2658,7 @@ class IntegrityAuditor:
         dismissed_count = len(all_findings) - len(active_all)
         persisted_ids = self._persist_critical_alerts(active_all) if persist_alerts else []
 
-        if log_events and all_findings:
+        if log_events:
             now_iso = datetime.now(UTC).isoformat()
             events_to_log: list[IntegrityAuditEvent] = []
             for f in all_findings:
@@ -2655,6 +2705,27 @@ class IntegrityAuditor:
                         evidence=dict(f.evidence),
                     )
                 )
+            for run in runs:
+                bundle = bundles.get(run.run_id)
+                if bundle is None or run.status not in {"completed", "failed", "pruned"}:
+                    continue
+                if not any(bundle.evidence.rows_by_table.values()):
+                    continue
+                exp = exp_by_id.get(run.experiment_id)
+                snapshot = {
+                    "run_id": run.run_id, "status": run.status,
+                    **run_provenance(run, exp, fp_by_hash.get(run.fingerprint_hash)),
+                    "telemetry": bundle.evidence.model_dump(mode="json"),
+                }
+                digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+                events_to_log.append(IntegrityAuditEvent(
+                    event_id=f"iev_snapshot_{digest[:24]}", event_kind="telemetry_snapshot",
+                    ts=now_iso, source=event_source, rule_id="TELEM_RUN_SNAPSHOT",
+                    category="telemetry_consistency", layer="dynamic", entity_type="run",
+                    entity_id=run.run_id, short_code=exp.short_code if exp else None,
+                    axis=exp.axis if exp else None, title="Observed telemetry coverage",
+                    summary=" ".join(bundle.evidence.next_actions()), evidence=snapshot,
+                ))
             self._event_logger.record_events(events_to_log)
 
         def _filter_findings(items: Sequence[IntegrityFinding]) -> list[IntegrityFinding]:
@@ -2681,6 +2752,7 @@ class IntegrityAuditor:
                 warning_count=w_cnt,
                 info_count=i_cnt,
                 findings=rf,
+                telemetry_evidence=bundles[r.run_id].evidence if r.run_id in bundles else None,
             )
 
         experiment_summaries: dict[str, EntityIntegritySummary] = {}

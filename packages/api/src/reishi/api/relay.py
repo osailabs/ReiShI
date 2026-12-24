@@ -38,7 +38,7 @@ from reishi.storage.artifacts import (
 )
 from reishi.storage.database import DatabaseManager
 from reishi.storage.models import ClusterNode, Experiment, Run
-from reishi.storage.parquet_schemas import TELEMETRY_TABLE_SCHEMAS
+from reishi.storage.parquet_schemas import TELEMETRY_TABLE_SCHEMAS, normalize_rows_to_table
 from reishi.storage.parquet_sink import ParquetTelemetryWriter, TelemetrySpoolFlusher
 
 
@@ -173,7 +173,8 @@ class EphemeralWorkerRelay:
         self,
         claims: WorkerLeaseClaims,
         run_id: str,
-    ) -> None:
+    ) -> str:
+        """Return the archived hardware SKU after validating the worker assignment."""
         with self._db.session() as sess:
             run = sess.get(Run, run_id)
             if run is None:
@@ -191,6 +192,7 @@ class EphemeralWorkerRelay:
                 raise RelayAuthError(
                     f"Run '{run_id}' is not leased to worker '{claims.node_id}'"
                 )
+            return run.hardware_sku
 
     def register_worker(
         self,
@@ -382,7 +384,7 @@ class EphemeralWorkerRelay:
             required_scope=WorkerScope.UPLOAD_TELEMETRY,
             required_run_id=run_id,
         )
-        self._verify_run_ownership(claims, run_id)
+        hardware_sku = self._verify_run_ownership(claims, run_id)
 
         if table_name not in TELEMETRY_TABLE_SCHEMAS:
             known = ", ".join(sorted(TELEMETRY_TABLE_SCHEMAS))
@@ -391,6 +393,7 @@ class EphemeralWorkerRelay:
             )
 
         sanitized_rows: list[dict[str, Any]] = []
+        timings: list[dict[str, Any]] = []
         for raw_row in rows:
             row_copy = dict(raw_row)
             if table_name == "cluster_goodput_windows":
@@ -398,13 +401,30 @@ class EphemeralWorkerRelay:
             else:
                 # Force `run_id` server-side so workers can never spoof another run's telemetry.
                 row_copy["run_id"] = run_id
+            if table_name == "step_metrics" and "step_time_ms" in row_copy:
+                # Notebook bridges send timing alongside loss in one request.
+                elapsed = row_copy.pop("step_time_ms")
+                rank = row_copy.pop("rank", 0)
+                if elapsed is not None:
+                    timings.append({
+                        "run_id": run_id, "node_id": claims.node_id, "hardware_sku": hardware_sku,
+                        "step": row_copy.get("step"), "ts": row_copy.get("ts"), "rank": rank,
+                        "step_time_ms": elapsed,
+                    })
             sanitized_rows.append(row_copy)
 
         if sanitized_rows:
             try:
+                # Validate both batches before buffering either side of a paired observation.
+                if timings:
+                    normalize_rows_to_table(table_name, sanitized_rows)
+                    normalize_rows_to_table("resource_profiles", timings)
                 with self._telemetry_lock:
                     self._writer.write_rows(table_name, sanitized_rows)
                     self._writer.flush_table(table_name)
+                    if timings:
+                        self._writer.write_rows("resource_profiles", timings)
+                        self._writer.flush_table("resource_profiles")
                     report = self._flusher.flush_once()
                     if report.failed_files:
                         raise RuntimeError(

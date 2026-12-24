@@ -74,7 +74,9 @@ from reishi.storage.models import (
     Run,
     WatchdogAlert,
 )
+from reishi.storage.run_evidence import load_run_evidence
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
+from reishi.storage.verification import recorded_checks
 
 _DEFAULT_LITERATURE_QUERIES: tuple[str, ...] = (
     "cat:cs.LG AND (pretraining OR optimizer OR scaling laws)",
@@ -432,6 +434,8 @@ class ReishiDaemon:
             )
             active_data: list[tuple[dict[str, Any], FrontierAnchor]] = []
             for run, exp in running_rows:
+                if False in recorded_checks(run).values():
+                    continue
                 anchor = next(
                     (a for a in anchors if a.hardware_sku == run.hardware_sku),
                     anchors[0] if anchors else None,
@@ -468,7 +472,7 @@ class ReishiDaemon:
                 noise_stderr = 0.01
 
             res = self._telemetry_reader.query_metrics_sql(
-                "SELECT step, tokens_seen, direct_flops, val_bpb_overall, train_bpb, "
+                "SELECT step, tokens_seen, direct_flops, val_bpb_overall, "
                 "frontier_delta_slope, frontier_z_score "
                 f"FROM step_metrics WHERE run_id = '{_esc(run_id)}' "
                 "ORDER BY step DESC LIMIT 1",
@@ -476,8 +480,7 @@ class ReishiDaemon:
             )
             if not res.rows:
                 continue
-            step, tokens_seen, direct_flops, val_bpb, train_bpb, slope, z_score = res.rows[0]
-            cand_bpb = val_bpb if val_bpb is not None else train_bpb
+            step, tokens_seen, direct_flops, cand_bpb, slope, z_score = res.rows[0]
             if cand_bpb is None or direct_flops is None or float(direct_flops) <= 0.0:
                 continue
             if float(cand_bpb) <= frontier.irreducible_e:
@@ -517,6 +520,8 @@ class ReishiDaemon:
                 cfg=self._cfg,
             )
             if decision.recommendation != "kill":
+                continue
+            if load_run_evidence(self._telemetry_reader, [run_id])[run_id].has_eval_conflicts:
                 continue
 
             channel = FileSteeringChannel(
@@ -721,8 +726,33 @@ class ReishiDaemon:
                     gpu_count=spec_gpu_count,
                     max_gpu_hours=est_hrs if est_hrs > 0.0 else None,
                     env=spec_env,
+                    changed_paths=preflight.get("changed_paths", preflight.get("matched_paths", [])),
                     idempotency_key=info.idempotency_key,
                 )
+                gate = self._runner_adapter.run_preflight(spec)
+                with self._db.session() as sess:
+                    run = sess.get(Run, run_id)
+                    if run is None or run.status != RunStatus.QUEUED.value or run.node_id is not None:
+                        continue
+                    prior_failed = False in recorded_checks(run).values()
+                    run.preflight_report = {
+                        **run.preflight_report,
+                        "dispatch_preflight": gate.model_dump(mode="json"),
+                    }
+                    if not gate.passed or prior_failed or False in recorded_checks(run).values():
+                        run.status = RunStatus.FAILED.value
+                        run.ended_at = ref_now
+                        run.exit_classification = (
+                            gate.exit_classification or ExitClassification.PREFLIGHT_REJECTED
+                        ).value
+                        run.exit_reason = "Dispatch stopped by failed preflight verification."
+                        sess.add(OperatorJournal(
+                            session_id="reishi-daemon", agent_role="orchestrator",
+                            action_type="handoff_note", summary=f"Preflight rejected run '{run_id}'.",
+                            rationale=run.exit_classification, related_experiment_ids=[exp_id],
+                            related_run_ids=[run_id],
+                        ))
+                        continue
                 handle = self._runner_adapter.submit(spec)
                 with self._db.session() as sess:
                     run = sess.get(Run, run_id)
@@ -854,6 +884,7 @@ class ReishiDaemon:
 
         auditor = self._get_integrity_auditor()
         persist_alerts = self._db.role != DatabaseRole.MCP_READONLY
+        self._telemetry_reader.refresh()
         report = auditor.audit_archive(
             include_info=False,
             persist_alerts=persist_alerts,
