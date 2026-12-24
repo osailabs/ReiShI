@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./docs/assets/reishi-banner.png" alt="ReiShI — Autonomous RSI & Pretraining Research Harness" width="100%" />
+</p>
+
 # ReiShI
 
 **Autonomous Recursive Self-Improvement (RSI) & Pretraining Research Harness**

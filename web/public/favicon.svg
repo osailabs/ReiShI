@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="reishi-rim" x1="12" y1="10" x2="54" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E8F0FF" />
+      <stop offset="65%" stop-color="#93B4FF" />
+      <stop offset="100%" stop-color="#608BFF" />
+    </linearGradient>
+    <linearGradient id="reishi-stem" x1="16" y1="54" x2="32" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93B4FF" stop-opacity="0.25" />
+      <stop offset="45%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#93B4FF" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#000000" />
+  <!-- Outer asymmetric Reishi bracket cap -->
+  <path
+    d="M12 52 C21 50 25 43 26 36 C27 31 21 29 15 26 C9 23 10 15 19 11 C31 6 48 11 53 23 C57 32 50 39 39 39 C33 39 31 43 27 49 C23 55 16 56 12 56"
+    fill="#93B4FF"
+    fill-opacity="0.10"
+    stroke="url(#reishi-rim)"
+    stroke-width="2.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Tier 2 contour -->
+  <path
+    d="M16 24 C17 17 28 13 40 17 C49 20 50 30 42 35 C37 38 32 38 29 42"
+    stroke="url(#reishi-rim)"
+    stroke-opacity="0.82"
+    stroke-width="1.8"
+    stroke-linecap="round"
+  />
+  <!-- Tier 3 contour -->
+  <path
+    d="M20 26 C22 21 30 19 37 22 C43 25 43 32 37 35"
+    stroke="#E8F0FF"
+    stroke-opacity="0.65"
+    stroke-width="1.5"
+    stroke-linecap="round"
+  />
+  <!-- Emerald recursive stem-to-cap inflection highlight -->
+  <path
+    d="M15 53 C22 50 26 44 26.5 36.5 C26.8 32.5 23 30 18.5 28"
+    stroke="url(#reishi-stem)"
+    stroke-width="2.4"
+    stroke-linecap="round"
+  />
+</svg>

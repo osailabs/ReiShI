@@ -34,8 +34,12 @@ export function TopStatusBar({
         {/* Brand + Mode Pills */}
         <div className="flex items-center gap-3.5">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#93b4ff]/35 bg-[#93b4ff]/10 font-mono text-sm font-semibold text-[#b4ccff] shadow-inner shadow-[#93b4ff]/10">
-              R
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#93b4ff]/25 bg-black p-0.5 shadow-inner shadow-[#93b4ff]/15">
+              <img
+                src="/reishi-logo.png"
+                alt="ReiShI logo"
+                className="h-full w-full rounded-[6px] object-contain"
+              />
             </div>
             <div>
               <div className="flex items-center gap-2">
