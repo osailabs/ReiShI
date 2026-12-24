@@ -302,6 +302,13 @@ describe('Populated Centerpiece Views & Archive workflows', () => {
       expect(screen.getByText('Warmup-stable-decay with shorter cooldown')).toBeInTheDocument();
     });
 
+    // Clicking an experiment row expands and collapses the full-width hypothesis/diagnosis drawer
+    expect(screen.queryByTestId('exp-detail-EXP-0002')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Expand details for EXP-0002' }));
+    expect(screen.getByTestId('exp-detail-EXP-0002')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Collapse details for EXP-0002' }));
+    expect(screen.queryByTestId('exp-detail-EXP-0002')).not.toBeInTheDocument();
+
     // Run Prior-Art check with title only -> must still send non-empty hypothesis
     await user.type(screen.getByLabelText('Proposed Experiment Title'), 'Muon on MLP layers');
     await user.click(screen.getByRole('button', { name: 'Check Prior Art' }));

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Plus, Search, ShieldAlert, X } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, ChevronDown, ChevronRight, Plus, Search, ShieldAlert, X } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import {
   INCIDENT_CATEGORIES,
@@ -18,6 +18,19 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
   const [incidents, setIncidents] = useState<IncidentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [expandedIncidentIds, setExpandedIncidentIds] = useState<Set<string>>(() => new Set());
+
+  const toggleExpandedIncident = (key: string) => {
+    setExpandedIncidentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
 
   // Filters
   const [statusFilter, setStatusFilter] = useState('');
@@ -421,66 +434,145 @@ export function IncidentsView({ refreshToken }: IncidentsViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05] text-[11px]">
-                {incidents.map((inc) => (
-                  <tr key={inc.incident_id ?? inc.short_code} className="transition hover:bg-white/[0.025]">
-                    <td className="px-4 py-3 font-mono font-semibold text-amber-300 whitespace-nowrap">
-                      {inc.short_code}
-                    </td>
-                    <td className="max-w-sm px-4 py-3">
-                      <div className="font-medium text-slate-100">{inc.title}</div>
-                      <div className="mt-0.5 text-[11px] text-slate-400">
-                        {inc.symptoms_summary}
-                      </div>
-                      {inc.affected_components && inc.affected_components.length > 0 && (
-                        <div className="mt-1 flex flex-wrap gap-1">
-                          {inc.affected_components.map((comp) => (
-                            <Badge key={comp} tone="slate">
-                              {comp}
-                            </Badge>
-                          ))}
-                        </div>
+                {incidents.map((inc) => {
+                  const rowKey = inc.incident_id ?? inc.short_code;
+                  const isExpanded = expandedIncidentIds.has(rowKey);
+                  return (
+                    <Fragment key={rowKey}>
+                      <tr
+                        onClick={() => toggleExpandedIncident(rowKey)}
+                        className={`cursor-pointer align-top transition hover:bg-white/[0.03] ${
+                          isExpanded ? 'bg-white/[0.03]' : ''
+                        }`}
+                      >
+                        <td className="px-4 py-3 font-mono font-semibold text-amber-300 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-label={
+                                isExpanded
+                                  ? `Collapse details for ${inc.short_code}`
+                                  : `Expand details for ${inc.short_code}`
+                              }
+                              aria-expanded={isExpanded}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleExpandedIncident(rowKey);
+                              }}
+                              className="inline-flex h-4 w-4 items-center justify-center rounded text-slate-500 transition hover:bg-white/[0.08] hover:text-slate-200"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            <span>{inc.short_code}</span>
+                          </div>
+                        </td>
+                        <td className="max-w-sm px-4 py-3">
+                          <div className="line-clamp-1 font-medium text-slate-100" title={inc.title}>
+                            {inc.title}
+                          </div>
+                          <div className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-slate-400">
+                            {inc.symptoms_summary}
+                          </div>
+                          {inc.affected_components && inc.affected_components.length > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {inc.affected_components.slice(0, 3).map((comp) => (
+                                <Badge key={comp} tone="slate">
+                                  {comp}
+                                </Badge>
+                              ))}
+                              {inc.affected_components.length > 3 && (
+                                <Badge tone="slate">+{inc.affected_components.length - 3}</Badge>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <div className="flex flex-col items-start gap-1">
+                            <Badge tone="blue">{inc.category}</Badge>
+                            {inc.severity && <SeverityBadge severity={inc.severity} />}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <IncidentStatusBadge status={inc.status} />
+                        </td>
+                        <td className="max-w-[240px] px-4 py-3 text-slate-300">
+                          <p className="line-clamp-2 leading-relaxed">{inc.root_cause ?? '—'}</p>
+                        </td>
+                        <td className="max-w-[260px] px-4 py-3 text-slate-300">
+                          <p className="line-clamp-2 leading-relaxed">
+                            {inc.resolution_summary ?? '—'}
+                          </p>
+                          {inc.prevention_guard && (
+                            <div className="mt-1 line-clamp-1 font-mono text-[10px] text-emerald-400">
+                              guard: {inc.prevention_guard}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          {inc.status !== 'resolved' ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setResolvingTarget(inc);
+                                setRootCause(inc.root_cause ?? '');
+                                setResolutionSummary(inc.resolution_summary ?? '');
+                                setPreventionGuard(inc.prevention_guard ?? '');
+                              }}
+                              className="telemetry-btn-secondary"
+                            >
+                              Resolve
+                            </button>
+                          ) : (
+                            <span className="font-mono text-[10px] text-emerald-400">resolved</span>
+                          )}
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <tr data-testid={`inc-detail-${inc.short_code}`} className="bg-black/45">
+                          <td colSpan={7} className="px-6 py-4">
+                            <div className="grid gap-4 rounded-lg border border-white/[0.08] bg-[#070a10] p-4 lg:grid-cols-3">
+                              <div className="min-w-0 space-y-1.5">
+                                <div className="font-mono text-[10px] tracking-wider uppercase text-slate-400">
+                                  Symptoms
+                                </div>
+                                <div className="text-xs font-medium text-white">{inc.title}</div>
+                                <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-slate-300">
+                                  {inc.symptoms_summary}
+                                </p>
+                              </div>
+                              <div className="min-w-0 space-y-1.5">
+                                <div className="font-mono text-[10px] tracking-wider uppercase text-slate-400">
+                                  Root Cause
+                                </div>
+                                <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-slate-200">
+                                  {inc.root_cause ?? 'Not yet diagnosed.'}
+                                </p>
+                              </div>
+                              <div className="min-w-0 space-y-1.5">
+                                <div className="font-mono text-[10px] tracking-wider uppercase text-slate-400">
+                                  Resolution &amp; Prevention Guard
+                                </div>
+                                <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-slate-200">
+                                  {inc.resolution_summary ?? 'Unresolved.'}
+                                </p>
+                                {inc.prevention_guard && (
+                                  <div className="rounded border border-emerald-500/20 bg-emerald-950/25 px-2.5 py-1.5 font-mono text-[11px] text-emerald-300">
+                                    guard: {inc.prevention_guard}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
                       )}
-                    </td>
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      <div className="flex flex-col items-start gap-1">
-                        <Badge tone="blue">{inc.category}</Badge>
-                        {inc.severity && <SeverityBadge severity={inc.severity} />}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <IncidentStatusBadge status={inc.status} />
-                    </td>
-                    <td className="max-w-xs px-4 py-3 text-slate-300">
-                      {inc.root_cause ?? '—'}
-                    </td>
-                    <td className="max-w-xs px-4 py-3 text-slate-300">
-                      <div>{inc.resolution_summary ?? '—'}</div>
-                      {inc.prevention_guard && (
-                        <div className="mt-1 font-mono text-[10px] text-emerald-400">
-                          guard: {inc.prevention_guard}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap">
-                      {inc.status !== 'resolved' ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setResolvingTarget(inc);
-                            setRootCause(inc.root_cause ?? '');
-                            setResolutionSummary(inc.resolution_summary ?? '');
-                            setPreventionGuard(inc.prevention_guard ?? '');
-                          }}
-                          className="telemetry-btn-secondary"
-                        >
-                          Resolve
-                        </button>
-                      ) : (
-                        <span className="font-mono text-[10px] text-emerald-400">resolved</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>

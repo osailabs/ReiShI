@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Archive, Lightbulb, Plus, Search, Sparkles } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
+import { Archive, ChevronDown, ChevronRight, Lightbulb, Plus, Search, Sparkles } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import {
   EXPERIMENT_AXES,
@@ -28,6 +28,19 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [expLoading, setExpLoading] = useState(true);
   const [expError, setExpError] = useState<string | null>(null);
+  const [expandedExpIds, setExpandedExpIds] = useState<Set<string>>(() => new Set());
+
+  const toggleExpandedExp = (experimentId: string) => {
+    setExpandedExpIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(experimentId)) {
+        next.delete(experimentId);
+      } else {
+        next.add(experimentId);
+      }
+      return next;
+    });
+  };
 
   // Prior-Art Check state
   const [paTitle, setPaTitle] = useState('');
@@ -266,48 +279,136 @@ export function ArchiveView({ refreshToken }: ArchiveViewProps) {
             <table className="w-full text-left text-xs">
               <thead className="border-b border-white/[0.075] bg-black/50 font-mono text-[10px] tracking-wider uppercase text-slate-400">
                 <tr>
-                  <th className="px-4 py-2.5">Code</th>
-                  <th className="px-4 py-2.5">Title</th>
-                  <th className="px-4 py-2.5">Axis</th>
-                  <th className="px-4 py-2.5">Verdict</th>
-                  <th className="px-4 py-2.5">Novelty</th>
-                  <th className="px-4 py-2.5 text-right">M_FLOP</th>
-                  <th className="px-4 py-2.5 text-right">M_wallclock</th>
-                  <th className="px-4 py-2.5">Diagnosis</th>
+                  <th className="w-[108px] px-4 py-2.5">Code</th>
+                  <th className="min-w-[260px] px-4 py-2.5">Title</th>
+                  <th className="w-[130px] px-4 py-2.5">Axis</th>
+                  <th className="w-[108px] px-4 py-2.5">Verdict</th>
+                  <th className="w-[100px] px-4 py-2.5">Novelty</th>
+                  <th className="w-[88px] px-4 py-2.5 text-right">M_FLOP</th>
+                  <th className="w-[104px] px-4 py-2.5 text-right">M_wallclock</th>
+                  <th className="w-[300px] min-w-[240px] max-w-[340px] px-4 py-2.5">Diagnosis</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05] text-[11px]">
-                {experiments.map((exp) => (
-                  <tr key={exp.experiment_id} className="transition hover:bg-white/[0.025]">
-                    <td className="px-4 py-3 font-mono font-semibold text-[#b4ccff] whitespace-nowrap">
-                      {exp.short_code}
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="font-medium text-slate-100">{exp.title}</div>
-                      <div className="mt-0.5 line-clamp-1 text-[11px] text-slate-400">
-                        {exp.hypothesis}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 font-mono text-slate-300 whitespace-nowrap">
-                      {exp.axis}
-                    </td>
-                    <td className="px-4 py-3">
-                      <VerdictBadge verdict={exp.verdict} />
-                    </td>
-                    <td className="px-4 py-3">
-                      <NoveltyBadge novelty={exp.novelty_status} />
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-emerald-300 tabular-nums whitespace-nowrap">
-                      {formatMultiplier(exp.best_m_flop)}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-[#b4ccff] tabular-nums whitespace-nowrap">
-                      {formatMultiplier(exp.best_m_wallclock)}
-                    </td>
-                    <td className="max-w-xs px-4 py-3 text-slate-400">
-                      {exp.diagnosis ?? '—'}
-                    </td>
-                  </tr>
-                ))}
+                {experiments.map((exp) => {
+                  const isExpanded = expandedExpIds.has(exp.experiment_id);
+                  const hasLongDetail =
+                    (exp.diagnosis?.length ?? 0) > 95 || (exp.hypothesis?.length ?? 0) > 110;
+                  return (
+                    <Fragment key={exp.experiment_id}>
+                      <tr
+                        onClick={() => toggleExpandedExp(exp.experiment_id)}
+                        className={`cursor-pointer align-top transition hover:bg-white/[0.03] ${
+                          isExpanded ? 'bg-white/[0.03]' : ''
+                        }`}
+                      >
+                        <td className="px-4 py-3 font-mono font-semibold text-[#b4ccff] whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-label={
+                                isExpanded
+                                  ? `Collapse details for ${exp.short_code}`
+                                  : `Expand details for ${exp.short_code}`
+                              }
+                              aria-expanded={isExpanded}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleExpandedExp(exp.experiment_id);
+                              }}
+                              className="inline-flex h-4 w-4 items-center justify-center rounded text-slate-500 transition hover:bg-white/[0.08] hover:text-slate-200"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            <span>{exp.short_code}</span>
+                          </div>
+                        </td>
+                        <td className="max-w-md px-4 py-3">
+                          <div className="line-clamp-1 font-medium text-slate-100" title={exp.title}>
+                            {exp.title}
+                          </div>
+                          <div
+                            className="mt-0.5 line-clamp-1 text-[11px] text-slate-400"
+                            title={exp.hypothesis}
+                          >
+                            {exp.hypothesis}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 font-mono text-slate-300 whitespace-nowrap">
+                          {exp.axis}
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <VerdictBadge verdict={exp.verdict} />
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <NoveltyBadge novelty={exp.novelty_status} />
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-emerald-300 tabular-nums whitespace-nowrap">
+                          {formatMultiplier(exp.best_m_flop)}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-[#b4ccff] tabular-nums whitespace-nowrap">
+                          {formatMultiplier(exp.best_m_wallclock)}
+                        </td>
+                        <td className="max-w-[320px] px-4 py-3 text-slate-400">
+                          {exp.diagnosis ? (
+                            <div>
+                              <p className="line-clamp-2 leading-relaxed text-slate-300/90">
+                                {exp.diagnosis}
+                              </p>
+                              {hasLongDetail && (
+                                <span className="mt-1 inline-block font-mono text-[10px] text-[#93b4ff]">
+                                  {isExpanded ? 'Hide full details' : 'Read full diagnosis'}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <tr
+                          data-testid={`exp-detail-${exp.short_code}`}
+                          className="bg-black/45"
+                        >
+                          <td colSpan={8} className="px-6 py-4">
+                            <div className="grid gap-4 rounded-lg border border-white/[0.08] bg-[#070a10] p-4 lg:grid-cols-2">
+                              <div className="min-w-0 space-y-2">
+                                <div className="font-mono text-[10px] tracking-wider uppercase text-slate-400">
+                                  Full Title &amp; Hypothesis
+                                </div>
+                                <div className="text-xs font-medium text-white">
+                                  {exp.title}
+                                </div>
+                                <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-slate-300">
+                                  {exp.hypothesis}
+                                </p>
+                              </div>
+                              <div className="min-w-0 space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-mono text-[10px] tracking-wider uppercase text-slate-400">
+                                    Full Diagnosis
+                                  </span>
+                                  <span className="font-mono text-[10px] text-slate-500">
+                                    {exp.experiment_id.slice(0, 8)} ·{' '}
+                                    {new Date(exp.created_at).toLocaleString()}
+                                  </span>
+                                </div>
+                                <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-slate-200">
+                                  {exp.diagnosis ?? 'No diagnosis recorded yet.'}
+                                </p>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
