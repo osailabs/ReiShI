@@ -214,4 +214,214 @@ describe('Frontier data and chart controls', () => {
     expect(await screen.findByText('exp13-cold', { selector: 'p' })).toBeVisible();
     expect(fetchedUrls.some((u) => u.includes('cpt_policy=from_scratch_only'))).toBe(true);
   });
+
+  it('switches the graph directly to Continued pretrain checkpoints with Stage vs Cumulative FLOPs', async () => {
+    const accountedCpt: FrontierInternalSeries = {
+      ...trajectory('exp0008-e1-r1-stem50m', 1.0337),
+      training_origin: 'continued_pretrain_accounted',
+      is_continued_pretrain: true,
+      upstream_flops_accounted: true,
+      parent_checkpoint_run_id: 'exp0008-e1-r0',
+      points: [
+        {
+          x: 4.41e16,
+          bpb: 1.0337,
+          step: 763,
+          tokens_seen: 50_000_000,
+          ts: '2026-01-02T00:00:00Z',
+          direct_flops: 4.41e16,
+          all_in_flops: 1.344e17,
+          wallclock_gpu_hours: 0.087,
+        },
+      ],
+    };
+    const stageOnlyCpt: FrontierInternalSeries = {
+      ...trajectory('cpt90s-arm3-fullstack', 0.9418, false),
+      training_origin: 'continued_pretrain_unaccounted',
+      is_continued_pretrain: true,
+      upstream_flops_accounted: false,
+      points: [
+        {
+          x: 7.38e15,
+          bpb: 0.9418,
+          step: 879,
+          tokens_seen: 5_000_000,
+          ts: '2026-01-02T00:00:00Z',
+          direct_flops: 7.38e15,
+          all_in_flops: 7.38e15,
+          wallclock_gpu_hours: 0.025,
+        },
+      ],
+    };
+    const coldStart = trajectory('exp13-cold', 1.0696);
+
+    // Verify prepareFrontier uses stage FLOPs on direct_flops and cumulative FLOPs on all_in_flops in cpt_only mode
+    const stagePrep = prepareFrontier(
+      response([accountedCpt, stageOnlyCpt]),
+      'direct_flops',
+      false,
+      '',
+      'cpt_only',
+    );
+    expect(stagePrep.runs.find((r) => r.run_id === 'exp0008-e1-r1-stem50m')?.best.x).toBe(4.41e16);
+    const cumPrep = prepareFrontier(
+      response([accountedCpt, stageOnlyCpt]),
+      'all_in_flops',
+      false,
+      '',
+      'cpt_only',
+    );
+    expect(cumPrep.runs.find((r) => r.run_id === 'exp0008-e1-r1-stem50m')?.best.x).toBe(1.344e17);
+
+    const fetchedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fetchedUrls.push(url);
+      const isCptOnly = url.includes('cpt_policy=cpt_only');
+      return Response.json({
+        ...response(isCptOnly ? [accountedCpt, stageOnlyCpt] : [accountedCpt, coldStart]),
+        cpt_policy: isCptOnly ? 'cpt_only' : 'accounted_only',
+        cpt_run_count: 2,
+        from_scratch_run_count: 1,
+        excluded_unaccounted_cpt_runs: isCptOnly ? [] : ['cpt90s-arm3-fullstack'],
+      });
+    });
+
+    const user = userEvent.setup();
+    render(<FrontierView refreshToken={0} />);
+    const cptToggle = await screen.findByTestId('toggle-cpt-view');
+    expect(cptToggle).toHaveTextContent('Continued pretrain');
+    expect(cptToggle).toHaveTextContent('2');
+
+    await user.click(cptToggle);
+    expect(await screen.findByRole('heading', { name: 'Continued pretrain checkpoints' })).toBeVisible();
+    const axisGroup = screen.getByRole('group', { name: 'Compute axis' });
+    expect(within(axisGroup).getByRole('button', { name: 'Stage FLOPs' })).toBeVisible();
+    expect(within(axisGroup).getByRole('button', { name: 'Cumulative FLOPs' })).toBeVisible();
+    expect(screen.getByText('cpt90s-arm3-fullstack', { selector: 'p' })).toBeVisible();
+    expect(fetchedUrls.some((u) => u.includes('cpt_policy=cpt_only'))).toBe(true);
+
+    // Switching back to Pretraining restores default frontier
+    await user.click(screen.getByRole('button', { name: 'Pretraining' }));
+    expect(await screen.findByRole('heading', { name: 'Compute frontier' })).toBeVisible();
+  });
+
+  it('isolates a pruned Inkling base checkpoint via one-click pill and computes baseline CPT multiplier', async () => {
+    const exp54: FrontierInternalSeries = {
+      ...trajectory('exp54-inkling2-3.76b-fast-wave2-10m', 0.5131, false),
+      eval_suite_id: 'osai_wave2_4dom_holdout_v1',
+      experiment_short_code: 'EXP-0054',
+      training_origin: 'continued_pretrain_accounted',
+      is_continued_pretrain: true,
+      upstream_flops_accounted: true,
+      base_checkpoint_id: 'inkling2-3.6b-osai-graft-v1',
+      baseline_step0_bpb: 0.5496,
+      points: [
+        {
+          x: 6.0e16,
+          bpb: 0.5376,
+          step: 100,
+          tokens_seen: 3_280_000,
+          ts: '2026-12-25T00:10:00Z',
+          direct_flops: 6.0e16,
+          all_in_flops: 1.000006e22,
+          wallclock_gpu_hours: 0.17,
+        },
+        {
+          x: 1.8e17,
+          bpb: 0.515,
+          step: 300,
+          tokens_seen: 9_830_000,
+          ts: '2026-12-25T00:29:00Z',
+          direct_flops: 1.8e17,
+          all_in_flops: 1.000018e22,
+          wallclock_gpu_hours: 0.52,
+        },
+      ],
+    };
+    const exp55: FrontierInternalSeries = {
+      ...trajectory('exp55-inkling2-3.76b-normuon', 0.515, false),
+      eval_suite_id: 'osai_wave2_4dom_holdout_v1',
+      experiment_short_code: 'EXP-0055',
+      training_origin: 'continued_pretrain_accounted',
+      is_continued_pretrain: true,
+      upstream_flops_accounted: true,
+      base_checkpoint_id: 'inkling2-3.6b-osai-graft-v1',
+      baseline_step0_bpb: 0.5496,
+      points: [
+        {
+          x: 4.5e16,
+          bpb: 0.53,
+          step: 75,
+          tokens_seen: 2_460_000,
+          ts: '2026-12-25T01:10:00Z',
+          direct_flops: 4.5e16,
+          all_in_flops: 1.0000045e22,
+          wallclock_gpu_hours: 0.13,
+        },
+        {
+          x: 9.0e16,
+          bpb: 0.515,
+          step: 150,
+          tokens_seen: 4_920_000,
+          ts: '2026-12-25T01:20:00Z',
+          direct_flops: 9.0e16,
+          all_in_flops: 1.000009e22,
+          wallclock_gpu_hours: 0.26,
+        },
+        {
+          x: 1.8e17,
+          bpb: 0.5105,
+          step: 300,
+          tokens_seen: 9_830_000,
+          ts: '2026-12-25T01:35:00Z',
+          direct_flops: 1.8e17,
+          all_in_flops: 1.000018e22,
+          wallclock_gpu_hours: 0.52,
+        },
+      ],
+    };
+    const coldStart = trajectory('exp13-cold', 1.0696);
+    const ckptMeta = [
+      {
+        checkpoint_id: 'inkling2-3.6b-osai-graft-v1',
+        raw_ref: 'OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.6b-osai-graft-v1',
+        run_count: 2,
+        active_or_queued_count: 0,
+        eval_suites: ['osai_wave2_4dom_holdout_v1'],
+        best_bpb: 0.515,
+      },
+    ];
+
+    const fetchedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fetchedUrls.push(url);
+      const isInkling = url.includes('base_checkpoint=inkling2-3.6b-osai-graft-v1');
+      return Response.json({
+        ...response(isInkling ? [exp54, exp55] : [coldStart]),
+        eval_suite_id: isInkling ? 'osai_wave2_4dom_holdout_v1' : 'osai_stem_4dom_v1',
+        available_eval_suites: isInkling
+          ? ['osai_wave2_4dom_holdout_v1']
+          : ['osai_stem_4dom_v1', 'osai_wave2_4dom_holdout_v1'],
+        cpt_policy: isInkling ? 'cpt_only' : 'accounted_only',
+        base_checkpoint: isInkling ? 'inkling2-3.6b-osai-graft-v1' : null,
+        available_base_checkpoints: ckptMeta,
+      });
+    });
+
+    const user = userEvent.setup();
+    render(<FrontierView refreshToken={0} />);
+    const inkPill = await screen.findByTestId('ckpt-pill-inkling2-3.6b-osai-graft-v1');
+    await user.click(inkPill);
+
+    expect(await screen.findByRole('heading', { name: 'Continued pretrain checkpoints' })).toBeVisible();
+    // Verifies Stage-FLOPs head-to-head compute multiplier automatically targets exp54's best (0.5150)
+    // even though exp55 finishes lower (0.5105): 1.8e17 / 9.0e16 = 2.00×
+    expect(await screen.findByText('2.00×')).toBeVisible();
+    expect(screen.getByText(/-0\.0391 BPB vs step 0 \(0\.5496\)/)).toBeVisible();
+    expect(
+      fetchedUrls.some((u) => u.includes('base_checkpoint=inkling2-3.6b-osai-graft-v1')),
+    ).toBe(true);
+  });
 });

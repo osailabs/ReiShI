@@ -196,6 +196,9 @@ EXPECTED_TOOLS = {
     "graft_harness_branches",
     "freeze_campaign_protocol",
     "check_lookahead_budget",
+    # Closed-Loop Recursion & Feedback Engine — 2 tools
+    "get_recursion_status",
+    "run_recursion_cycle",
 }
 
 
@@ -826,7 +829,7 @@ def test_mcp_server_registers_all_tools(tmp_path: Path) -> None:
             server = create_mcp_server(cfg, base_dir=base_dir, service=service)
             tools = asyncio.run(server.list_tools())
             names = {t.name for t in tools}
-            assert len(tools) == 105
+            assert len(tools) == 107
             assert names == EXPECTED_TOOLS, (
                 f"Missing: {EXPECTED_TOOLS - names}; Unexpected: {names - EXPECTED_TOOLS}"
             )

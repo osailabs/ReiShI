@@ -22,7 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from reishi.common.flops import PowerLawFrontier
 from reishi.storage.database import DatabaseManager
 from reishi.storage.lineage import (
+    CptFrontierPolicy,
     assess_run_lineage,
+    normalize_base_checkpoint_id,
     resolve_frontier_point_x,
     should_include_run_on_frontier,
 )
@@ -228,15 +230,32 @@ def _render_bpb_vs_flops(
     x_axis: FrontierXAxis,
     eval_suite_id: str | None,
     include_external_models: bool,
+    cpt_policy: CptFrontierPolicy = "accounted_only",
+    base_checkpoint: str | None = None,
 ) -> ChartRenderResult:
+    target_base_ckpt = normalize_base_checkpoint_id(base_checkpoint)
+    eff_policy: CptFrontierPolicy = "cpt_only" if target_base_ckpt is not None else cpt_policy
     x_col = "wallclock_gpu_hours" if x_axis == "wallclock" else x_axis
-    x_label = {
-        "direct_flops": "Direct Pretraining FLOPs (log scale)",
-        "all_in_flops": "All-In Amortized FLOPs (log scale)",
-        "wallclock": "Wallclock GPU-Hours (log scale)",
-    }[x_axis]
+    x_label = (
+        {
+            "direct_flops": "Stage CPT FLOPs (log scale)",
+            "all_in_flops": "Cumulative Pretraining + CPT FLOPs (log scale)",
+            "wallclock": "Wallclock GPU-Hours (log scale)",
+        }[x_axis]
+        if eff_policy == "cpt_only"
+        else {
+            "direct_flops": "Direct Pretraining FLOPs (log scale)",
+            "all_in_flops": "All-In Amortized FLOPs (log scale)",
+            "wallclock": "Wallclock GPU-Hours (log scale)",
+        }[x_axis]
+    )
     suite_label = eval_suite_id or "all suites"
-    title = f"BPB vs {x_axis} ({suite_label})"
+    if target_base_ckpt is not None:
+        title = f"CPT [{target_base_ckpt}] — BPB vs {x_axis} ({suite_label})"
+    elif eff_policy == "cpt_only":
+        title = f"Continued Pretrain Checkpoints — BPB vs {x_axis} ({suite_label})"
+    else:
+        title = f"BPB vs {x_axis} ({suite_label})"
 
     where_clauses = [f"{x_col} > 0", "bpb IS NOT NULL"]
     if eval_suite_id:
@@ -288,27 +307,36 @@ def _render_bpb_vs_flops(
             if r.is_pareto_frontier and (lin is None or lin.eligible_for_cumulative_frontier):
                 pareto_run_ids.add(r.run_id)
 
-        anchor_stmt = sa.select(FrontierAnchor).where(FrontierAnchor.is_active.is_(True))
-        if eval_suite_id:
-            anchor_stmt = anchor_stmt.where(FrontierAnchor.eval_suite_id == eval_suite_id)
-        anchor_stmt = anchor_stmt.where(FrontierAnchor.axis_type == x_axis)
-        anchor_row = session.execute(
-            anchor_stmt.order_by(FrontierAnchor.promoted_at.desc())
-        ).scalars().first()
-        if anchor_row is None:
-            fallback_stmt = sa.select(FrontierAnchor).where(FrontierAnchor.is_active.is_(True))
+        if eff_policy != "cpt_only":
+            anchor_stmt = sa.select(FrontierAnchor).where(FrontierAnchor.is_active.is_(True))
             if eval_suite_id:
-                fallback_stmt = fallback_stmt.where(FrontierAnchor.eval_suite_id == eval_suite_id)
-            if x_axis == "direct_flops":
-                anchor_row = session.execute(
-                    fallback_stmt.order_by(FrontierAnchor.promoted_at.desc())
-                ).scalars().first()
+                anchor_stmt = anchor_stmt.where(FrontierAnchor.eval_suite_id == eval_suite_id)
+            anchor_stmt = anchor_stmt.where(FrontierAnchor.axis_type == x_axis)
+            anchor_row = session.execute(
+                anchor_stmt.order_by(FrontierAnchor.promoted_at.desc())
+            ).scalars().first()
+            if anchor_row is None:
+                fallback_stmt = sa.select(FrontierAnchor).where(FrontierAnchor.is_active.is_(True))
+                if eval_suite_id:
+                    fallback_stmt = fallback_stmt.where(FrontierAnchor.eval_suite_id == eval_suite_id)
+                if x_axis == "direct_flops":
+                    anchor_row = session.execute(
+                        fallback_stmt.order_by(FrontierAnchor.promoted_at.desc())
+                    ).scalars().first()
 
-        if include_external_models:
-            ext_stmt = sa.select(ExternalReferenceModel)
-            if eval_suite_id:
-                ext_stmt = ext_stmt.where(ExternalReferenceModel.eval_suite_id == eval_suite_id)
-            ext_models = list(session.execute(ext_stmt).scalars())
+            if include_external_models:
+                ext_stmt = sa.select(ExternalReferenceModel)
+                if eval_suite_id:
+                    ext_stmt = ext_stmt.where(ExternalReferenceModel.eval_suite_id == eval_suite_id)
+                ext_models = list(session.execute(ext_stmt).scalars())
+
+    def _matches_lineage(lin: Any) -> bool:
+        if target_base_ckpt is not None:
+            if lin is None or not lin.is_continued_pretrain or not lin.base_checkpoint_id:
+                return False
+            if lin.base_checkpoint_id.lower() != target_base_ckpt.lower():
+                return False
+        return explicit_run_filter or lin is None or should_include_run_on_frontier(lin, eff_policy)
 
     explicit_run_filter = bool(run_ids)
     # Isolate to 'overall' domain when present so per-domain evals never create vertical spikes.
@@ -319,7 +347,7 @@ def _render_bpb_vs_flops(
         if dom != resolved_domain:
             continue
         lin = lineage_by_run.get(rid)
-        if not explicit_run_filter and lin is not None and not should_include_run_on_frontier(lin, "accounted_only"):
+        if not _matches_lineage(lin):
             continue
         x_v = resolve_frontier_point_x(
             x_axis=x_axis,
@@ -327,6 +355,7 @@ def _render_bpb_vs_flops(
             all_in_flops=af_v,
             wallclock_gpu_hours=wh_v,
             assessment=lin,
+            cpt_policy=eff_policy,
         )
         if x_v <= 0.0:
             continue
@@ -353,7 +382,7 @@ def _render_bpb_vs_flops(
             wh_v = _to_finite_float(row[4]) or 0.0
             bpb_v = _to_finite_float(row[5])
             lin = lineage_by_run.get(rid)
-            if not explicit_run_filter and lin is not None and not should_include_run_on_frontier(lin, "accounted_only"):
+            if not _matches_lineage(lin):
                 continue
             x_v = resolve_frontier_point_x(
                 x_axis=x_axis,
@@ -361,6 +390,7 @@ def _render_bpb_vs_flops(
                 all_in_flops=af_v,
                 wallclock_gpu_hours=wh_v,
                 assessment=lin,
+                cpt_policy=eff_policy,
             )
             if x_v <= 0.0 or bpb_v is None:
                 continue
@@ -377,7 +407,7 @@ def _render_bpb_vs_flops(
     if not points_by_run:
         for r in selected_db_runs:
             lin = lineage_by_run.get(r.run_id)
-            if not explicit_run_filter and lin is not None and not should_include_run_on_frontier(lin, "accounted_only"):
+            if not _matches_lineage(lin):
                 continue
             x_v = resolve_frontier_point_x(
                 x_axis=x_axis,
@@ -385,6 +415,7 @@ def _render_bpb_vs_flops(
                 all_in_flops=float(r.all_in_flops or 0.0),
                 wallclock_gpu_hours=float(r.wallclock_gpu_hours or 0.0),
                 assessment=lin,
+                cpt_policy=eff_policy,
             )
             bpb_v = _to_finite_float(r.final_uncheatable_bpb)
             if x_v > 0.0 and bpb_v is not None:
@@ -1021,6 +1052,8 @@ def render_frontier_chart(
     x_axis: FrontierXAxis = "direct_flops",
     eval_suite_id: str | None = None,
     include_external_models: bool = True,
+    cpt_policy: CptFrontierPolicy = "accounted_only",
+    base_checkpoint: str | None = None,
 ) -> ChartRenderResult:
     """Render one of the 4 centerpiece ReiShI visual views to a dark-theme PNG."""
     if view == "bpb_vs_flops":
@@ -1032,6 +1065,8 @@ def render_frontier_chart(
             x_axis=x_axis,
             eval_suite_id=eval_suite_id,
             include_external_models=include_external_models,
+            cpt_policy=cpt_policy,
+            base_checkpoint=base_checkpoint,
         )
     if view == "monorepo_log_ppl":
         return _render_monorepo_log_ppl(

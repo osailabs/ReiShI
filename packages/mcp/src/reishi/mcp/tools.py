@@ -103,6 +103,10 @@ from reishi.orchestrator.promotion import (
     plan_wsd_cooldown_branch,
     trigger_wsd_cooldown_via_steering,
 )
+from reishi.orchestrator.recursion import (
+    RecursionCycleOptions,
+    RecursiveFeedbackEngine,
+)
 from reishi.orchestrator.surrogate import ArchiveSurrogatePrior, compute_thread_saturation
 from reishi.orchestrator.sweep_runner import SweepCoordinator
 from reishi.orchestrator.sweeps import SearchDimension
@@ -136,7 +140,7 @@ from reishi.storage.incident_repo import (
     IncidentSeverity,
     IncidentUpsert,
 )
-from reishi.storage.lineage import assess_run_lineage
+from reishi.storage.lineage import CptFrontierPolicy, assess_run_lineage
 from reishi.storage.literature_store import LiteratureKnowledgeStore
 from reishi.storage.models import (
     AgentReview,
@@ -927,6 +931,8 @@ class ReishiMcpService:
         x_axis: FrontierXAxis = "direct_flops",
         eval_suite_id: str | None = None,
         include_external_models: bool = True,
+        cpt_policy: CptFrontierPolicy = "accounted_only",
+        base_checkpoint: str | None = None,
     ) -> ChartRenderResult:
         self._refresh_telemetry()
         return render_frontier_chart(
@@ -938,6 +944,8 @@ class ReishiMcpService:
             x_axis=x_axis,
             eval_suite_id=eval_suite_id,
             include_external_models=include_external_models,
+            cpt_policy=cpt_policy,
+            base_checkpoint=base_checkpoint,
         )
 
     # ------------------------------------------------------------------
@@ -4790,6 +4798,74 @@ class ReishiMcpService:
             daily_api_cost_used_usd=daily_api_cost_used_usd,
             requested_arms=requested_arms,
         ).model_dump(mode="json")
+
+    def _get_recursion_engine(self, *, write: bool = False) -> RecursiveFeedbackEngine:
+        return RecursiveFeedbackEngine(
+            self.cfg,
+            self.write_db if write else self.read_db,
+            telemetry_reader=self.telemetry,
+            base_dir=self.base_dir,
+        )
+
+    def get_recursion_status(self, *, cycle_limit: int = 15) -> dict[str, Any]:
+        """Inspect all closed-loop recursion signals, CPT gains, active harness & cycle log."""
+        return (
+            self._get_recursion_engine(write=False)
+            .get_status(cycle_limit=max(1, min(cycle_limit, 100)))
+            .model_dump(mode="json")
+        )
+
+    def run_recursion_cycle(
+        self,
+        *,
+        idempotency_key: str,
+        dry_run: bool = False,
+        promotion_mode: Literal["auto_quorum", "stage_only"] | None = None,
+        auto_ingest: bool = True,
+        close_runs: bool = True,
+        synthesize_ideas: bool = True,
+        distill_memory: bool = True,
+        distill_guardrails: bool = True,
+        evolve_ranker: bool = True,
+        calibrate_integrity: bool = True,
+        rerank_inbox: bool = True,
+        sync_literature: bool = False,
+        rollback_watchdog: bool = True,
+        max_skeptic_backfill: int | None = None,
+        max_ideas_to_spawn: int | None = None,
+        k_folds: int = 5,
+        max_overfit_gap: float | None = None,
+    ) -> dict[str, Any]:
+        """Run one deterministic, quorum-guarded closed-loop RSI recursion cycle."""
+        idem_key = _require_idempotency_key(idempotency_key)
+        cached = self._get_cached_idem("run_recursion_cycle", idem_key)
+        if cached is not None:
+            return cached
+
+        opts = RecursionCycleOptions(
+            trigger="mcp",
+            dry_run=dry_run,
+            promotion_mode=promotion_mode,
+            auto_ingest=auto_ingest,
+            close_runs=close_runs,
+            synthesize_ideas=synthesize_ideas,
+            distill_memory=distill_memory,
+            distill_guardrails=distill_guardrails,
+            evolve_ranker=evolve_ranker,
+            calibrate_integrity=calibrate_integrity,
+            rerank_inbox=rerank_inbox,
+            sync_literature=sync_literature,
+            rollback_watchdog=rollback_watchdog,
+            max_skeptic_backfill=max_skeptic_backfill,
+            max_ideas_to_spawn=max_ideas_to_spawn,
+            k_folds=k_folds,
+            max_overfit_gap=max_overfit_gap,
+        )
+        rec = self._get_recursion_engine(write=not dry_run).run_cycle(opts)
+        if not dry_run:
+            self.telemetry.invalidate()
+            self.telemetry.refresh(force=True)
+        return self._store_idem("run_recursion_cycle", idem_key, rec.model_dump(mode="json"))
 
 
 __all__ = ["ReishiMcpService"]

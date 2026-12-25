@@ -84,9 +84,20 @@ class FrontierSeriesItem(_ApiModel):
     is_continued_pretrain: bool = False
     upstream_flops_accounted: bool = True
     parent_checkpoint_run_id: str | None = None
+    base_checkpoint_id: str | None = None
+    baseline_step0_bpb: float | None = None
     m_flop: float | None = None
     m_wallclock: float | None = None
     points: list[FrontierPointItem]
+
+
+class BaseCheckpointItem(_ApiModel):
+    checkpoint_id: str
+    raw_ref: str | None = None
+    run_count: int = 0
+    active_or_queued_count: int = 0
+    eval_suites: list[str] = Field(default_factory=list)
+    best_bpb: float | None = None
 
 
 class ExternalModelItem(_ApiModel):
@@ -119,6 +130,10 @@ class FrontierViewResponse(_ApiModel):
     available_domains: list[str] = Field(default_factory=list)
     x_axis: XAxisType
     cpt_policy: str = "accounted_only"
+    base_checkpoint: str | None = None
+    available_base_checkpoints: list[BaseCheckpointItem] = Field(default_factory=list)
+    cpt_run_count: int = 0
+    from_scratch_run_count: int = 0
     excluded_unaccounted_cpt_runs: list[str] = Field(default_factory=list)
     bootstrap_mode: bool
     active_anchor: ActiveAnchorItem | None = None
@@ -845,6 +860,7 @@ class DatasetExportSummaryResponse(_ApiModel):
     paper_recommendations_count: int = 0
     harness_branches_count: int = 0
     harness_credit_outcomes_count: int = 0
+    recursion_cycles_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
@@ -1685,3 +1701,45 @@ class LookaheadBudgetRequest(_ApiModel):
     estimated_api_cost_usd: float = Field(default=0.0, ge=0.0)
     daily_api_cost_used_usd: float = Field(default=0.0, ge=0.0)
     requested_arms: int = Field(default=1, ge=1)
+
+
+# ---------------------------------------------------------------------------
+# Closed-Loop Recursion & Feedback Engine (/api/recursion/*)
+# ---------------------------------------------------------------------------
+
+
+class RecursionRunCycleRequest(_ApiModel):
+    dry_run: bool = False
+    promotion_mode: Literal["auto_quorum", "stage_only"] | None = None
+    auto_ingest: bool = True
+    close_runs: bool = True
+    synthesize_ideas: bool = True
+    distill_memory: bool = True
+    distill_guardrails: bool = True
+    evolve_ranker: bool = True
+    calibrate_integrity: bool = True
+    rerank_inbox: bool = True
+    sync_literature: bool = False
+    rollback_watchdog: bool = True
+    max_skeptic_backfill: int | None = Field(default=None, ge=1, le=100)
+    max_ideas_to_spawn: int | None = Field(default=None, ge=0, le=50)
+    k_folds: int = Field(default=5, ge=2, le=10)
+    max_overfit_gap: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class RecursionSchedulerConfigureRequest(_ApiModel):
+    enabled: bool | None = None
+    interval_sec: float | None = Field(default=None, ge=5.0, le=86400.0)
+    promotion_mode: Literal["auto_quorum", "stage_only"] | None = None
+    auto_ingest: bool = True
+    close_runs: bool = True
+    synthesize_ideas: bool = True
+    distill_memory: bool = True
+    distill_guardrails: bool = True
+    evolve_ranker: bool = True
+    calibrate_integrity: bool = True
+    rerank_inbox: bool = True
+    sync_literature: bool = False
+    rollback_watchdog: bool = True
+    k_folds: int = Field(default=5, ge=2, le=10)
+    max_overfit_gap: float | None = Field(default=None, ge=0.0, le=1.0)

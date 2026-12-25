@@ -1,4 +1,9 @@
-import type { FrontierInternalSeries, FrontierViewResponse, FrontierXAxis } from '../../api/types';
+import type {
+  CptFrontierPolicy,
+  FrontierInternalSeries,
+  FrontierViewResponse,
+  FrontierXAxis,
+} from '../../api/types';
 import { resolveFrontierPointX } from '../../utils/format';
 import { computeNiceLinearTicks } from '../../utils/primeChartTheme';
 
@@ -7,6 +12,16 @@ export const AXIS_LABELS: Record<FrontierXAxis, string> = {
   all_in_flops: 'All-In FLOPs',
   wallclock: 'GPU hours',
 };
+
+export const CPT_AXIS_LABELS: Record<FrontierXAxis, string> = {
+  direct_flops: 'Stage FLOPs',
+  all_in_flops: 'Cumulative FLOPs',
+  wallclock: 'GPU hours',
+};
+
+export function getAxisLabels(cptMode = false): Record<FrontierXAxis, string> {
+  return cptMode ? CPT_AXIS_LABELS : AXIS_LABELS;
+}
 
 export type LossScale = 'focused' | 'full' | 'log';
 
@@ -20,13 +35,15 @@ export function prepareFrontier(
   axis: FrontierXAxis,
   paretoOnly: boolean,
   filter: string,
+  cptPolicy: CptFrontierPolicy = 'accounted_only',
 ) {
+  const isCptOnly = cptPolicy === 'cpt_only';
   const runs = data.internal_series
     .filter((run) => (!paretoOnly || run.is_pareto_frontier) && (!filter || run.axis === filter))
     .map((run) => {
-      const preferCum = Boolean(
-        run.is_continued_pretrain && run.upstream_flops_accounted !== false,
-      );
+      const preferCum = isCptOnly
+        ? axis === 'all_in_flops'
+        : Boolean(run.is_continued_pretrain && run.upstream_flops_accounted !== false);
       return {
         ...run,
         points: run.points
@@ -55,14 +72,31 @@ export function prepareFrontier(
             Number.isFinite(m.pretrain_flops),
         );
   const pareto = runs.filter((r) => r.is_pareto_frontier);
-  const leader = pareto[0] ?? runs[0];
+  const leader = isCptOnly ? runs[0] : (pareto[0] ?? runs[0]);
+  const step0Candidates = runs
+    .map((r) => r.baseline_step0_bpb)
+    .filter((v): v is number => v != null && Number.isFinite(v) && v > 0);
+  const step0BaselineBpb = step0Candidates.length > 0 ? step0Candidates[0] : null;
   const losses = [
     ...runs.flatMap((r) => r.points.map((p) => p.bpb)),
     ...external.map((m) => m.bpb as number),
   ].sort((a, b) => a - b);
   const median = losses[Math.floor((losses.length - 1) / 2)];
-  const target = leader?.best.bpb ?? median ?? null;
-  return { runs, external, leader, losses, target, paretoCount: pareto.length };
+  // In CPT mode with >=2 runs, default the iso-loss target to the baseline run's final/best BPB
+  // whenever the leader crosses it, so the head-to-head compute multiplier renders immediately
+  // even when the winning run beats the baseline's lowest loss.
+  let target: number | null = leader?.best.bpb ?? median ?? null;
+  if (isCptOnly && leader && runs.length >= 2) {
+    const nonLeaders = runs.filter((r) => r.run_id !== leader.run_id);
+    const defaultBaseline = nonLeaders.length > 0 ? nonLeaders[nonLeaders.length - 1] : null;
+    if (defaultBaseline) {
+      const leaderMaxBpb = leader.points.reduce((m, p) => Math.max(m, p.bpb), leader.best.bpb);
+      if (defaultBaseline.best.bpb >= leader.best.bpb && defaultBaseline.best.bpb <= leaderMaxBpb) {
+        target = defaultBaseline.best.bpb;
+      }
+    }
+  }
+  return { runs, external, leader, losses, target, paretoCount: pareto.length, step0BaselineBpb };
 }
 
 export type FrontierData = ReturnType<typeof prepareFrontier>;

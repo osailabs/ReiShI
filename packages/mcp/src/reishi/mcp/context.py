@@ -18,9 +18,14 @@ import sqlalchemy as sa
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import RunStatus, Verdict
 from reishi.orchestrator.integrity import IntegrityAuditor
+from reishi.orchestrator.recursion import (
+    detect_cpt_checkpoint_gains,
+    load_active_harness_guidance,
+)
 from reishi.orchestrator.surrogate import compute_thread_saturation
 from reishi.orchestrator.sweep_runner import SweepCoordinator
 from reishi.storage.database import DatabaseManager
+from reishi.storage.harness_store import ZoneBHarnessStore
 from reishi.storage.incident_repo import IncidentRepository
 from reishi.storage.models import (
     ApprovalRequest,
@@ -41,6 +46,7 @@ from reishi.storage.models import (
     Run,
     TransferDriftCheck,
 )
+from reishi.storage.recursion_store import RecursionCycleStore
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
 
 _DECIDED_VERDICTS = (
@@ -886,6 +892,49 @@ def build_research_context(
     except Exception:
         thread_saturation = None
 
+    active_harness: dict[str, Any] | None = None
+    try:
+        h_store = ZoneBHarnessStore(cfg, base_dir=base_dir)
+        guidance = load_active_harness_guidance(
+            h_store, max_memory_bullets=6, max_guardrail_bullets=5
+        )
+        r_store = RecursionCycleStore(cfg, base_dir=base_dir)
+        latest_cycles = r_store.list_recent(limit=1)
+        cpt_gains = detect_cpt_checkpoint_gains(read_db, telemetry)
+        active_harness = {
+            "version_id": guidance.version_id,
+            "digest": guidance.digest[:16],
+            "scope": guidance.scope,
+            "distilled_memory": guidance.distilled_memory,
+            "guardrails": guidance.guardrails,
+            "cpt_lineage_gains": [
+                {
+                    "base_checkpoint_id": g.base_checkpoint_id,
+                    "winning_run_id": g.winning_run_id,
+                    "baseline_run_id": g.baseline_run_id,
+                    "stage_m_flop": g.stage_m_flop,
+                    "best_bpb": g.best_bpb,
+                }
+                for g in cpt_gains[:3]
+            ],
+            "latest_recursion_cycle": (
+                {
+                    "cycle_id": latest_cycles[0].cycle_id,
+                    "completed_at": latest_cycles[0].completed_at,
+                    "harness_transition": (
+                        f"{latest_cycles[0].harness_version_before}->"
+                        f"{latest_cycles[0].harness_version_after}"
+                    ),
+                    "ideas_synthesized": latest_cycles[0].ideas_synthesized,
+                    "runs_skeptic_audited": latest_cycles[0].runs_skeptic_audited,
+                }
+                if latest_cycles
+                else None
+            ),
+        }
+    except Exception:
+        active_harness = None
+
     payload: dict[str, Any] = {
         "as_of": now.isoformat(),
         "bootstrap_mode": bootstrap_mode,
@@ -908,6 +957,7 @@ def build_research_context(
         "integrity_guard": integrity_guard,
         "pending_approvals": pending_approvals,
         "thread_saturation": thread_saturation,
+        "active_harness": active_harness,
     }
     return _trim_to_token_budget(payload, eff_max_tokens)
 

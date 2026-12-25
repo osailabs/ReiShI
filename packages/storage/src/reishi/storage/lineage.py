@@ -21,7 +21,7 @@ RunTrainingOrigin = Literal[
     "continued_pretrain_accounted",
     "continued_pretrain_unaccounted",
 ]
-CptFrontierPolicy = Literal["accounted_only", "from_scratch_only", "all"]
+CptFrontierPolicy = Literal["accounted_only", "from_scratch_only", "cpt_only", "all"]
 
 _CPT_TIERS: frozenset[str] = frozenset(
     {
@@ -33,12 +33,15 @@ _CPT_TIERS: frozenset[str] = frozenset(
 
 _INIT_CKPT_KEYS: tuple[str, ...] = (
     "init_ckpt",
+    "init_checkpoint",
     "init_from",
     "resume_from",
     "parent_checkpoint",
     "from_checkpoint",
     "checkpoint_path",
     "base_checkpoint",
+    "base_ckpt",
+    "base_model",
 )
 
 # Matches explicit continued-pretraining / post-training tokens in run_id
@@ -74,6 +77,36 @@ def _extract_init_ckpt(mapping: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+def normalize_base_checkpoint_id(raw_ref: str | None) -> str | None:
+    """Normalize a checkpoint path / HF repo ref into a canonical base-checkpoint group identifier."""
+    if not raw_ref or not raw_ref.strip():
+        return None
+    cleaned = raw_ref.strip().replace("\\", "/")
+    # Strip git/HF revision suffixes like `OSAILABS/Inkling-2-3.6B-Base@dd755c...`
+    if "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[0].strip()
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        return None
+    # Strip trailing generic checkpoint filename/subfolders so sibling checkpoints group together
+    parts = [p for p in cleaned.split("/") if p]
+    while len(parts) > 1 and parts[-1].lower() in {
+        "ckpt_latest",
+        "latest",
+        "final",
+        "checkpoint",
+        "checkpoints",
+        "weights",
+        "model.safetensors",
+        "model.pt",
+        "pytorch_model.bin",
+    }:
+        parts.pop()
+    if not parts:
+        return None
+    return parts[-1]
+
+
 class RunLineageAssessment(BaseModel):
     """Deterministic lineage and cumulative-compute accounting assessment for a Run."""
 
@@ -89,6 +122,7 @@ class RunLineageAssessment(BaseModel):
     effective_cumulative_flops: float
     parent_checkpoint_run_id: str | None = None
     init_checkpoint_ref: str | None = None
+    base_checkpoint_id: str | None = None
     reasons: list[str] = Field(default_factory=list)
     eligible_for_from_scratch_frontier: bool
     eligible_for_cumulative_frontier: bool
@@ -206,6 +240,9 @@ def assess_run_lineage(
     origin: RunTrainingOrigin = (
         "continued_pretrain_accounted" if accounted else "continued_pretrain_unaccounted"
     )
+    base_checkpoint_id = normalize_base_checkpoint_id(init_ckpt) or normalize_base_checkpoint_id(
+        parent_id
+    )
     return RunLineageAssessment(
         run_id=run.run_id,
         origin=origin,
@@ -217,6 +254,7 @@ def assess_run_lineage(
         effective_cumulative_flops=effective_cum,
         parent_checkpoint_run_id=parent_id,
         init_checkpoint_ref=init_ckpt,
+        base_checkpoint_id=base_checkpoint_id,
         reasons=reasons,
         eligible_for_from_scratch_frontier=False,
         eligible_for_cumulative_frontier=accounted,
@@ -232,6 +270,8 @@ def should_include_run_on_frontier(
         return True
     if policy == "from_scratch_only":
         return assessment.eligible_for_from_scratch_frontier
+    if policy == "cpt_only":
+        return assessment.is_continued_pretrain
     return assessment.eligible_for_cumulative_frontier
 
 
@@ -242,14 +282,20 @@ def resolve_frontier_point_x(
     all_in_flops: float,
     wallclock_gpu_hours: float,
     assessment: RunLineageAssessment | None,
+    cpt_policy: CptFrontierPolicy = "accounted_only",
 ) -> float:
-    """Resolve honest X-axis coordinates so continued-pretrain runs use cumulative FLOPs."""
+    """Resolve honest X-axis coordinates so continued-pretrain runs use cumulative FLOPs on mixed frontiers."""
     if x_axis == "wallclock":
         return wallclock_gpu_hours
     if assessment is None or not assessment.is_continued_pretrain:
         return all_in_flops if x_axis == "all_in_flops" else direct_flops
 
-    # For continued pretraining runs on any FLOPs axis, never plot stage-only direct_flops
+    # In dedicated CPT-only mode, `direct_flops` plots stage-level CPT compute so resumed checkpoints
+    # can be compared head-to-head by stage FLOPs, while `all_in_flops` plots full cumulative compute.
+    if cpt_policy == "cpt_only" and x_axis == "direct_flops":
+        return direct_flops
+
+    # For continued pretraining runs on any mixed FLOPs axis, never plot stage-only direct_flops
     # below cumulative all_in_flops or parent_cumulative_flops + stage direct_flops.
     min_cum = max(
         all_in_flops,
@@ -270,6 +316,7 @@ __all__ = [
     "RunLineageAssessment",
     "RunTrainingOrigin",
     "assess_run_lineage",
+    "normalize_base_checkpoint_id",
     "resolve_frontier_point_x",
     "should_include_run_on_frontier",
 ]

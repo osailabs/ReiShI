@@ -10,6 +10,7 @@ Prevents self-editing agents from:
 """
 
 from __future__ import annotations
+import __future__
 
 import ast
 import collections
@@ -102,6 +103,7 @@ _FORBIDDEN_CALLS: frozenset[str] = frozenset(
 )
 
 _ALLOWED_SCRIPT_MODULES: dict[str, Any] = {
+    "__future__": __future__,
     "collections": collections,
     "functools": functools,
     "itertools": itertools,

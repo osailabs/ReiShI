@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, ChevronRight, Search } from 'lucide-react';
 import type { FrontierInternalSeries, FrontierXAxis } from '../../api/types';
 import { formatBpb, formatWallclockTick } from '../../utils/format';
 import { formatCompactFlops } from '../../utils/primeChartTheme';
-import { AXIS_LABELS, type FrontierData } from './data';
+import { getAxisLabels, type FrontierData } from './data';
 
 interface RunExplorerProps {
   data: FrontierData;
@@ -11,9 +11,18 @@ interface RunExplorerProps {
   inspect: (run: FrontierInternalSeries) => void;
   showSuite: boolean;
   showDomain: boolean;
+  cptMode?: boolean;
 }
 
-export function RunExplorer({ data, axis, inspect, showSuite, showDomain }: RunExplorerProps) {
+export function RunExplorer({
+  data,
+  axis,
+  inspect,
+  showSuite,
+  showDomain,
+  cptMode = false,
+}: RunExplorerProps) {
+  const axisLabels = getAxisLabels(cptMode);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<'bpb' | 'x' | 'run'>('bpb');
   const [descending, setDescending] = useState(false);
@@ -62,7 +71,7 @@ export function RunExplorer({ data, axis, inspect, showSuite, showDomain }: RunE
               {(
                 [
                   ['run', 'Run'],
-                  ['x', AXIS_LABELS[axis]],
+                  ['x', axisLabels[axis]],
                   ['bpb', 'Best BPB'],
                 ] as const
               ).map(([key, label]) => (

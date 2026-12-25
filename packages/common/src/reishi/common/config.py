@@ -285,6 +285,20 @@ class RSIConfig(_StrictModel):
     enable_outcome_integrity_calibration: bool = True
     enable_surrogate_idea_ranking: bool = True
     strict_integrity_verdict_gate: bool = False
+    enable_post_run_skeptic_closure: bool = True
+    enable_feedback_idea_synthesis: bool = True
+    enable_memory_distillation: bool = True
+    enable_recursive_harness_evolution: bool = True
+    enable_incident_rule_mining: bool = True
+    enable_harness_rollback_watchdog: bool = True
+    enable_guardrail_distillation: bool = True
+    enable_prediction_calibration: bool = True
+    recursion_promotion_mode: Literal["auto_quorum", "stage_only"] = "auto_quorum"
+    max_harness_promotions_per_24h: int = Field(default=6, ge=1, le=50)
+    max_ranker_overfit_gap: float = Field(default=0.20, ge=0.0, le=1.0)
+    auto_recursion_interval_sec: float = Field(default=300.0, ge=5.0)
+    max_skeptic_backfill_per_cycle: int = Field(default=10, ge=1, le=100)
+    max_feedback_ideas_per_cycle: int = Field(default=6, ge=0, le=50)
 
 
 class NotificationsConfig(_StrictModel):

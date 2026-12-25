@@ -1,5 +1,5 @@
 export type FrontierXAxis = 'direct_flops' | 'all_in_flops' | 'wallclock';
-export type CptFrontierPolicy = 'accounted_only' | 'from_scratch_only' | 'all';
+export type CptFrontierPolicy = 'accounted_only' | 'from_scratch_only' | 'cpt_only' | 'all';
 export type CompareXAxis = 'step' | 'tokens' | 'direct_flops' | 'all_in_flops' | 'wallclock';
 
 export interface HealthResponse {
@@ -53,9 +53,20 @@ export interface FrontierInternalSeries {
   is_continued_pretrain?: boolean;
   upstream_flops_accounted?: boolean;
   parent_checkpoint_run_id?: string | null;
+  base_checkpoint_id?: string | null;
+  baseline_step0_bpb?: number | null;
   m_flop: number | null;
   m_wallclock: number | null;
   points: FrontierPoint[];
+}
+
+export interface BaseCheckpointItem {
+  checkpoint_id: string;
+  raw_ref?: string | null;
+  run_count: number;
+  active_or_queued_count: number;
+  eval_suites: string[];
+  best_bpb?: number | null;
 }
 
 export interface ExternalModelPoint {
@@ -88,6 +99,10 @@ export interface FrontierViewResponse {
   available_domains?: string[];
   x_axis: FrontierXAxis;
   cpt_policy?: CptFrontierPolicy | string;
+  base_checkpoint?: string | null;
+  available_base_checkpoints?: BaseCheckpointItem[];
+  cpt_run_count?: number;
+  from_scratch_run_count?: number;
   excluded_unaccounted_cpt_runs?: string[];
   bootstrap_mode: boolean;
   active_anchor: FrontierAnchor | null;
@@ -1802,4 +1817,195 @@ export interface LookaheadBudgetResponse {
   max_daily_api_cost_usd: number;
   reasons: string[];
   warnings: string[];
+}
+
+export interface CptLineageGainItem {
+  base_checkpoint_id: string;
+  eval_suite_id: string;
+  baseline_run_id: string;
+  winning_run_id: string;
+  stage_m_flop: number;
+  best_bpb: number;
+  baseline_best_bpb: number;
+  step0_bpb: number | null;
+  delta_from_step0_bpb: number | null;
+  winning_stage_flops_at_target: number | null;
+  baseline_stage_flops_at_target: number | null;
+  run_count: number;
+}
+
+export interface RecursionStageOutcomeItem {
+  stage: string;
+  status: 'ok' | 'skipped' | 'error';
+  count: number;
+  summary: string;
+  details: Record<string, unknown>;
+}
+
+export type RecursionPromotionMode = 'auto_quorum' | 'stage_only';
+
+export interface CheckBalanceResultItem {
+  check_id: string;
+  scope: string;
+  passed: boolean;
+  blocking: boolean;
+  summary: string;
+  metrics: Record<string, unknown>;
+}
+
+export interface PredictionCalibrationItem {
+  n_scored: number;
+  mae_m_flop: number | null;
+  mean_bias_m_flop: number | null;
+  bias_by_axis: Record<string, number>;
+}
+
+export interface IdeaSourceHitRateItem {
+  source: string;
+  total_decided: number;
+  confirmed: number;
+  refuted: number;
+  hit_rate: number;
+  priority_adjustment: number;
+}
+
+export interface OosRankerAuditItem {
+  k_folds: number;
+  n_samples: number;
+  incumbent_oos: number;
+  candidate_oos: number;
+  oos_delta: number;
+  oos_se: number;
+  oos_z: number;
+  in_sample_delta: number;
+  overfit_gap: number;
+  deterministic_verified: boolean;
+  id_invariance_max_diff: number;
+  shadow_rank_spearman: number | null;
+  shadow_top1_changed: boolean;
+}
+
+export interface RecursionCycleItem {
+  schema_version: string;
+  cycle_id: string;
+  started_at: string;
+  completed_at: string;
+  trigger: 'manual_api' | 'mcp' | 'daemon_tick' | 'scheduler' | 'cli';
+  dry_run: boolean;
+  promotion_mode?: RecursionPromotionMode;
+  input_snapshot_digest?: string;
+  harness_version_before: string;
+  harness_version_after: string;
+  auto_ingested_files: number;
+  runs_skeptic_audited: number;
+  cpt_gains_detected: CptLineageGainItem[];
+  ideas_outcome_closed?: number;
+  ideas_synthesized: number;
+  ideas_skipped_duplicate: number;
+  ideas_reranked: number;
+  memory_distilled: boolean;
+  memory_branch_id: string | null;
+  memory_promoted: boolean;
+  guardrails_distilled?: boolean;
+  guardrails_branch_id?: string | null;
+  guardrails_promoted?: boolean;
+  ranker_evolved: boolean;
+  ranker_branch_id: string | null;
+  ranker_promoted: boolean;
+  prediction_calibration?: PredictionCalibrationItem | null;
+  idea_source_hit_rates?: IdeaSourceHitRateItem[];
+  oos_ranker_audit?: OosRankerAuditItem | null;
+  checks_and_balances?: CheckBalanceResultItem[];
+  approval_requests_created?: string[];
+  integrity_calibrations: number;
+  custom_rules_mined: number;
+  harness_rolled_back: boolean;
+  rollback_target_version: string | null;
+  literature_items_ingested: number;
+  dynamic_literature_queries: string[];
+  stages: RecursionStageOutcomeItem[];
+  warnings: string[];
+  errors: string[];
+}
+
+export interface ActiveHarnessGuidanceItem {
+  version_id: string;
+  digest: string;
+  scope: string;
+  system_prompt_excerpt: string;
+  distilled_memory: string[];
+  guardrails: string[];
+  has_idea_ranker: boolean;
+}
+
+export interface RecursionCycleRequest {
+  dry_run?: boolean;
+  promotion_mode?: RecursionPromotionMode;
+  auto_ingest?: boolean;
+  close_runs?: boolean;
+  synthesize_ideas?: boolean;
+  distill_memory?: boolean;
+  distill_guardrails?: boolean;
+  evolve_ranker?: boolean;
+  calibrate_integrity?: boolean;
+  rerank_inbox?: boolean;
+  sync_literature?: boolean;
+  rollback_watchdog?: boolean;
+  max_skeptic_backfill?: number;
+  max_ideas_to_spawn?: number;
+  k_folds?: number;
+  max_overfit_gap?: number;
+}
+
+export interface RecursionSchedulerStatusItem {
+  running: boolean;
+  interval_sec: number;
+  cycles_completed: number;
+  last_started_at: string | null;
+  last_completed_at: string | null;
+  last_cycle_id: string | null;
+  last_error: string | null;
+  options: RecursionCycleRequest;
+}
+
+export interface RecursionGovernanceSummary {
+  default_promotion_mode?: RecursionPromotionMode;
+  promotions_last_24h?: number;
+  max_promotions_per_24h?: number;
+  max_ranker_overfit_gap?: number;
+  frozen_protocol_count?: number;
+  frozen_campaigns?: string[];
+}
+
+export interface RecursionStatusResponse {
+  as_of: string;
+  input_snapshot_digest?: string;
+  active_harness: ActiveHarnessGuidanceItem;
+  bottleneck: HarnessBottleneckDiagnosis;
+  scheduler: RecursionSchedulerStatusItem;
+  pending_signals: {
+    unaudited_completed_runs: number;
+    queued_ideas: number;
+    open_incidents: number;
+    decided_experiments: number;
+    ranker_training_samples: number;
+    cpt_lineage_pairs: number;
+    distilled_memory_bullets: number;
+    guardrail_bullets?: number;
+    harness_versions_count: number;
+    harness_branches_count: number;
+    integrity_feedback_count: number;
+    custom_integrity_rules: number;
+  };
+  governance?: RecursionGovernanceSummary;
+  prediction_calibration?: PredictionCalibrationItem | null;
+  idea_source_hit_rates?: IdeaSourceHitRateItem[];
+  cpt_lineage_gains: CptLineageGainItem[];
+  dynamic_literature_queries: string[];
+  recent_cycles: RecursionCycleItem[];
+}
+
+export interface RecursionSchedulerConfigureRequest extends Omit<RecursionCycleRequest, 'dry_run'> {
+  enabled?: boolean;
+  interval_sec?: number;
 }

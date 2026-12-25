@@ -209,6 +209,10 @@ export interface IsoLossCrosshairResult {
   bestInternalX: number | null;
   anchorX: number | null;
   effectiveMultiplierVsAnchor: number | null;
+  baselineRunId: string | null;
+  baselineRunLabel: string | null;
+  baselineRunX: number | null;
+  effectiveMultiplierVsBaseline: number | null;
   nearestExternal: {
     modelName: string;
     organization: string;
@@ -224,22 +228,32 @@ export function computeIsoLossCrosshair(
   anchor: FrontierAnchor | null,
   externalModels: ExternalModelPoint[],
   xAxis: FrontierXAxis,
+  opts?: { cptMode?: boolean; baselineRunId?: string | null },
 ): IsoLossCrosshairResult {
+  const cptMode = Boolean(opts?.cptMode);
+  const requestedBaselineId = opts?.baselineRunId ?? null;
   let bestInternalX: number | null = null;
   let bestInternalRunId: string | null = null;
   let bestInternalLabel: string | null = null;
+  let baselineRunX: number | null = null;
+  let baselineRunLabel: string | null = null;
 
   for (const series of internalSeries) {
-    const preferCum = Boolean(
-      series.is_continued_pretrain && series.upstream_flops_accounted !== false,
-    );
+    const preferCum = cptMode
+      ? xAxis === 'all_in_flops'
+      : Boolean(series.is_continued_pretrain && series.upstream_flops_accounted !== false);
     const crossX = interpolateCrossX(series.points, targetBpb, xAxis, preferCum);
+    const label = series.experiment_short_code
+      ? `${series.experiment_short_code} (${series.run_id})`
+      : series.run_id;
+    if (requestedBaselineId && series.run_id === requestedBaselineId && crossX !== null) {
+      baselineRunX = baselineRunX === null ? crossX : Math.min(baselineRunX, crossX);
+      baselineRunLabel = label;
+    }
     if (crossX !== null && (bestInternalX === null || crossX < bestInternalX)) {
       bestInternalX = crossX;
       bestInternalRunId = series.run_id;
-      bestInternalLabel = series.experiment_short_code
-        ? `${series.experiment_short_code} (${series.run_id})`
-        : series.run_id;
+      bestInternalLabel = label;
     }
   }
 
@@ -250,6 +264,10 @@ export function computeIsoLossCrosshair(
   const effectiveMultiplierVsAnchor =
     bestInternalX !== null && anchorX !== null && bestInternalX > 0
       ? anchorX / bestInternalX
+      : null;
+  const effectiveMultiplierVsBaseline =
+    bestInternalX !== null && baselineRunX !== null && bestInternalX > 0
+      ? baselineRunX / bestInternalX
       : null;
 
   let nearestExternal: IsoLossCrosshairResult['nearestExternal'] = null;
@@ -281,6 +299,10 @@ export function computeIsoLossCrosshair(
     bestInternalX,
     anchorX,
     effectiveMultiplierVsAnchor,
+    baselineRunId: requestedBaselineId,
+    baselineRunLabel,
+    baselineRunX,
+    effectiveMultiplierVsBaseline,
     nearestExternal,
   };
 }

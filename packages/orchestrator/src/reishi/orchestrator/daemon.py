@@ -56,6 +56,12 @@ from reishi.orchestrator.operator_eval import OperatorEvaluationEngine
 from reishi.orchestrator.pool_router import HeterogeneousPoolRouter
 from reishi.orchestrator.promotion import PromotionPipeline
 from reishi.orchestrator.protocol import RunSpec
+from reishi.orchestrator.recursion import (
+    RecursionCycleOptions,
+    RecursiveFeedbackEngine,
+    derive_dynamic_literature_queries,
+    score_ideas_with_active_harness,
+)
 from reishi.orchestrator.scoring import evaluate_scaling_decision
 from reishi.orchestrator.surrogate import ArchiveSurrogatePrior, compute_thread_saturation
 from reishi.orchestrator.sweep_runner import SweepCoordinator
@@ -63,6 +69,7 @@ from reishi.sdk.steering import FileSteeringChannel, SteerActionKind, SteerComma
 from reishi.storage.archive_repo import ArchiveRepository, FrontierSchedulePhase
 from reishi.storage.artifacts import ArtifactStore, create_artifact_store
 from reishi.storage.database import DatabaseManager, DatabaseRole
+from reishi.storage.harness_store import ZoneBHarnessStore
 from reishi.storage.integrity_logs import read_integrity_events
 from reishi.storage.models import (
     AgentReview,
@@ -127,6 +134,7 @@ class DaemonTickReport(BaseModel):
     watchdog_alerts: list[str] = Field(default_factory=list)
     dispatched_runs: list[str] = Field(default_factory=list)
     autopilot_cycle: dict[str, Any] | None = None
+    recursion_cycle: dict[str, Any] | None = None
     promoted_runs: list[str] = Field(default_factory=list)
     promotion_requests_created: list[str] = Field(default_factory=list)
     literature_items_ingested: int = Field(default=0, ge=0)
@@ -204,6 +212,7 @@ class ReishiDaemon:
         enable_meta_scoring: bool = True,
         enable_surrogate_ranking: bool = True,
         enable_outcome_calibration: bool = True,
+        enable_recursion: bool = False,
         protocol_campaign_id: str | None = None,
         allow_protocol_change: bool = False,
     ) -> None:
@@ -240,6 +249,7 @@ class ReishiDaemon:
         self._sweep_state_dir = (
             sweep_state_dir.expanduser().resolve() if sweep_state_dir is not None else None
         )
+        self._literature_queries_explicit = literature_queries is not None
         self._literature_queries: tuple[str, ...] = (
             tuple(literature_queries)
             if literature_queries is not None
@@ -253,9 +263,11 @@ class ReishiDaemon:
         self._enable_meta_scoring = enable_meta_scoring
         self._enable_surrogate_ranking = enable_surrogate_ranking
         self._enable_outcome_calibration = enable_outcome_calibration
+        self._enable_recursion = enable_recursion
         self._protocol_campaign_id = protocol_campaign_id
         self._allow_protocol_change = allow_protocol_change
         self._harness_service: HarnessEvolutionService | None = None
+        self._harness_store: ZoneBHarnessStore | None = None
         self._archive = ArchiveRepository(self._db)
         self._stop_event = threading.Event()
         self._pruned_run_ids: set[str] = set()
@@ -808,6 +820,15 @@ class ReishiDaemon:
                     )
                 dispatched_runs.append(run_id)
 
+    def _get_harness_store(self) -> ZoneBHarnessStore:
+        if self._harness_store is None:
+            self._harness_store = ZoneBHarnessStore(
+                self._cfg,
+                base_dir=self._effective_integrity_base_dir(),
+                artifact_store=self._artifact_store,
+            )
+        return self._harness_store
+
     def _run_autopilot_cycle(self) -> dict[str, Any]:
         self._telemetry_reader.refresh()
         orch = MultiAgentOrchestrator(
@@ -815,6 +836,7 @@ class ReishiDaemon:
             self._db,
             self._archive,
             router=self._router,
+            harness_store=self._get_harness_store(),
         )
         result = orch.run_autonomous_cycle(
             self._telemetry_reader,
@@ -1121,7 +1143,32 @@ class ReishiDaemon:
                     saturation_penalty = 10.0 * sat_score
 
                 pivot_bonus = 8.0 if (saturated_axes and axis in pivot_axes) else 0.0
-                raw_score = base_priority + surrogate_delta - saturation_penalty + pivot_bonus
+                harness_item = {
+                    "axis": axis,
+                    "predicted_gain": (
+                        math.log(pred_m_flop)
+                        if pred_m_flop is not None and math.isfinite(pred_m_flop) and pred_m_flop > 0.0
+                        else 0.0
+                    ),
+                    "novelty_score": 0.85 if str(report_dict.get("classification") or "novel") == "novel" else 0.55,
+                    "headroom_score": 0.7 if axis in pivot_axes else 0.5,
+                    "risk_penalty": max(
+                        0.0,
+                        min(1.0, (1.0 - (pred_stab if pred_stab is not None else 0.85)) + 0.3 * sat_score),
+                    ),
+                }
+                h_scores, h_ver_id = score_ideas_with_active_harness(
+                    self._get_harness_store(), [harness_item]
+                )
+                harness_ranker_score = h_scores[0] if h_scores else None
+                harness_bonus = (
+                    max(-8.0, min(8.0, 8.0 * harness_ranker_score))
+                    if harness_ranker_score is not None and h_ver_id != "h0"
+                    else 0.0
+                )
+                raw_score = (
+                    base_priority + surrogate_delta + harness_bonus - saturation_penalty + pivot_bonus
+                )
                 upper_bound = max(100.0, base_priority)
                 bounded_score = (
                     max(1.0, min(upper_bound, raw_score))
@@ -1133,6 +1180,10 @@ class ReishiDaemon:
                 ranking_meta: dict[str, Any] = {
                     "score": round(bounded_score, 3),
                     "surrogate_delta": round(surrogate_delta, 3),
+                    "harness_version_id": h_ver_id,
+                    "harness_ranker_score": (
+                        round(harness_ranker_score, 4) if harness_ranker_score is not None else None
+                    ),
                     "saturation_penalty": round(saturation_penalty, 3),
                     "pivot_bonus": round(pivot_bonus, 3),
                     "is_saturated": is_saturated,
@@ -1643,13 +1694,18 @@ class ReishiDaemon:
         _ = ref_now
         if not self._cfg.rsi.enable_external_literature_feed:
             return 0
-        if not self._literature_queries:
+        queries = (
+            self._literature_queries
+            if self._literature_queries_explicit
+            else tuple(derive_dynamic_literature_queries(self._db, self._telemetry_reader))
+        )
+        if not queries:
             return 0
 
         def _fetch_and_ingest(ingester: ExternalLiteratureIngester) -> int:
             items: list[LiteratureItem] = []
             seen_urls: set[str] = set()
-            for query in self._literature_queries:
+            for query in queries:
                 for item in ingester.fetch_arxiv_feed(query):
                     if item.external_url not in seen_urls:
                         seen_urls.add(item.external_url)
@@ -1686,6 +1742,7 @@ class ReishiDaemon:
         alerts: list[str] = []
         dispatched_runs: list[str] = []
         autopilot_cycle: dict[str, Any] | None = None
+        recursion_cycle: dict[str, Any] | None = None
         promoted_runs: list[str] = []
         promotion_requests_created: list[str] = []
         literature_items_ingested = 0
@@ -1852,6 +1909,30 @@ class ReishiDaemon:
             except Exception as exc:
                 errors.append(f"outcome_calibration: {exc}")
 
+        if self._enable_recursion:
+            try:
+                rec_engine = RecursiveFeedbackEngine(
+                    self._cfg,
+                    self._db,
+                    telemetry_reader=self._telemetry_reader,
+                    base_dir=self._effective_integrity_base_dir(),
+                    artifact_store=self._artifact_store,
+                    harness_store=self._get_harness_store(),
+                    integrity_auditor=self._integrity_auditor,
+                    router=self._router,
+                )
+                rec_out = rec_engine.run_cycle(
+                    RecursionCycleOptions(
+                        trigger="daemon_tick",
+                        auto_ingest=False,
+                        rerank_inbox=False,
+                        sync_literature=False,
+                    )
+                )
+                recursion_cycle = rec_out.model_dump(mode="json")
+            except Exception as exc:
+                errors.append(f"recursion_cycle: {exc}")
+
         try:
             budget_status = self._check_budget(ref_now, alerts)
         except Exception as exc:
@@ -1869,6 +1950,7 @@ class ReishiDaemon:
             watchdog_alerts=alerts,
             dispatched_runs=dispatched_runs,
             autopilot_cycle=autopilot_cycle,
+            recursion_cycle=recursion_cycle,
             promoted_runs=promoted_runs,
             promotion_requests_created=promotion_requests_created,
             literature_items_ingested=literature_items_ingested,

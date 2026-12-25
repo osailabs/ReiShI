@@ -492,6 +492,53 @@ describe('Frontend SWR API Cache, Deduplication & Tab Restoration', () => {
       if (url.startsWith('/api/idea-inbox')) {
         return jsonResponse({ items: [] });
       }
+      if (url.startsWith('/api/recursion/status')) {
+        return jsonResponse({
+          as_of: '2026-12-24T18:00:00Z',
+          active_harness: {
+            version_id: 'k1',
+            digest: 'abc1234567890',
+            scope: 'planning',
+            system_prompt_excerpt: '',
+            distilled_memory: [],
+            guardrails: [],
+            has_idea_ranker: true,
+          },
+          bottleneck: {
+            recommended_scope: 'planning',
+            binding_signal: 'exploration_and_planning',
+            summary: 'ok',
+            metrics: {},
+            suggested_evidence_refs: [],
+          },
+          scheduler: {
+            running: false,
+            interval_sec: 300,
+            cycles_completed: 0,
+            last_started_at: null,
+            last_completed_at: null,
+            last_cycle_id: null,
+            last_error: null,
+            options: {},
+          },
+          pending_signals: {
+            unaudited_completed_runs: 0,
+            queued_ideas: 0,
+            open_incidents: 0,
+            decided_experiments: 1,
+            ranker_training_samples: 1,
+            cpt_lineage_pairs: 0,
+            distilled_memory_bullets: 0,
+            harness_versions_count: 1,
+            harness_branches_count: 0,
+            integrity_feedback_count: 0,
+            custom_integrity_rules: 0,
+          },
+          cpt_lineage_gains: [],
+          dynamic_literature_queries: [],
+          recent_cycles: [],
+        });
+      }
       return jsonResponse({ detail: `Unexpected: ${method} ${url}` }, 404);
     });
 

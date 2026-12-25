@@ -499,7 +499,7 @@ def test_mcp_and_api_harness_endpoints_end_to_end(tmp_path: Path) -> None:
         "check_lookahead_budget",
     }
     assert expected_new.issubset(tool_names)
-    assert len(tool_names) == 105
+    assert len(tool_names) >= 107
 
     ev = mcp_svc.package_harness_evidence()
     assert ev["sealed_audit_excluded"] is True

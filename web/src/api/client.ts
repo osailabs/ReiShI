@@ -88,6 +88,11 @@ import type {
   PaperListResponse,
   PaperRecommendationBatchResponse,
   PaperRecommendationListResponse,
+  RecursionCycleItem,
+  RecursionCycleRequest,
+  RecursionSchedulerConfigureRequest,
+  RecursionSchedulerStatusItem,
+  RecursionStatusResponse,
   PaperRecommendationRecord,
   PaperRecommendRequest,
   PaperSynthesizeRequest,
@@ -303,6 +308,7 @@ export const reishiApi = {
       domain?: string;
       xAxis?: FrontierXAxis;
       cptPolicy?: CptFrontierPolicy;
+      baseCheckpoint?: string;
     } = {},
   ) =>
     requestJson<FrontierViewResponse>(
@@ -314,6 +320,7 @@ export const reishiApi = {
           params.cptPolicy && params.cptPolicy !== 'accounted_only'
             ? params.cptPolicy
             : undefined,
+        base_checkpoint: params.baseCheckpoint || undefined,
       })}`,
     ),
 
@@ -952,6 +959,27 @@ export const reishiApi = {
     requested_arms?: number;
   }) =>
     requestJson<LookaheadBudgetResponse>('/api/harness/budget/lookahead', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Closed-Loop Recursion & Feedback Engine
+  getRecursionStatus: (params: { cycleLimit?: number; fresh?: boolean } = {}) =>
+    requestJson<RecursionStatusResponse>(
+      `/api/recursion/status${buildQuery({ cycle_limit: params.cycleLimit })}`,
+      {},
+      undefined,
+      { bypassCache: params.fresh },
+    ),
+
+  runRecursionCycle: (body: RecursionCycleRequest = {}) =>
+    requestJson<RecursionCycleItem>('/api/recursion/run-cycle', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  configureRecursionScheduler: (body: RecursionSchedulerConfigureRequest) =>
+    requestJson<RecursionSchedulerStatusItem>('/api/recursion/scheduler', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

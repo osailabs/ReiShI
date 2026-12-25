@@ -14,7 +14,11 @@ import {
 } from 'lucide-react';
 import { ACTIVE_TAB_STORAGE_KEY, syncFetchIdentity } from './api/cache';
 import { reishiApi } from './api/client';
-import type { HealthResponse, IntegrityReportResponse } from './api/types';
+import type {
+  HealthResponse,
+  IntegrityReportResponse,
+  RecursionStatusResponse,
+} from './api/types';
 import { ApprovalsDrawer } from './components/ApprovalsDrawer';
 import { AutoIngestModal } from './components/AutoIngestModal';
 import { DatasetExportModal } from './components/DatasetExportModal';
@@ -105,6 +109,9 @@ export function App() {
   const [integritySummary, setIntegritySummary] = useState<IntegrityReportResponse | null>(() =>
     reishiApi.peekCache<IntegrityReportResponse>('/api/integrity/report'),
   );
+  const [recursionStatus, setRecursionStatus] = useState<RecursionStatusResponse | null>(() =>
+    reishiApi.peekCache<RecursionStatusResponse>('/api/recursion/status?cycle_limit=5'),
+  );
   const [refreshToken, setRefreshToken] = useState(0);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const [autoIngestOpen, setAutoIngestOpen] = useState(false);
@@ -135,6 +142,11 @@ export function App() {
     setIntegritySummary(res);
   }, []);
 
+  const fetchRecursionSummary = useCallback(async (fresh = false) => {
+    const res = await reishiApi.getRecursionStatus({ cycleLimit: 5, fresh }).catch(() => null);
+    setRecursionStatus(res);
+  }, []);
+
   const fetchHealth = useCallback(async (opts?: { fresh?: boolean }) => {
     if (!opts?.fresh && reishiApi.peekCache<HealthResponse>('/api/health') === null) {
       setHealthLoading(true);
@@ -155,21 +167,24 @@ export function App() {
   useEffect(() => {
     void fetchHealth();
     void fetchIntegritySummary();
-  }, [fetchHealth, fetchIntegritySummary]);
+    void fetchRecursionSummary();
+  }, [fetchHealth, fetchIntegritySummary, fetchRecursionSummary]);
 
   const handleGlobalRefresh = useCallback(() => {
     reishiApi.clearCache();
     void reishiApi.forceRefreshTelemetry().catch(() => null);
     void fetchHealth();
     void fetchIntegritySummary();
+    void fetchRecursionSummary(true);
     setRefreshToken((prev) => prev + 1);
-  }, [fetchHealth, fetchIntegritySummary]);
+  }, [fetchHealth, fetchIntegritySummary, fetchRecursionSummary]);
 
   const handleApprovalDecisionComplete = useCallback(() => {
     void fetchHealth({ fresh: true });
     void fetchIntegritySummary();
+    void fetchRecursionSummary(true);
     setRefreshToken((prev) => prev + 1);
-  }, [fetchHealth, fetchIntegritySummary]);
+  }, [fetchHealth, fetchIntegritySummary, fetchRecursionSummary]);
 
   return (
     <div className="min-h-screen text-slate-100">
@@ -186,6 +201,19 @@ export function App() {
           setActiveTab('integrity');
         }}
         onOpenApprovals={() => setApprovalsOpen(true)}
+        recursionSummary={
+          recursionStatus
+            ? {
+                harnessVersion: recursionStatus.active_harness.version_id,
+                schedulerRunning: recursionStatus.scheduler.running,
+                cyclesCompleted: recursionStatus.scheduler.cycles_completed,
+              }
+            : null
+        }
+        onOpenRecursion={() => {
+          setShowAllTabs(false);
+          setActiveTab('harness');
+        }}
       />
 
       <nav

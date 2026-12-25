@@ -23,6 +23,7 @@ import type {
 } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { RecursionControlPanel } from '../components/RecursionControlPanel';
 import { Badge } from '../components/StatusBadges';
 
 interface HarnessViewProps {
@@ -337,6 +338,14 @@ export function HarnessView({ refreshToken }: HarnessViewProps) {
           </button>
         </div>
       )}
+
+      {/* Closed-Loop Recursion & Feedback Engine Control Center */}
+      <RecursionControlPanel
+        refreshToken={refreshToken}
+        onCycleComplete={() => {
+          void loadState(true);
+        }}
+      />
 
       {/* Top KPI Strip */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

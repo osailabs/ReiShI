@@ -66,6 +66,14 @@
   color: var(--gold);
   border-style: dashed;
 }
+.legend-cpt-stage {
+  color: var(--gold);
+  border-style: dashed;
+}
+.plot-legend i.legend-cpt-stage::after {
+  background: var(--panel);
+  border: 1.5px solid currentColor;
+}
 .loss-slider {
   display: block;
   width: 100%;
@@ -110,17 +118,11 @@
   .frontier-plot .segmented button {
     @apply px-1.5 text-[12px];
   }
-  .frontier-plot > div:first-child > div {
+  .frontier-plot > div:first-child > div:last-child {
     @apply w-full justify-end;
   }
-  .frontier-plot > div:first-child {
-    @apply relative;
-  }
-  .frontier-plot > div:first-child h2 {
-    @apply absolute left-0 top-1.5;
-  }
-  .frontier-plot > div:first-child .segmented {
-    order: 1;
+  .frontier-plot > div:first-child > div:first-child {
+    @apply w-full justify-between;
   }
   .frontier-plot .popover-panel {
     right: -38px;

@@ -20,7 +20,7 @@ import {
   primeTooltipBase,
   tooltipText,
 } from '../../utils/primeChartTheme';
-import { AXIS_LABELS, type FrontierData, type LossScale, type lossBounds } from './data';
+import { getAxisLabels, type FrontierData, type LossScale, type lossBounds } from './data';
 
 interface PlotOptions {
   data: FrontierData;
@@ -32,6 +32,7 @@ interface PlotOptions {
   relative: boolean;
   sliders: boolean;
   labels: boolean;
+  cptMode?: boolean;
 }
 
 interface Observation {
@@ -39,18 +40,46 @@ interface Observation {
   rawX: number;
   title: string;
   subtitle?: string;
+  originNote?: string;
+  baseCheckpoint?: string | null;
+  parentCheckpoint?: string | null;
+  stageFlops?: number;
+  cumulativeFlops?: number;
   step?: number;
   tokens?: number;
   relativeFlops?: number | null;
 }
 
-function observationTooltip(p: Observation, axis: FrontierXAxis, relative: boolean) {
+function observationTooltip(
+  p: Observation,
+  axis: FrontierXAxis,
+  relative: boolean,
+  cptMode: boolean,
+) {
+  const axisLabels = getAxisLabels(cptMode);
   const ratio = relative ? ` (${formatRelativeRatio(p.value[0])})` : '';
+  const showDualFlops =
+    axis !== 'wallclock' &&
+    p.stageFlops != null &&
+    p.cumulativeFlops != null &&
+    p.cumulativeFlops > p.stageFlops * 1.05;
   return [
     `<strong>${tooltipText(p.title)}</strong>`,
     p.subtitle && `<span style="color:${palette.textMuted}">${tooltipText(p.subtitle)}</span>`,
+    p.originNote && `<span style="color:${palette.threshold}">${tooltipText(p.originNote)}</span>`,
+    p.baseCheckpoint &&
+      `<span style="color:#c4b5fd">Base ckpt · ${tooltipText(p.baseCheckpoint)}</span>`,
+    p.parentCheckpoint &&
+      p.parentCheckpoint !== p.baseCheckpoint &&
+      `<span style="color:${palette.textMuted}">Parent run · ${tooltipText(p.parentCheckpoint)}</span>`,
     `Loss <b style="color:${palette.heroBright}">${formatBpb(p.value[1])} BPB</b>`,
-    `${AXIS_LABELS[axis]} · ${formatXValue(p.rawX, axis)}${ratio}`,
+    `${axisLabels[axis]} · ${formatXValue(p.rawX, axis)}${ratio}`,
+    showDualFlops &&
+      axis === 'direct_flops' &&
+      `Cumulative FLOPs · ${formatXValue(p.cumulativeFlops, 'all_in_flops')}`,
+    showDualFlops &&
+      axis === 'all_in_flops' &&
+      `Stage FLOPs · ${formatXValue(p.stageFlops, 'direct_flops')}`,
     p.step != null && `Step ${p.step.toLocaleString()}`,
     p.tokens != null && `Tokens ${formatSci(p.tokens)}`,
     p.relativeFlops != null && `Relative FLOPs · ${formatMultiplier(p.relativeFlops)}`,
@@ -69,7 +98,9 @@ export function buildFrontierChart({
   relative,
   sliders,
   labels,
+  cptMode = false,
 }: PlotOptions): EChartsCoreOption {
+  const axisLabels = getAxisLabels(cptMode);
   const { runs, leader, external } = data;
   const divisor = relative && leader ? leader.best.x : 1;
   const xs = [
@@ -95,18 +126,40 @@ export function buildFrontierChart({
   for (const run of runs) {
     const leading = leader === run;
     const pareto = run.is_pareto_frontier;
-    const color = leading ? palette.hero : pareto ? palette.emerald : palette.candidate;
+    const unaccountedCpt = Boolean(
+      run.is_continued_pretrain && run.upstream_flops_accounted === false,
+    );
+    const color = leading
+      ? palette.hero
+      : cptMode
+        ? unaccountedCpt
+          ? palette.threshold
+          : palette.emerald
+        : pareto
+          ? palette.emerald
+          : palette.candidate;
+    const solidSeries = leading || pareto || (cptMode && !unaccountedCpt);
     const title = [run.experiment_short_code, run.run_id].filter(Boolean).join(' · ');
     const subtitle = [run.eval_suite_id, run.domain].filter(Boolean).join(' · ');
+    const originNote = run.is_continued_pretrain
+      ? unaccountedCpt
+        ? 'Continued pretrain · stage-only FLOPs (upstream unaccounted)'
+        : 'Continued pretrain · cumulative FLOPs accounted'
+      : undefined;
     const points = run.points.map((p) => ({
       value: [p.x / divisor, p.bpb],
       rawX: p.x,
       seriesKey: run.key,
       title,
       subtitle,
+      originNote,
+      baseCheckpoint: run.base_checkpoint_id,
+      parentCheckpoint: run.parent_checkpoint_run_id,
+      stageFlops: p.direct_flops,
+      cumulativeFlops: p.all_in_flops,
       step: p.step,
       tokens: p.tokens_seen,
-      ...(p === run.best && labels && !leading && pareto
+      ...(p === run.best && labels && !leading && (pareto || cptMode)
         ? { label: { ...annotation, formatter: () => run.run_id } }
         : {}),
     }));
@@ -116,16 +169,16 @@ export function buildFrontierChart({
       data: points,
       symbol: 'circle',
       showSymbol: true,
-      symbolSize: points.length > 50 ? 4 : leading ? 9 : pareto ? 8 : 6.5,
+      symbolSize: points.length > 50 ? 4 : leading ? 9 : solidSeries ? 8 : 6.5,
       labelLayout: { hideOverlap: true },
       lineStyle: {
         color,
-        width: leading ? 3 : pareto ? 2.3 : 1.5,
-        type: leading || pareto ? 'solid' : [5, 4],
-        opacity: leading || pareto ? 1 : 0.75,
+        width: leading ? 3 : solidSeries ? 2.3 : 1.7,
+        type: solidSeries ? 'solid' : [5, 4],
+        opacity: solidSeries ? 1 : 0.85,
       },
       itemStyle: {
-        color: leading || pareto ? color : palette.stageBg,
+        color: solidSeries ? color : palette.stageBg,
         borderColor: leading ? palette.heroBright : color,
         borderWidth: 1.5,
       },
@@ -133,7 +186,7 @@ export function buildFrontierChart({
       ...(leading && points.length > 1
         ? { areaStyle: { color: chartAreaFill(), origin: 'start' } }
         : {}),
-      z: leading ? 9 : pareto ? 6 : 3,
+      z: leading ? 9 : solidSeries ? 6 : 4,
     });
   }
 
@@ -189,6 +242,28 @@ export function buildFrontierChart({
       yAxis: target,
       lineStyle: { color: palette.hero, width: 1.2, type: [4, 4], opacity: 0.78 },
     });
+    if (
+      cptMode &&
+      data.step0BaselineBpb != null &&
+      data.step0BaselineBpb >= bounds.min &&
+      data.step0BaselineBpb <= bounds.max
+    ) {
+      guides.push({
+        yAxis: data.step0BaselineBpb,
+        lineStyle: { color: '#c4b5fd', width: 1.3, type: [6, 4], opacity: 0.85 },
+        label: {
+          show: true,
+          position: 'insideEndTop',
+          formatter: `Base ckpt (step 0) · ${formatBpb(data.step0BaselineBpb)}`,
+          color: '#ddd6fe',
+          fontFamily: PRIME_MONO_FONT,
+          fontSize: 10.5,
+          backgroundColor: 'rgba(13, 16, 23, 0.85)',
+          padding: [2, 5],
+          borderRadius: 4,
+        },
+      });
+    }
     if (leader) {
       const x = leader.best.x / divisor;
       guides.push([
@@ -228,14 +303,14 @@ export function buildFrontierChart({
     margin: 12,
     hideOverlap: true,
   };
-  const xName = `${relative ? 'Relative compute (×)' : AXIS_LABELS[axis]}  ·  log scale`;
+  const xName = `${relative ? 'Relative compute (×)' : axisLabels[axis]}  ·  log scale`;
   return {
     backgroundColor: palette.stageBg,
     grid: { top: 22, left: 52, right: sliders ? 38 : 22, bottom: sliders ? 86 : 65 },
     tooltip: {
       ...primeTooltipBase('item'),
       formatter: ({ data: point }: { data: Observation }) =>
-        observationTooltip(point, axis, relative),
+        observationTooltip(point, axis, relative, cptMode),
     },
     dataZoom: [
       { type: 'inside', xAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: 'ctrl' },

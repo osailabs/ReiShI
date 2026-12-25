@@ -262,6 +262,8 @@ def create_mcp_server(
         x_axis: FrontierXAxis = "direct_flops",
         eval_suite_id: str | None = None,
         include_external_models: bool = True,
+        cpt_policy: Literal["accounted_only", "from_scratch_only", "cpt_only", "all"] = "accounted_only",
+        base_checkpoint: str | None = None,
     ) -> list[types.ImageContent | types.TextContent]:
         chart = svc.render_frontier_chart(
             view=view,
@@ -269,6 +271,8 @@ def create_mcp_server(
             x_axis=x_axis,
             eval_suite_id=eval_suite_id,
             include_external_models=include_external_models,
+            cpt_policy=cpt_policy,
+            base_checkpoint=base_checkpoint,
         )
         meta = {
             "view": chart.view,
@@ -2353,6 +2357,69 @@ def create_mcp_server(
                 estimated_api_cost_usd=estimated_api_cost_usd,
                 daily_api_cost_used_usd=daily_api_cost_used_usd,
                 requested_arms=requested_arms,
+            )
+        )
+
+    @server.tool(
+        description=(
+            "Inspect live closed-loop RSI recursion status: active Zone-B harness guidance, "
+            "CPT checkpoint compute-multiplier gains, pending feedback signals, adaptive arXiv queries, "
+            "and recent recursion cycle history."
+        )
+    )
+    def get_recursion_status(
+        cycle_limit: int = 15,
+    ) -> list[types.TextContent]:
+        return _text_block(svc.get_recursion_status(cycle_limit=cycle_limit))
+
+    @server.tool(
+        description=(
+            "Execute a deterministic, quorum-guarded closed-loop RSI recursion cycle: auto-ingest, "
+            "Skeptic audit backfill & CPT gain detection, idea outcome closure & source hit-rate calibration, "
+            "prior-art-gated feedback idea synthesis, Zone-B memory.md & guardrails.md distillation, "
+            "K-fold out-of-sample scripts/idea_ranker.py evolution with 6-point Checks & Balances quorum "
+            "(or stage_only human review), bidirectional integrity calibration + incident rule mining, "
+            "surrogate + calibrated Zone-B inbox re-ranking, and post-promotion rollback watchdog."
+        )
+    )
+    def run_recursion_cycle(
+        idempotency_key: str,
+        dry_run: bool = False,
+        promotion_mode: Literal["auto_quorum", "stage_only"] | None = None,
+        auto_ingest: bool = True,
+        close_runs: bool = True,
+        synthesize_ideas: bool = True,
+        distill_memory: bool = True,
+        distill_guardrails: bool = True,
+        evolve_ranker: bool = True,
+        calibrate_integrity: bool = True,
+        rerank_inbox: bool = True,
+        sync_literature: bool = False,
+        rollback_watchdog: bool = True,
+        max_skeptic_backfill: int | None = None,
+        max_ideas_to_spawn: int | None = None,
+        k_folds: int = 5,
+        max_overfit_gap: float | None = None,
+    ) -> list[types.TextContent]:
+        return _text_block(
+            svc.run_recursion_cycle(
+                idempotency_key=idempotency_key,
+                dry_run=dry_run,
+                promotion_mode=promotion_mode,
+                auto_ingest=auto_ingest,
+                close_runs=close_runs,
+                synthesize_ideas=synthesize_ideas,
+                distill_memory=distill_memory,
+                distill_guardrails=distill_guardrails,
+                evolve_ranker=evolve_ranker,
+                calibrate_integrity=calibrate_integrity,
+                rerank_inbox=rerank_inbox,
+                sync_literature=sync_literature,
+                rollback_watchdog=rollback_watchdog,
+                max_skeptic_backfill=max_skeptic_backfill,
+                max_ideas_to_spawn=max_ideas_to_spawn,
+                k_folds=k_folds,
+                max_overfit_gap=max_overfit_gap,
             )
         )
 

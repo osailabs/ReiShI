@@ -61,6 +61,7 @@ from reishi.storage.models import (
     WatchdogAlert,
     WeightIntervention,
 )
+from reishi.storage.recursion_store import RecursionCycleRecord, RecursionCycleStore
 from reishi.storage.run_evidence import RUN_TABLES, load_run_evidence, run_filter
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
 from reishi.storage.verification import manifest_digest, recorded_checks, run_provenance
@@ -144,6 +145,7 @@ class DatasetExportSummary(_StrictModel):
     paper_recommendations_count: int = 0
     harness_branches_count: int = 0
     harness_credit_outcomes_count: int = 0
+    recursion_cycles_count: int = 0
     raw_telemetry_rows: int = 0
     counts_by_record_type: dict[str, int] = Field(default_factory=dict)
     counts_by_polarity: dict[str, int] = Field(default_factory=dict)
@@ -1829,6 +1831,68 @@ class RsiDatasetExporter:
             elif hb_pol == "negative":
                 neg_harness_branches.append((hb, hb_resp, hb_str))
 
+        # 12e. Closed-Loop Recursion Cycles (automated closure, distillation, evolution & re-ranking)
+        recursion_cycles: list[RecursionCycleRecord] = []
+        if self._cfg is not None:
+            try:
+                r_store = RecursionCycleStore(
+                    self._cfg,
+                    base_dir=self._base_dir,
+                    artifact_store=self._artifact_store,
+                )
+                if r_store.log_path.exists():
+                    recursion_cycles = r_store.list_recent(limit=500)
+            except Exception:
+                recursion_cycles = []
+        for rc in recursion_cycles:
+            if rc.dry_run:
+                continue
+            had_evolution = rc.memory_promoted or rc.ranker_promoted
+            rc_pol: SignalPolarity = (
+                "negative"
+                if (rc.harness_rolled_back or len(rc.errors) > 0)
+                else ("positive" if (had_evolution or rc.ideas_synthesized > 0 or rc.runs_skeptic_audited > 0) else "neutral")
+            )
+            rc_str = (
+                -0.65
+                if rc.harness_rolled_back
+                else (-0.40 if rc.errors else (0.75 if had_evolution else (0.35 if rc_pol == "positive" else 0.0)))
+            )
+            _maybe_add(
+                SignalRecord(
+                    record_id=_stable_record_id("recursion_cycle", rc.cycle_id),
+                    record_type="recursion_cycle",
+                    signal_polarity=rc_pol,
+                    signal_strength=rc_str,
+                    prompt=(
+                        f"Execute closed-loop RSI recursion cycle ({rc.trigger}) from harness "
+                        f"version {rc.harness_version_before} across archive outcomes, CPT gains, "
+                        "integrity calibration, memory distillation, and ranker evolution."
+                    ),
+                    response=(
+                        f"Cycle {rc.cycle_id}: harness {rc.harness_version_before} -> {rc.harness_version_after} | "
+                        f"audited={rc.runs_skeptic_audited}, cpt_gains={len(rc.cpt_gains_detected)}, "
+                        f"ideas_spawned={rc.ideas_synthesized}, reranked={rc.ideas_reranked}, "
+                        f"memory_promoted={rc.memory_promoted}, ranker_promoted={rc.ranker_promoted}, "
+                        f"integrity_cal={rc.integrity_calibrations}, rules_mined={rc.custom_rules_mined}, "
+                        f"rolled_back={rc.harness_rolled_back}, errors={len(rc.errors)}."
+                    ),
+                    labels={
+                        "cycle_id": rc.cycle_id,
+                        "trigger": rc.trigger,
+                        "harness_version_before": rc.harness_version_before,
+                        "harness_version_after": rc.harness_version_after,
+                        "memory_promoted": rc.memory_promoted,
+                        "ranker_promoted": rc.ranker_promoted,
+                        "harness_rolled_back": rc.harness_rolled_back,
+                        "ideas_synthesized": rc.ideas_synthesized,
+                        "runs_skeptic_audited": rc.runs_skeptic_audited,
+                    },
+                    raw=rc.model_dump(mode="json"),
+                    provenance=_prov("recursion_store.cycles", rc.cycle_id, rc.completed_at),
+                )
+            )
+
         # Raw Parquet telemetry rows (for raw_telemetry.jsonl / offline training & analytics)
         for tbl in _raw_tables(opts):
             if tbl == "loss_anomalies":
@@ -2203,6 +2267,7 @@ class RsiDatasetExporter:
             paper_recommendations_count=len(paper_recs),
             harness_branches_count=len(harness_branches),
             harness_credit_outcomes_count=harness_credit_count,
+            recursion_cycles_count=len(recursion_cycles),
             raw_telemetry_rows=len(raw_records),
             counts_by_record_type=dict(sorted(type_counts.items())),
             counts_by_polarity={

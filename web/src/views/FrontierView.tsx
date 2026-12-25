@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Crosshair,
   Filter,
+  GitBranch,
   Layers,
   Maximize2,
   Minimize2,
@@ -25,7 +26,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { Popover } from '../components/Popover';
 import { Badge } from '../components/StatusBadges';
 import { buildFrontierChart } from './frontier/chart';
-import { AXIS_LABELS, lossBounds, prepareFrontier, type LossScale } from './frontier/data';
+import { getAxisLabels, lossBounds, prepareFrontier, type LossScale } from './frontier/data';
 import { ExperimentInspector } from './frontier/ExperimentInspector';
 import { LossComparison } from './frontier/LossComparison';
 import { Promotions } from './frontier/Promotions';
@@ -58,6 +59,7 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
   const [expanded, setExpanded] = useState(false);
   const [paretoOnly, setParetoOnly] = useState(false);
   const [cptPolicy, setCptPolicy] = useState<CptFrontierPolicy>('accounted_only');
+  const [baseCheckpoint, setBaseCheckpoint] = useState('');
   const [filter, setFilter] = useState('');
   const [inspectMode, setInspectMode] = useState(false);
   const [inspected, setInspected] = useState<FrontierInternalSeries | null>(null);
@@ -69,6 +71,7 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
     if (domain) params.set('domain', domain);
     params.set('x_axis', axis);
     if (cptPolicy !== 'accounted_only') params.set('cpt_policy', cptPolicy);
+    if (baseCheckpoint) params.set('base_checkpoint', baseCheckpoint);
     const cached = reishiApi.peekCache<FrontierViewResponse>(`/api/views/frontier?${params}`);
     if (cached) setData(cached);
     setLoading(!cached);
@@ -79,6 +82,7 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
         domain: domain || undefined,
         xAxis: axis,
         cptPolicy,
+        baseCheckpoint: baseCheckpoint || undefined,
       })
       .then((result) => {
         if (current) setData(result);
@@ -92,7 +96,11 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
     return () => {
       current = false;
     };
-  }, [suite, domain, axis, cptPolicy, refreshToken, retry]);
+  }, [suite, domain, axis, cptPolicy, baseCheckpoint, refreshToken, retry]);
+
+  const isCptMode = cptPolicy === 'cpt_only' || Boolean(baseCheckpoint);
+  const effectiveCptPolicy: CptFrontierPolicy = baseCheckpoint ? 'cpt_only' : cptPolicy;
+  const axisLabels = getAxisLabels(isCptMode);
 
   const axes = useMemo(
     () =>
@@ -102,8 +110,8 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
     [data],
   );
   const prepared = useMemo(
-    () => (data ? prepareFrontier(data, axis, paretoOnly, filter) : null),
-    [data, axis, paretoOnly, filter],
+    () => (data ? prepareFrontier(data, axis, paretoOnly, filter, effectiveCptPolicy) : null),
+    [data, axis, paretoOnly, filter, effectiveCptPolicy],
   );
   const bounds = useMemo(
     () =>
@@ -120,7 +128,7 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
     loss <= Math.min(bounds.max, prepared.losses[prepared.losses.length - 1])
       ? loss
       : prepared?.target;
-  const anchor = data?.x_axis === axis ? data.active_anchor : null;
+  const anchor = !isCptMode && data?.x_axis === axis ? data.active_anchor : null;
   const canUseRelative = axis !== 'wallclock' && !!prepared?.leader;
   const chart = useMemo(
     () =>
@@ -135,9 +143,22 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
             relative: relative && canUseRelative,
             sliders,
             labels,
+            cptMode: isCptMode,
           })
         : null,
-    [prepared, bounds, axis, scale, anchor, target, relative, canUseRelative, sliders, labels],
+    [
+      prepared,
+      bounds,
+      axis,
+      scale,
+      anchor,
+      target,
+      relative,
+      canUseRelative,
+      sliders,
+      labels,
+      isCptMode,
+    ],
   );
 
   function chooseSuite(next: string) {
@@ -151,6 +172,7 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
     setSuiteInput('');
     chooseSuite('');
     setParetoOnly(false);
+    setBaseCheckpoint('');
     setCptPolicy('accounted_only');
     setAxis('direct_flops');
   }
@@ -162,20 +184,96 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
     setLoss(Math.max(losses[0], Math.min(value, losses[losses.length - 1])));
   }
 
+  function switchCptPolicy(next: CptFrontierPolicy) {
+    setCptPolicy(next);
+    if (next === 'cpt_only') {
+      setParetoOnly(false);
+    } else if (baseCheckpoint) {
+      setBaseCheckpoint('');
+      setSuite('');
+      setDomain('');
+    }
+    setLoss(null);
+  }
+
+  function selectBaseCheckpoint(next: string) {
+    setBaseCheckpoint(next);
+    setSuite('');
+    setDomain('');
+    setFilter('');
+    setLoss(null);
+    if (next) {
+      setCptPolicy('cpt_only');
+      setParetoOnly(false);
+    }
+  }
+
+  const availableCheckpoints = data?.available_base_checkpoints ?? [];
+  const activeCheckpointMeta = baseCheckpoint
+    ? availableCheckpoints.find((c) => c.checkpoint_id === baseCheckpoint) ?? null
+    : null;
   const showDomain = (data?.available_domains?.length ?? 0) > 1 || domain;
-  const hasFilters = suite || domain || filter || paretoOnly || cptPolicy !== 'accounted_only';
+  const hasFilters =
+    suite || domain || filter || paretoOnly || baseCheckpoint || cptPolicy !== 'accounted_only';
   const excludedCptCount = data?.excluded_unaccounted_cpt_runs?.length ?? 0;
+  const totalGlobalCptCount = availableCheckpoints.reduce(
+    (sum, item) => sum + item.run_count,
+    0,
+  );
+  const cptAvailableCount = Math.max(
+    totalGlobalCptCount,
+    data?.cpt_run_count ??
+      (isCptMode
+        ? new Set(data?.internal_series.map((r) => r.run_id) ?? []).size
+        : new Set(
+            (data?.internal_series ?? [])
+              .filter((r) => r.is_continued_pretrain)
+              .map((r) => r.run_id),
+          ).size + excludedCptCount),
+  );
   const multiSuite = suite === '__all__';
   const multiDomain = domain === '__all__';
   const runCount = prepared ? new Set(prepared.runs.map((r) => r.run_id)).size : 0;
   const candidateCount = prepared ? prepared.runs.length - prepared.paretoCount : 0;
+  const accountedCptCount = prepared
+    ? prepared.runs.filter(
+        (r) => r.is_continued_pretrain && r.upstream_flops_accounted !== false,
+      ).length
+    : 0;
+  const stageOnlyCptCount = prepared
+    ? prepared.runs.filter(
+        (r) => r.is_continued_pretrain && r.upstream_flops_accounted === false,
+      ).length
+    : 0;
   const hasData = data && (data.internal_series.length || data.external_models.length);
 
   return (
     <div className="space-y-5">
       <div className="frontier-heading">
         <div>
-          <h1 className="page-title">Compute frontier</h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="page-title">
+              {isCptMode ? 'Continued pretrain checkpoints' : 'Compute frontier'}
+            </h1>
+            {isCptMode && <Badge tone="violet">CPT mode</Badge>}
+            {baseCheckpoint && (
+              <button
+                type="button"
+                onClick={() => selectBaseCheckpoint('')}
+                title="Clear base checkpoint filter"
+                className="inline-flex items-center gap-1.5 rounded-md border border-violet-400/40 bg-violet-500/15 px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-100 transition hover:bg-violet-500/25"
+              >
+                <GitBranch size={12} />
+                {baseCheckpoint}
+                <X size={12} className="text-violet-300" />
+              </button>
+            )}
+            {activeCheckpointMeta && activeCheckpointMeta.active_or_queued_count > 0 && (
+              <Badge tone="cyan">
+                +{activeCheckpointMeta.active_or_queued_count} queued/running
+              </Badge>
+            )}
+          </div>
           <div
             className="mt-1.5 flex flex-wrap items-center gap-2 text-[13px] text-slate-400"
             aria-live="polite"
@@ -187,26 +285,38 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
                 : prepared && (
                     <>
                       <span>
-                        {runCount} {runCount === 1 ? 'run' : 'runs'}
+                        {runCount} {isCptMode ? (runCount === 1 ? 'checkpoint' : 'checkpoints') : runCount === 1 ? 'run' : 'runs'}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>
-                        {prepared.paretoCount} Pareto{' '}
-                        {multiSuite || multiDomain
-                          ? 'series'
-                          : prepared.paretoCount === 1
-                            ? 'run'
-                            : 'runs'}
-                      </span>
+                      {isCptMode ? (
+                        <span>
+                          {accountedCptCount} cumulative · {stageOnlyCptCount} stage-only
+                        </span>
+                      ) : (
+                        <span>
+                          {prepared.paretoCount} Pareto{' '}
+                          {multiSuite || multiDomain
+                            ? 'series'
+                            : prepared.paretoCount === 1
+                              ? 'run'
+                              : 'runs'}
+                        </span>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>
                         {prepared.losses.length} {prepared.losses.length === 1 ? 'point' : 'points'}
                       </span>
-                      {data?.bootstrap_mode && <Badge tone="amber">Bootstrap mode</Badge>}
+                      {data?.bootstrap_mode && !isCptMode && <Badge tone="amber">Bootstrap mode</Badge>}
                       {excludedCptCount > 0 && cptPolicy === 'accounted_only' && (
-                        <Badge tone="slate">
-                          {excludedCptCount} unaccounted CPT {excludedCptCount === 1 ? 'run' : 'runs'} excluded
-                        </Badge>
+                        <button
+                          type="button"
+                          onClick={() => switchCptPolicy('cpt_only')}
+                          title="Switch graph to view continued pretrain checkpoints"
+                          className="inline-flex items-center gap-1 rounded-full border border-violet-400/25 bg-violet-500/10 px-2.5 py-0.5 text-[11px] font-medium text-violet-200 transition hover:border-violet-300/50 hover:bg-violet-500/20"
+                        >
+                          <GitBranch size={12} />
+                          {excludedCptCount} unaccounted CPT {excludedCptCount === 1 ? 'run' : 'runs'} excluded · View CPT
+                        </button>
                       )}
                     </>
                   )}
@@ -275,6 +385,42 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
                 <ChevronDown size={14} />
               </label>
             )}
+            {availableCheckpoints.length > 0 && (
+              <label className="filter-select">
+                <span>Checkpoint</span>
+                <select
+                  value={baseCheckpoint}
+                  aria-label="Base checkpoint filter"
+                  onChange={(e) => selectBaseCheckpoint(e.target.value)}
+                >
+                  <option value="">All checkpoints</option>
+                  {availableCheckpoints.map((item) => (
+                    <option key={item.checkpoint_id} value={item.checkpoint_id}>
+                      {item.checkpoint_id} ({item.run_count}
+                      {item.active_or_queued_count > 0
+                        ? ` +${item.active_or_queued_count}q`
+                        : ''}
+                      )
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={14} />
+              </label>
+            )}
+            <label className="filter-select">
+              <span>Origin</span>
+              <select
+                value={effectiveCptPolicy}
+                aria-label="Training origin policy"
+                onChange={(e) => switchCptPolicy(e.target.value as CptFrontierPolicy)}
+              >
+                <option value="accounted_only">Accounted cumulative</option>
+                <option value="from_scratch_only">From-scratch only</option>
+                <option value="cpt_only">Continued pretrain only</option>
+                <option value="all">All incl. unaccounted CPT</option>
+              </select>
+              <ChevronDown size={14} />
+            </label>
             {!!hasData && (
               <>
                 <label className="filter-select">
@@ -296,35 +442,21 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
                   </select>
                   <ChevronDown size={14} />
                 </label>
-                <label className="filter-select">
-                  <span>Origin</span>
-                  <select
-                    value={cptPolicy}
-                    aria-label="Training origin policy"
-                    onChange={(e) => {
-                      setCptPolicy(e.target.value as CptFrontierPolicy);
+                {!isCptMode && (
+                  <button
+                    type="button"
+                    className="telemetry-btn-secondary aria-pressed:border-[#56dbbc]/40 aria-pressed:text-emerald-300"
+                    aria-pressed={paretoOnly}
+                    title={paretoOnly ? 'Include candidate runs' : 'Show only Pareto runs'}
+                    onClick={() => {
+                      setParetoOnly(!paretoOnly);
                       setLoss(null);
                     }}
                   >
-                    <option value="accounted_only">Accounted cumulative</option>
-                    <option value="from_scratch_only">From-scratch only</option>
-                    <option value="all">All incl. unaccounted CPT</option>
-                  </select>
-                  <ChevronDown size={14} />
-                </label>
-                <button
-                  type="button"
-                  className="telemetry-btn-secondary aria-pressed:border-[#56dbbc]/40 aria-pressed:text-emerald-300"
-                  aria-pressed={paretoOnly}
-                  title={paretoOnly ? 'Include candidate runs' : 'Show only Pareto runs'}
-                  onClick={() => {
-                    setParetoOnly(!paretoOnly);
-                    setLoss(null);
-                  }}
-                >
-                  <TrendingDown size={15} />
-                  {paretoOnly ? 'Frontier Only' : 'All Runs'}
-                </button>
+                    <TrendingDown size={15} />
+                    {paretoOnly ? 'Frontier Only' : 'All Runs'}
+                  </button>
+                )}
               </>
             )}
             {hasFilters && (
@@ -386,10 +518,37 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
           <div className={`frontier-grid ${expanded ? 'expanded' : ''}`}>
             <section className="prime-chart-stage frontier-plot">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="section-title">Loss vs. compute</h2>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="section-title">
+                    {isCptMode ? 'CPT loss vs. compute' : 'Loss vs. compute'}
+                  </h2>
+                  <div className="segmented" role="group" aria-label="Checkpoint view mode">
+                    <button
+                      type="button"
+                      aria-pressed={!isCptMode}
+                      onClick={() => switchCptPolicy('accounted_only')}
+                    >
+                      Pretraining
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={isCptMode}
+                      data-testid="toggle-cpt-view"
+                      onClick={() => switchCptPolicy('cpt_only')}
+                    >
+                      <GitBranch size={13} />
+                      Continued pretrain
+                      {cptAvailableCount > 0 && (
+                        <span className="ml-1 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] leading-none">
+                          {cptAvailableCount}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <div className="segmented" role="group" aria-label="Compute axis">
-                    {(Object.keys(AXIS_LABELS) as FrontierXAxis[]).map((value) => (
+                    {(Object.keys(axisLabels) as FrontierXAxis[]).map((value) => (
                       <button
                         key={value}
                         type="button"
@@ -399,7 +558,7 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
                           setLoss(null);
                         }}
                       >
-                        {AXIS_LABELS[value]}
+                        {axisLabels[value]}
                       </button>
                     ))}
                   </div>
@@ -441,7 +600,7 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
                           checked={labels}
                           onChange={(e) => setLabels(e.target.checked)}
                         />
-                        Pareto run labels
+                        {isCptMode ? 'Checkpoint labels' : 'Pareto run labels'}
                       </label>
                       <label className="flex items-center gap-2">
                         <input
@@ -466,24 +625,98 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
                 </div>
               </div>
 
+              {availableCheckpoints.length > 0 && (
+                <div
+                  className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] pt-3"
+                  role="group"
+                  aria-label="Isolate base checkpoint"
+                >
+                  <span className="mr-1 font-mono text-[10.5px] uppercase tracking-[0.08em] text-slate-400">
+                    Base checkpoint:
+                  </span>
+                  <button
+                    type="button"
+                    aria-pressed={!baseCheckpoint}
+                    onClick={() => selectBaseCheckpoint('')}
+                    className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${
+                      !baseCheckpoint
+                        ? 'border-white/25 bg-white/10 text-white'
+                        : 'border-white/[0.08] bg-white/[0.02] text-slate-400 hover:border-white/20 hover:text-slate-200'
+                    }`}
+                  >
+                    All
+                  </button>
+                  {availableCheckpoints.map((ckpt) => {
+                    const active = baseCheckpoint === ckpt.checkpoint_id;
+                    return (
+                      <button
+                        key={ckpt.checkpoint_id}
+                        type="button"
+                        aria-pressed={active}
+                        data-testid={`ckpt-pill-${ckpt.checkpoint_id}`}
+                        title={
+                          ckpt.raw_ref
+                            ? `${ckpt.raw_ref} (${ckpt.eval_suites.join(', ') || 'queued'})`
+                            : ckpt.checkpoint_id
+                        }
+                        onClick={() => selectBaseCheckpoint(active ? '' : ckpt.checkpoint_id)}
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${
+                          active
+                            ? 'border-violet-400/50 bg-violet-500/20 text-violet-100'
+                            : 'border-white/[0.08] bg-white/[0.02] text-slate-300 hover:border-violet-400/35 hover:bg-violet-500/10 hover:text-white'
+                        }`}
+                      >
+                        <GitBranch size={11} className="shrink-0 opacity-75" />
+                        <span>{ckpt.checkpoint_id}</span>
+                        <span className="rounded bg-black/40 px-1 text-[10px] text-slate-300">
+                          {ckpt.run_count}
+                          {ckpt.active_or_queued_count > 0
+                            ? ` +${ckpt.active_or_queued_count}q`
+                            : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               <div className="plot-legend">
                 {prepared.leader && (
                   <span>
                     <i className="legend-leader" />
-                    Leading run
+                    {isCptMode ? 'Leading checkpoint' : 'Leading run'}
                   </span>
                 )}
-                {prepared.paretoCount > 1 && (
-                  <span>
-                    <i className="legend-pareto" />
-                    Other Pareto
-                  </span>
-                )}
-                {candidateCount > (prepared.paretoCount ? 0 : 1) && (
-                  <span>
-                    <i className="legend-candidate" />
-                    Candidate
-                  </span>
+                {isCptMode ? (
+                  <>
+                    {accountedCptCount > (prepared.leader?.upstream_flops_accounted !== false ? 1 : 0) && (
+                      <span>
+                        <i className="legend-pareto" />
+                        Cumulative CPT
+                      </span>
+                    )}
+                    {stageOnlyCptCount > (prepared.leader?.upstream_flops_accounted === false ? 1 : 0) && (
+                      <span>
+                        <i className="legend-cpt-stage" />
+                        Stage-only CPT (unaccounted upstream)
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {prepared.paretoCount > 1 && (
+                      <span>
+                        <i className="legend-pareto" />
+                        Other Pareto
+                      </span>
+                    )}
+                    {candidateCount > (prepared.paretoCount ? 0 : 1) && (
+                      <span>
+                        <i className="legend-candidate" />
+                        Candidate
+                      </span>
+                    )}
+                  </>
                 )}
                 {anchor && (
                   <span>
@@ -528,8 +761,18 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
                 option={chart}
                 height={expanded ? 'min(66vh, 800px)' : 'clamp(320px, 40vh, 520px)'}
                 testId="frontier-chart"
-                ariaLabel={`Frontier chart BPB vs ${AXIS_LABELS[axis]}`}
-                zoomKey={JSON.stringify([axis, scale, suite, domain, filter, paretoOnly, relative])}
+                ariaLabel={`${isCptMode ? 'Continued pretrain checkpoints' : 'Frontier chart'} BPB vs ${axisLabels[axis]}`}
+                zoomKey={JSON.stringify([
+                  axis,
+                  scale,
+                  suite,
+                  domain,
+                  filter,
+                  paretoOnly,
+                  effectiveCptPolicy,
+                  baseCheckpoint,
+                  relative,
+                ])}
                 onPointClick={(params) => {
                   if (!inspectMode) return;
                   const key = (params.data as { seriesKey?: string } | undefined)?.seriesKey;
@@ -573,6 +816,9 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
               target={target}
               setTarget={changeLoss}
               inspect={setInspected}
+              cptMode={isCptMode}
+              baseCheckpoint={baseCheckpoint || null}
+              queuedInCheckpoint={activeCheckpointMeta?.active_or_queued_count ?? 0}
             />
           </div>
           <div className={`grid items-start gap-5 ${prepared.runs.length ? 'xl:grid-cols-2' : ''}`}>
@@ -583,6 +829,7 @@ export function FrontierView({ refreshToken, onIngest }: FrontierViewProps) {
                 inspect={setInspected}
                 showSuite={multiSuite}
                 showDomain={multiDomain}
+                cptMode={isCptMode}
               />
             )}
             <Promotions items={data.waterfall} />

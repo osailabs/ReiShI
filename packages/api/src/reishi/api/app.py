@@ -56,6 +56,7 @@ from reishi.api.schemas import (
     AutoIngestScanS3Request,
     AutoIngestStatusResponse,
     AutoIngestUploadRequest,
+    BaseCheckpointItem,
     CapabilityThresholdItem,
     ColabAuthStatusResponse,
     ColabExecRequest,
@@ -151,6 +152,8 @@ from reishi.api.schemas import (
     ProvidersResponse,
     ProviderStatusItem,
     QueueRecommendationRequest,
+    RecursionRunCycleRequest,
+    RecursionSchedulerConfigureRequest,
     RelayCheckpointRequest,
     RelayCheckpointResponse,
     RelayHandoffRequest,
@@ -221,6 +224,11 @@ from reishi.orchestrator.harness_evolution import (
 from reishi.orchestrator.integrity import IntegrityAuditor
 from reishi.orchestrator.integrity_learner import CustomIntegrityRule
 from reishi.orchestrator.literature_recommender import LiteratureRecommender
+from reishi.orchestrator.recursion import (
+    BackgroundRecursionScheduler,
+    RecursionCycleOptions,
+    RecursiveFeedbackEngine,
+)
 from reishi.storage.archive_repo import (
     ArchiveRepository,
     ExperimentCreate,
@@ -238,6 +246,7 @@ from reishi.storage.incident_repo import (
 from reishi.storage.lineage import (
     CptFrontierPolicy,
     assess_run_lineage,
+    normalize_base_checkpoint_id,
     resolve_frontier_point_x,
     should_include_run_on_frontier,
 )
@@ -766,6 +775,20 @@ def create_app(
         artifact_store=artifact_store,
         integrity_auditor=integrity_auditor,
     )
+    recursion_engine = RecursiveFeedbackEngine(
+        cfg,
+        db,
+        telemetry_reader=reader,
+        base_dir=base_dir,
+        artifact_store=artifact_store,
+        harness_store=harness_store,
+        integrity_auditor=integrity_auditor,
+    )
+    recursion_scheduler = BackgroundRecursionScheduler(
+        lambda: recursion_engine,
+        on_cycle_complete=lambda _rec: api_cache.invalidate_all(),
+        default_interval_sec=cfg.rsi.auto_recursion_interval_sec,
+    )
     budget_enforcer = BudgetEnforcer(cfg, db)
 
     @asynccontextmanager
@@ -773,6 +796,7 @@ def create_app(
         try:
             yield
         finally:
+            recursion_scheduler.stop()
             if sa.event.contains(
                 db.engine, "after_cursor_execute", _invalidate_cache_on_db_write
             ):
@@ -810,6 +834,8 @@ def create_app(
     app.state.approval_service = approval_service
     app.state.literature_recommender = lit_recommender
     app.state.harness_service = harness_service
+    app.state.recursion_engine = recursion_engine
+    app.state.recursion_scheduler = recursion_scheduler
     app.state.response_cache = api_cache
 
     if cache_active:
@@ -994,10 +1020,15 @@ def create_app(
         domain: Annotated[str | None, Query()] = None,
         x_axis: Annotated[XAxisType, Query()] = "direct_flops",
         cpt_policy: Annotated[CptFrontierPolicy, Query()] = "accounted_only",
+        base_checkpoint: Annotated[str | None, Query()] = None,
         force_refresh: Annotated[bool, Query()] = False,
     ) -> FrontierViewResponse:
         explicit_suite = eval_suite_id.strip() if eval_suite_id and eval_suite_id.strip() else None
         explicit_domain = domain.strip() if domain and domain.strip() else None
+        target_base_ckpt = normalize_base_checkpoint_id(base_checkpoint)
+        effective_cpt_policy: CptFrontierPolicy = (
+            "cpt_only" if target_base_ckpt is not None else cpt_policy
+        )
 
         with db.session() as sess:
             runs = list(sess.execute(sa.select(Run)).scalars())
@@ -1031,10 +1062,14 @@ def create_app(
 
         runs_by_id = {r.run_id: r for r in runs}
         exps_by_id = {e.experiment_id: e for e in exps}
+        lineage_by_run = {
+            r.run_id: assess_run_lineage(r, exps_by_id.get(r.experiment_id), runs_by_id)
+            for r in runs
+        }
 
         show_all_suites = explicit_suite == "__all__"
 
-        # Discover which eval suites actually have BPB points in Parquet telemetry.
+        # Discover which eval suites & base checkpoints actually have BPB points in Parquet telemetry.
         with reader_lock:
             reader.refresh(force=force_refresh)
             suites_q = reader.query_metrics_sql(
@@ -1046,6 +1081,132 @@ def create_app(
                 limit=200,
                 max_bytes=256 * 1024,
             )
+            run_suites_q = reader.query_metrics_sql(
+                "SELECT run_id, eval_suite_id, COUNT(*) AS n, "
+                "MIN(CASE WHEN domain = 'overall' OR domain IS NULL OR domain = '' THEN bpb END) AS overall_best_bpb, "
+                "MIN(bpb) AS best_bpb "
+                "FROM v_frontier_bpb_vs_flops "
+                "WHERE bpb IS NOT NULL "
+                "GROUP BY run_id, eval_suite_id",
+                limit=2000,
+                max_bytes=512 * 1024,
+            )
+
+        # Build canonical catalog of base checkpoints across all CPT runs (across ALL eval suites)
+        # so users can jump straight to any pruned/continued base checkpoint regardless of default suite.
+        bpb_by_run_suite: dict[str, list[tuple[str, int, float]]] = {}
+        for rs in _query_result_to_dicts(run_suites_q):
+            rid_s = str(rs.get("run_id") or "")
+            sid_s = str(rs.get("eval_suite_id") or "")
+            if not rid_s or not sid_s:
+                continue
+            raw_best = (
+                rs.get("overall_best_bpb")
+                if rs.get("overall_best_bpb") is not None
+                else rs.get("best_bpb")
+            )
+            bpb_v = float(raw_best) if raw_best is not None else float("inf")
+            bpb_by_run_suite.setdefault(rid_s, []).append((sid_s, int(rs.get("n") or 0), bpb_v))
+
+        ckpt_buckets: dict[str, dict[str, Any]] = {}
+        for r in runs:
+            lin = lineage_by_run[r.run_id]
+            cid = lin.base_checkpoint_id
+            if not lin.is_continued_pretrain or not cid:
+                continue
+            run_suites_info = bpb_by_run_suite.get(r.run_id, [])
+            is_active = r.status in {"queued", "preflight", "running"}
+            if not run_suites_info and not is_active:
+                continue
+            bucket = ckpt_buckets.setdefault(
+                cid,
+                {
+                    "checkpoint_id": cid,
+                    "raw_ref": lin.init_checkpoint_ref or lin.parent_checkpoint_run_id,
+                    "bpb_run_ids": set(),
+                    "active_run_ids": set(),
+                    "suite_counts": {},
+                    "best_bpb": None,
+                    "latest_ts": "",
+                },
+            )
+            if lin.init_checkpoint_ref and not bucket["raw_ref"]:
+                bucket["raw_ref"] = lin.init_checkpoint_ref
+            if run_suites_info:
+                bucket["bpb_run_ids"].add(r.run_id)
+                for sid_s, n_rows, bpb_v in run_suites_info:
+                    bucket["suite_counts"][sid_s] = bucket["suite_counts"].get(sid_s, 0) + n_rows
+                    if math.isfinite(bpb_v) and (
+                        bucket["best_bpb"] is None or bpb_v < bucket["best_bpb"]
+                    ):
+                        bucket["best_bpb"] = bpb_v
+            if is_active:
+                bucket["active_run_ids"].add(r.run_id)
+            ts_candidate = (
+                r.ended_at.isoformat()
+                if r.ended_at is not None
+                else (r.started_at.isoformat() if r.started_at is not None else "")
+            )
+            if ts_candidate > bucket["latest_ts"]:
+                bucket["latest_ts"] = ts_candidate
+
+        available_base_checkpoints = [
+            BaseCheckpointItem(
+                checkpoint_id=str(b["checkpoint_id"]),
+                raw_ref=str(b["raw_ref"]) if b["raw_ref"] else None,
+                run_count=len(b["bpb_run_ids"]),
+                active_or_queued_count=len(b["active_run_ids"]),
+                eval_suites=[
+                    s
+                    for s, _ in sorted(
+                        b["suite_counts"].items(), key=lambda kv: (-kv[1], kv[0])
+                    )
+                ],
+                best_bpb=b["best_bpb"],
+            )
+            for b in sorted(
+                ckpt_buckets.values(),
+                key=lambda item: (
+                    len(item["bpb_run_ids"]) > 0,
+                    str(item["latest_ts"]),
+                    len(item["bpb_run_ids"]) + len(item["active_run_ids"]),
+                    str(item["checkpoint_id"]),
+                ),
+                reverse=True,
+            )
+        ]
+
+        matched_ckpt_run_ids: set[str] | None = None
+        ckpt_suites_ordered: list[str] = []
+        if target_base_ckpt is not None:
+            matched_ckpt_run_ids = {
+                rid
+                for rid, lin in lineage_by_run.items()
+                if lin.is_continued_pretrain
+                and lin.base_checkpoint_id is not None
+                and lin.base_checkpoint_id.lower() == target_base_ckpt.lower()
+            }
+            if target_base_ckpt in ckpt_buckets:
+                ckpt_suites_ordered = [
+                    s
+                    for s, _ in sorted(
+                        ckpt_buckets[target_base_ckpt]["suite_counts"].items(),
+                        key=lambda kv: (-kv[1], kv[0]),
+                    )
+                ]
+            else:
+                for cid_k, b_val in ckpt_buckets.items():
+                    if cid_k.lower() == target_base_ckpt.lower():
+                        target_base_ckpt = cid_k
+                        ckpt_suites_ordered = [
+                            s
+                            for s, _ in sorted(
+                                b_val["suite_counts"].items(),
+                                key=lambda kv: (-kv[1], kv[0]),
+                            )
+                        ]
+                        break
+
         suite_counts: list[tuple[str, int]] = [
             (str(r["eval_suite_id"]), int(r["n"]))
             for r in _query_result_to_dicts(suites_q)
@@ -1055,18 +1216,25 @@ def create_app(
 
         available_suites_ordered: list[str] = []
         seen_suites: set[str] = set()
-        for suite_name in [
-            *(s for s, _ in suite_counts),
-            *(a.eval_suite_id for a in anchors),
-            *(s.eval_suite_id for s in eval_suites if s.suite_kind == "uncheatable"),
-            *(m.eval_suite_id for m in ext_models),
-        ]:
+        suite_candidates = (
+            ckpt_suites_ordered
+            if (target_base_ckpt is not None and ckpt_suites_ordered)
+            else [
+                *(s for s, _ in suite_counts),
+                *(a.eval_suite_id for a in anchors),
+                *(s.eval_suite_id for s in eval_suites if s.suite_kind == "uncheatable"),
+                *(m.eval_suite_id for m in ext_models),
+            ]
+        )
+        for suite_name in suite_candidates:
             if suite_name and suite_name not in seen_suites:
                 seen_suites.add(suite_name)
                 available_suites_ordered.append(suite_name)
 
         if explicit_suite is not None:
             resolved_suite = explicit_suite
+        elif target_base_ckpt is not None and ckpt_suites_ordered:
+            resolved_suite = ckpt_suites_ordered[0]
         else:
             anchor_for_axis_with_data = next(
                 (
@@ -1135,26 +1303,26 @@ def create_app(
                 created_at=selected_anchor.promoted_at.isoformat(),
             )
 
-        # Discover available domains for the resolved eval suite so incompatible domains
-        # (e.g. code=0.43 vs web=1.38 at identical FLOPs) never collapse into vertical sawtooth spikes.
+        # Discover available domains for the resolved eval suite (and optional base checkpoint)
         show_all_domains = explicit_domain == "__all__"
-        if show_all_suites:
-            domains_sql = (
-                "SELECT domain, COUNT(*) AS n "
-                "FROM v_frontier_bpb_vs_flops "
-                "WHERE bpb IS NOT NULL "
-                "GROUP BY domain "
-                "ORDER BY CASE WHEN domain = 'overall' THEN 0 ELSE 1 END, n DESC, domain ASC"
-            )
-        else:
-            esc_suite = _escape_sql_literal(resolved_suite)
-            domains_sql = (
-                "SELECT domain, COUNT(*) AS n "
-                "FROM v_frontier_bpb_vs_flops "
-                f"WHERE eval_suite_id = '{esc_suite}' AND bpb IS NOT NULL "
-                "GROUP BY domain "
-                "ORDER BY CASE WHEN domain = 'overall' THEN 0 ELSE 1 END, n DESC, domain ASC"
-            )
+        domain_where = ["bpb IS NOT NULL"]
+        if not show_all_suites:
+            domain_where.append(f"eval_suite_id = '{_escape_sql_literal(resolved_suite)}'")
+        if matched_ckpt_run_ids is not None:
+            if matched_ckpt_run_ids:
+                quoted_ckpts = ", ".join(
+                    f"'{_escape_sql_literal(rid)}'" for rid in sorted(matched_ckpt_run_ids)
+                )
+                domain_where.append(f"run_id IN ({quoted_ckpts})")
+            else:
+                domain_where.append("1 = 0")
+        domains_sql = (
+            "SELECT domain, COUNT(*) AS n "
+            "FROM v_frontier_bpb_vs_flops "
+            f"WHERE {' AND '.join(domain_where)} "
+            "GROUP BY domain "
+            "ORDER BY CASE WHEN domain = 'overall' THEN 0 ELSE 1 END, n DESC, domain ASC"
+        )
         with reader_lock:
             domains_q = reader.query_metrics_sql(
                 domains_sql,
@@ -1207,15 +1375,21 @@ def create_app(
         internal_series: list[FrontierSeriesItem] = []
         excluded_unaccounted_cpt_runs: list[str] = []
         excluded_seen: set[str] = set()
+        cpt_run_ids_in_scope: set[str] = set()
+        from_scratch_run_ids_in_scope: set[str] = set()
         for (rid, sid, dom), pts in grouped_rows.items():
             run_obj = runs_by_id.get(rid)
             exp_obj = exps_by_id.get(run_obj.experiment_id) if run_obj is not None else None
-            lineage = (
-                assess_run_lineage(run_obj, exp_obj, runs_by_id)
-                if run_obj is not None
-                else None
-            )
-            if lineage is not None and not should_include_run_on_frontier(lineage, cpt_policy):
+            lineage = lineage_by_run.get(rid)
+            if lineage is not None and lineage.is_continued_pretrain:
+                cpt_run_ids_in_scope.add(rid)
+            else:
+                from_scratch_run_ids_in_scope.add(rid)
+            if matched_ckpt_run_ids is not None and rid not in matched_ckpt_run_ids:
+                continue
+            if lineage is not None and not should_include_run_on_frontier(
+                lineage, effective_cpt_policy
+            ):
                 if lineage.origin == "continued_pretrain_unaccounted" and rid not in excluded_seen:
                     excluded_seen.add(rid)
                     excluded_unaccounted_cpt_runs.append(rid)
@@ -1223,22 +1397,27 @@ def create_app(
             # Deduplicate identical (step, x) rows within the same (run, suite, domain)
             # keeping the latest timestamp so duplicate eval flushes never draw vertical spikes.
             deduped_points: dict[tuple[int, float], FrontierPointItem] = {}
+            baseline_step0_bpb: float | None = None
             for p in pts:
                 direct_f = float(p["direct_flops"])
                 all_in_f = float(p["all_in_flops"])
                 wall_h = float(p["wallclock_gpu_hours"])
+                step_int = int(p["step"])
+                bpb_val = float(p["bpb"])
+                if step_int == 0 or (direct_f <= 0.0 and wall_h <= 0.0):
+                    baseline_step0_bpb = bpb_val
                 x_val = resolve_frontier_point_x(
                     x_axis=x_axis,
                     direct_flops=direct_f,
                     all_in_flops=all_in_f,
                     wallclock_gpu_hours=wall_h,
                     assessment=lineage,
+                    cpt_policy=effective_cpt_policy,
                 )
-                step_int = int(p["step"])
                 deduped_points[(step_int, x_val)] = FrontierPointItem(
                     step=step_int,
                     x=x_val,
-                    bpb=float(p["bpb"]),
+                    bpb=bpb_val,
                     direct_flops=direct_f,
                     all_in_flops=all_in_f,
                     wallclock_gpu_hours=wall_h,
@@ -1273,13 +1452,21 @@ def create_app(
                     parent_checkpoint_run_id=(
                         lineage.parent_checkpoint_run_id if lineage is not None else None
                     ),
+                    base_checkpoint_id=lineage.base_checkpoint_id if lineage is not None else None,
+                    baseline_step0_bpb=baseline_step0_bpb,
                     m_flop=run_obj.m_flop if run_obj is not None else None,
                     m_wallclock=run_obj.m_wallclock if run_obj is not None else None,
                     points=points_out,
                 )
             )
 
-        if show_all_suites:
+        if effective_cpt_policy == "cpt_only":
+            # In dedicated continued-pretrain checkpoint mode, hide from-scratch scaling anchors
+            # and from-scratch external pretraining baselines so CPT checkpoints compare apples-to-apples.
+            active_anchor_item = None
+            frontier_curve = None
+            filtered_ext = []
+        elif show_all_suites:
             filtered_ext = ext_models
         elif explicit_suite is not None:
             filtered_ext = [m for m in ext_models if m.eval_suite_id == explicit_suite]
@@ -1334,7 +1521,11 @@ def create_app(
             domain=resolved_domain,
             available_domains=available_domains_ordered,
             x_axis=x_axis,
-            cpt_policy=cpt_policy,
+            cpt_policy=effective_cpt_policy,
+            base_checkpoint=target_base_ckpt,
+            available_base_checkpoints=available_base_checkpoints,
+            cpt_run_count=len(cpt_run_ids_in_scope),
+            from_scratch_run_count=len(from_scratch_run_ids_in_scope),
             excluded_unaccounted_cpt_runs=excluded_unaccounted_cpt_runs,
             bootstrap_mode=bootstrap_mode,
             active_anchor=active_anchor_item,
@@ -3873,6 +4064,79 @@ def create_app(
             daily_api_cost_used_usd=payload.daily_api_cost_used_usd,
             requested_arms=payload.requested_arms,
         ).model_dump(mode="json")
+
+    # -----------------------------------------------------------------------
+    # Closed-Loop Recursion & Feedback Engine (/api/recursion/*)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/recursion/status")
+    def get_recursion_status_route(
+        cycle_limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    ) -> dict[str, Any]:
+        with reader_lock:
+            return recursion_engine.get_status(
+                scheduler_status=recursion_scheduler.status(),
+                cycle_limit=cycle_limit,
+            ).model_dump(mode="json")
+
+    @app.post("/api/recursion/run-cycle")
+    def run_recursion_cycle_route(
+        payload: RecursionRunCycleRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload if payload is not None else RecursionRunCycleRequest()
+        opts = RecursionCycleOptions(
+            trigger="manual_api",
+            dry_run=req.dry_run,
+            promotion_mode=req.promotion_mode,
+            auto_ingest=req.auto_ingest,
+            close_runs=req.close_runs,
+            synthesize_ideas=req.synthesize_ideas,
+            distill_memory=req.distill_memory,
+            distill_guardrails=req.distill_guardrails,
+            evolve_ranker=req.evolve_ranker,
+            calibrate_integrity=req.calibrate_integrity,
+            rerank_inbox=req.rerank_inbox,
+            sync_literature=req.sync_literature,
+            rollback_watchdog=req.rollback_watchdog,
+            max_skeptic_backfill=req.max_skeptic_backfill,
+            max_ideas_to_spawn=req.max_ideas_to_spawn,
+            k_folds=req.k_folds,
+            max_overfit_gap=req.max_overfit_gap,
+        )
+        with reader_lock:
+            rec = recursion_engine.run_cycle(opts)
+        if not req.dry_run:
+            api_cache.invalidate_all()
+        return rec.model_dump(mode="json")
+
+    @app.post("/api/recursion/scheduler")
+    def configure_recursion_scheduler_route(
+        payload: RecursionSchedulerConfigureRequest,
+    ) -> dict[str, Any]:
+        opts = RecursionCycleOptions(
+            trigger="scheduler",
+            dry_run=False,
+            promotion_mode=payload.promotion_mode,
+            auto_ingest=payload.auto_ingest,
+            close_runs=payload.close_runs,
+            synthesize_ideas=payload.synthesize_ideas,
+            distill_memory=payload.distill_memory,
+            distill_guardrails=payload.distill_guardrails,
+            evolve_ranker=payload.evolve_ranker,
+            calibrate_integrity=payload.calibrate_integrity,
+            rerank_inbox=payload.rerank_inbox,
+            sync_literature=payload.sync_literature,
+            rollback_watchdog=payload.rollback_watchdog,
+            k_folds=payload.k_folds,
+            max_overfit_gap=payload.max_overfit_gap,
+        )
+        st = recursion_scheduler.configure(
+            enabled=payload.enabled,
+            interval_sec=payload.interval_sec,
+            options=opts,
+        )
+        api_cache.invalidate_all()
+        return st.model_dump(mode="json")
 
     # -----------------------------------------------------------------------
     # Optional SPA Static Fallback (registered AFTER all /api/* routes)

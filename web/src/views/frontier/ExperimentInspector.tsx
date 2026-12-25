@@ -109,6 +109,22 @@ export function ExperimentInspector({ run: inspectedRun, onClose }: ExperimentIn
             <dt className="text-slate-400">Domain</dt>
             <dd className="mt-1">{inspectedRun.domain ?? '—'}</dd>
           </div>
+          {inspectedRun.is_continued_pretrain && (
+            <>
+              <div>
+                <dt className="text-slate-400">Base checkpoint</dt>
+                <dd className="mt-1 font-mono text-violet-200">
+                  {inspectedRun.base_checkpoint_id ?? 'Unspecified'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-400">Parent run</dt>
+                <dd className="mt-1 font-mono text-slate-200">
+                  {inspectedRun.parent_checkpoint_run_id ?? '—'}
+                </dd>
+              </div>
+            </>
+          )}
           <div>
             <dt className="text-slate-400">
               {inspectedRun.m_flop == null && inspectedExp?.best_m_flop != null

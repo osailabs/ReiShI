@@ -357,6 +357,14 @@ def serve(
     admin_token_env: Annotated[
         str, typer.Option(help="Environment variable holding the admin bearer token")
     ] = "REISHI_ADMIN_TOKEN",
+    auto_loop: Annotated[
+        bool,
+        typer.Option("--auto-loop", help="Start background closed-loop recursion scheduler automatically"),
+    ] = False,
+    auto_loop_interval: Annotated[
+        float | None,
+        typer.Option("--auto-loop-interval", min=5.0, help="Seconds between background recursion cycles"),
+    ] = None,
 ) -> None:
     """Start the ReiShI FastAPI + Dashboard HTTP server."""
     import uvicorn
@@ -385,6 +393,12 @@ def serve(
         relay_secret=relay_secret,
         static_dist_dir=static_dir,
     )
+    if auto_loop:
+        scheduler = getattr(api_app.state, "recursion_scheduler", None)
+        if scheduler is not None:
+            interval = auto_loop_interval or cfg.rsi.auto_recursion_interval_sec
+            scheduler.configure(enabled=True, interval_sec=interval)
+            typer.echo(f"Background recursion loop enabled (interval={interval:.0f}s).")
     uvicorn.run(api_app, host=host, port=port)
 
 
@@ -447,6 +461,10 @@ def daemon(
         bool,
         typer.Option("--literature-sync", help="Enable external literature feed sync each tick"),
     ] = False,
+    recursion: Annotated[
+        bool,
+        typer.Option("--recursion", help="Run closed-loop recursion cycle (Skeptic closure, memory distillation, ranker evolution) each tick"),
+    ] = False,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit machine-readable DaemonTickReport JSON when --once is set"),
@@ -467,6 +485,7 @@ def daemon(
         auto_promote_winners=auto_promote,
         auto_advance_sweeps=advance_sweeps,
         enable_literature_sync=literature_sync,
+        enable_recursion=recursion,
     )
     if once:
         report = daemon_instance.run_once()
@@ -522,6 +541,7 @@ def autopilot(
         auto_advance_sweeps=True,
         auto_promote_winners=auto_promote,
         enable_literature_sync=literature_sync,
+        enable_recursion=True,
     )
     if once:
         report = daemon_instance.run_once()
@@ -535,6 +555,72 @@ def autopilot(
             daemon_instance.run_forever(interval_sec=interval)
         except KeyboardInterrupt:
             daemon_instance.stop()
+
+
+@app.command()
+def recurse(
+    config: Annotated[Path | None, typer.Option(help="Path to reishi.toml")] = None,
+    repo_root: Annotated[Path, typer.Option(help="ReiShI repository root directory")] = Path("."),
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Preview recursive feedback actions without persisting")] = False,
+    stage_only: Annotated[
+        bool,
+        typer.Option(
+            "--stage-only",
+            help="Stage verified Zone-B harness edits for human review instead of auto-promoting via quorum",
+        ),
+    ] = False,
+    k_folds: Annotated[
+        int,
+        typer.Option("--k-folds", min=2, max=10, help="K-fold cross-validation folds for OOS ranker audit"),
+    ] = 5,
+    sync_literature: Annotated[bool, typer.Option("--sync-literature", help="Include adaptive arXiv literature sync")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable RecursionCycleRecord JSON")] = False,
+) -> None:
+    """Run one deterministic, quorum-guarded closed-loop RSI recursion cycle."""
+    from reishi.orchestrator.recursion import RecursionCycleOptions, RecursiveFeedbackEngine
+
+    root = repo_root.resolve()
+    cfg_path = config.resolve() if config is not None else default_config_path(root)
+    cfg = load_config(cfg_path)
+    _ensure_local_schema(cfg, root)
+
+    with DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=root) as db:
+        reader = DuckDBTelemetryReader.from_config(cfg, base_dir=root)
+        try:
+            engine = RecursiveFeedbackEngine(cfg, db, telemetry_reader=reader, base_dir=root)
+            rec = engine.run_cycle(
+                RecursionCycleOptions(
+                    trigger="cli",
+                    dry_run=dry_run,
+                    promotion_mode="stage_only" if stage_only else None,
+                    k_folds=k_folds,
+                    sync_literature=sync_literature,
+                )
+            )
+        finally:
+            reader.close()
+
+    if json_output:
+        typer.echo(rec.model_dump_json(indent=2))
+    else:
+        tag = "[DRY-RUN] " if rec.dry_run else ""
+        typer.echo(
+            f"{tag}ReiShI Recursion Cycle {rec.cycle_id} [{rec.promotion_mode}] | "
+            f"snap={rec.input_snapshot_digest[:12]} | "
+            f"harness {rec.harness_version_before} -> {rec.harness_version_after}"
+        )
+        for st in rec.stages:
+            typer.echo(f"  [{st.status.upper():7s}] {st.stage}: {st.summary}")
+        if rec.checks_and_balances:
+            passed = sum(1 for c in rec.checks_and_balances if c.passed)
+            typer.echo(
+                f"  Checks & Balances Quorum: {passed}/{len(rec.checks_and_balances)} passed"
+            )
+            for chk in rec.checks_and_balances:
+                if not chk.passed:
+                    typer.echo(f"    [BLOCKED] {chk.scope}:{chk.check_id}: {chk.summary}")
+        for err in rec.errors:
+            typer.echo(f"  [ERROR] {err}", err=True)
 
 
 @app.command(context_settings={"allow_interspersed_args": False})

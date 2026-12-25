@@ -30,6 +30,7 @@ from reishi.storage.archive_repo import (
     PriorArtQuery,
 )
 from reishi.storage.database import DatabaseManager
+from reishi.storage.harness_store import ZoneBHarnessStore
 from reishi.storage.literature_store import (
     LiteratureKnowledgeStore,
     normalize_db_source_kind,
@@ -153,11 +154,30 @@ class MultiAgentOrchestrator:
         archive: ArchiveRepository,
         *,
         router: ModelProviderRouter | None = None,
+        harness_store: ZoneBHarnessStore | None = None,
     ) -> None:
         self._cfg = cfg
         self._db = db
         self._archive = archive
         self._router = router
+        self._harness_store = harness_store
+
+    def _active_harness_context_block(self) -> str:
+        """Build a concise prompt supplement from active Zone-B harness files."""
+        if self._harness_store is None:
+            return ""
+        try:
+            active = self._harness_store.get_active_version()
+        except Exception:
+            return ""
+        parts: list[str] = [f"[Active Zone-B Harness {active.version_id} ({active.digest[:10]})]"]
+        memory_md = active.files.get("memory.md", "").strip()
+        if memory_md:
+            parts.append("Distilled Memory:\n" + memory_md[:900])
+        guardrails_md = active.files.get("guardrails.md", "").strip()
+        if guardrails_md:
+            parts.append("Active Guardrails:\n" + guardrails_md[:700])
+        return "\n\n".join(parts)
 
     def _parse_llm_skeptic_response(
         self, content: str
@@ -296,13 +316,15 @@ class MultiAgentOrchestrator:
         llm_provider_used: str | None = None
         llm_verdict: SkepticVerdict | None = None
         if use_llm_review and self._router is not None:
+            harness_ctx = self._active_harness_context_block()
             prompt = (
                 f"Audit candidate run '{run_id}' for experiment '{exp_title}' "
                 f"(axis={exp_axis}, m_flop={run_m_flop}).\n"
                 f"Hypothesis: {exp_hypothesis}\n"
                 f"Deterministic checks (null means unobserved): {json.dumps(observations)}\n"
                 f"Current objections: {json.dumps(objections)}\n"
-                'Respond with JSON: {"verdict": "approve_promotion" | '
+                + (f"\n{harness_ctx}\n" if harness_ctx else "")
+                + 'Respond with JSON: {"verdict": "approve_promotion" | '
                 '"request_follow_up" | "reject_confounded", "objections": [...]}.'
             )
             try:
@@ -407,12 +429,14 @@ class MultiAgentOrchestrator:
         )
 
         if self._router is not None:
+            harness_ctx = self._active_harness_context_block()
             prompt = (
                 f"Propose a single high-EV experiment for top headroom arena '{top_arena_name}' "
                 f"(score={top_arena.score:.3f}, top_drag='{drag}').\n"
                 f"Evidence: {json.dumps(top_arena.evidence, default=str)}\n"
                 f"Suggested action: {action}\n"
-                'Respond with JSON: {"title": "...", "hypothesis": "...", '
+                + (f"\n{harness_ctx}\n" if harness_ctx else "")
+                + 'Respond with JSON: {"title": "...", "hypothesis": "...", '
                 '"minimal_diff_summary": "...", "config_json": {...}, '
                 '"diff_categories": [...]}.'
             )

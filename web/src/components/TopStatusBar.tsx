@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Download,
   RefreshCw,
+  Repeat,
   ShieldAlert,
   ShieldCheck,
   Upload,
@@ -18,6 +19,12 @@ export interface TopIntegritySummary {
   flagged_count?: number;
 }
 
+export interface TopRecursionSummary {
+  harnessVersion: string;
+  schedulerRunning: boolean;
+  cyclesCompleted: number;
+}
+
 interface TopStatusBarProps {
   health: HealthResponse | null;
   connected: boolean;
@@ -28,6 +35,8 @@ interface TopStatusBarProps {
   integritySummary?: TopIntegritySummary | null;
   onOpenIntegrity?: () => void;
   onOpenApprovals?: () => void;
+  recursionSummary?: TopRecursionSummary | null;
+  onOpenRecursion?: () => void;
 }
 
 export function TopStatusBar({
@@ -40,6 +49,8 @@ export function TopStatusBar({
   integritySummary,
   onOpenIntegrity,
   onOpenApprovals,
+  recursionSummary,
+  onOpenRecursion,
 }: TopStatusBarProps) {
   const pendingApprovalsCount = health?.pending_approvals_count ?? 0;
   const trustScoreRounded =
@@ -132,6 +143,28 @@ export function TopStatusBar({
         </div>
 
         <div className="flex items-center gap-1 sm:gap-2.5">
+          {recursionSummary && onOpenRecursion && (
+            <button
+              type="button"
+              onClick={onOpenRecursion}
+              data-testid="top-recursion-pill"
+              title={`Zone-B Harness ${recursionSummary.harnessVersion} · Auto-loop ${recursionSummary.schedulerRunning ? 'running' : 'paused'} · Open Self-Improve`}
+              className={`flex h-9 items-center gap-1.5 rounded-lg border px-2 font-mono text-xs font-medium transition sm:px-2.5 ${
+                recursionSummary.schedulerRunning
+                  ? 'border-violet-400/40 bg-violet-500/15 text-violet-100 hover:bg-violet-500/25'
+                  : 'border-white/[0.1] bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'
+              }`}
+            >
+              <Repeat
+                size={14}
+                className={recursionSummary.schedulerRunning ? 'animate-spin text-violet-300' : 'text-slate-400'}
+              />
+              <span className="hidden lg:inline">
+                Loop {recursionSummary.harnessVersion}
+                {recursionSummary.schedulerRunning ? ' · Auto' : ''}
+              </span>
+            </button>
+          )}
           {integritySummary && trustLabel && (
             <button
               type="button"

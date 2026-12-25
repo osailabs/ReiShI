@@ -29,7 +29,7 @@ from reishi.storage.archive_repo import (
     RunSummaryUpdate,
 )
 from reishi.storage.database import DatabaseManager, DatabaseRole
-from reishi.storage.lineage import assess_run_lineage
+from reishi.storage.lineage import assess_run_lineage, normalize_base_checkpoint_id
 from reishi.storage.models import Experiment, Run
 from reishi.storage.parquet_sink import ParquetTelemetryWriter, TelemetrySpoolFlusher
 from reishi.storage.telemetry_query import DuckDBTelemetryReader
@@ -354,6 +354,224 @@ def test_cpt_lineage_integrity_rules_and_frontier_isolation(tmp_path: Path) -> N
             assert "cpt90s-arm3-fullstack" in ids_all
             assert ids_all["cpt90s-arm3-fullstack"]["is_pareto_frontier"] is False
             assert ids_all["cpt90s-arm3-fullstack"]["training_origin"] == "continued_pretrain_unaccounted"
+
+            # Policy: cpt_only (shows ONLY continued-pretrain checkpoints; stage FLOPs on direct_flops,
+            # cumulative FLOPs on all_in_flops; hides from-scratch runs, anchor, and external models)
+            assert body_def["cpt_run_count"] == 2
+            assert body_def["from_scratch_run_count"] == 1
+
+            r_cpt_stage = client.get("/api/views/frontier?x_axis=direct_flops&cpt_policy=cpt_only")
+            assert r_cpt_stage.status_code == 200
+            body_cpt_stage = r_cpt_stage.json()
+            ids_cpt_stage = {s["run_id"]: s for s in body_cpt_stage["internal_series"]}
+            assert set(ids_cpt_stage.keys()) == {"cpt90s-arm3-fullstack", "exp0008-stage2-cpt"}
+            assert "exp13-c5-coldstart" not in ids_cpt_stage
+            assert body_cpt_stage["active_anchor"] is None
+            assert body_cpt_stage["external_models"] == []
+            assert body_cpt_stage["excluded_unaccounted_cpt_runs"] == []
+            # On direct_flops in cpt_only mode, accounted CPT plots at stage FLOPs (4.4e16)
+            assert ids_cpt_stage["exp0008-stage2-cpt"]["points"][0]["x"] == 4.4e16
+
+            r_cpt_cum = client.get("/api/views/frontier?x_axis=all_in_flops&cpt_policy=cpt_only")
+            assert r_cpt_cum.status_code == 200
+            ids_cpt_cum = {s["run_id"]: s for s in r_cpt_cum.json()["internal_series"]}
+            assert set(ids_cpt_cum.keys()) == {"cpt90s-arm3-fullstack", "exp0008-stage2-cpt"}
+            # On all_in_flops in cpt_only mode, accounted CPT plots at full cumulative FLOPs (1.14e17)
+            assert ids_cpt_cum["exp0008-stage2-cpt"]["points"][0]["x"] == 1.14e17
+
+        # 6. Verify MCP chart renderer also supports cpt_policy='cpt_only'
+        cpt_chart = render_frontier_chart(
+            view="bpb_vs_flops",
+            telemetry=reader,
+            read_db=db,
+            x_axis="direct_flops",
+            eval_suite_id="osai_stem_4dom_v1",
+            cpt_policy="cpt_only",
+        )
+        assert cpt_chart.empty is False
+        chart_series_names = {str(s.get("name")) for s in cpt_chart.series}
+        assert "cpt90s-arm3-fullstack" in chart_series_names
+        assert "exp0008-stage2-cpt" in chart_series_names
+        assert "exp13-c5-coldstart" not in chart_series_names
+    finally:
+        reader.close()
+        db.dispose()
+
+
+def test_base_checkpoint_isolation_auto_suite_and_step0_baseline(tmp_path: Path) -> None:
+    """Verify isolating Frontier by base_checkpoint across eval suites (e.g. pruned Inkling Wave-2 CPT)."""
+    assert (
+        normalize_base_checkpoint_id(
+            "OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.6b-osai-graft-v1"
+        )
+        == "inkling2-3.6b-osai-graft-v1"
+    )
+    assert (
+        normalize_base_checkpoint_id("OSAILABS/Inkling-2-3.6B-Base@dd755c7c30649563")
+        == "Inkling-2-3.6B-Base"
+    )
+    assert (
+        normalize_base_checkpoint_id("/content/osai_cpt/runs/frontier-a2-r0-fp8-pm5ep/ckpt_latest")
+        == "frontier-a2-r0-fp8-pm5ep"
+    )
+
+    cfg, db, reader = _seed_cpt_scenario(tmp_path)
+    try:
+        archive = ArchiveRepository(db)
+        archive.upsert_eval_suite(
+            EvalSuiteCreate(
+                eval_suite_id="osai_wave2_4dom_holdout_v1",
+                suite_kind="uncheatable",
+                manifest_sha256="9" * 64,
+            )
+        )
+
+        # Seed a pruned Inkling CPT baseline run evaluated on a DIFFERENT suite (`osai_wave2_4dom_holdout_v1`)
+        exp_ink1, _ = archive.create_experiment(
+            ExperimentCreate(
+                title="Inkling-2 3.76B Wave-2 Baseline CPT",
+                axis=ExperimentAxis.OPTIMIZER_SCHEDULE,
+                hypothesis="Establish Wave-2 CPT baseline on pruned Inkling-2.",
+                base_git_sha="d" * 40,
+                minimal_diff_summary="Wave-2 AdamW baseline",
+                config_json={
+                    "base_checkpoint": "OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.6b-osai-graft-v1",
+                },
+            )
+        )
+        r_ink1 = archive.create_run(
+            RunCreate(
+                run_id="exp54-inkling2-wave2-baseline",
+                experiment_id=exp_ink1.experiment_id,
+                tier=RunTier.MIDTRAIN_ANNEAL,
+                fingerprint_hash="fp_v1",
+                dataset_snapshot_id="ds_v1",
+                runner_adapter="bare_metal_torchrun",
+                hardware_sku="1xRTXPRO6000-Blackwell-96GB",
+                n_active_params=3_768_577_181,
+                n_total_params=3_768_577_181,
+                target_tokens=10_000_000,
+            )
+        )
+        archive.update_run(
+            r_ink1.run_id,
+            RunSummaryUpdate(
+                status=RunStatus.COMPLETED,
+                realized_tokens=10_000_000,
+                direct_flops=1.84e17,
+                all_in_flops=1.0000184e22,
+                wallclock_gpu_hours=0.53,
+                final_uncheatable_bpb=0.5131,
+            ),
+        )
+
+        # Seed a queued sibling run using `base_ckpt` key (verifies `_INIT_CKPT_KEYS` + active_or_queued_count)
+        exp_ink2, _ = archive.create_experiment(
+            ExperimentCreate(
+                title="Inkling-2 3.76B NorMuon + CWD + SWA",
+                axis=ExperimentAxis.OPTIMIZER_SCHEDULE,
+                hypothesis="NorMuon beats AdamW baseline on pruned Inkling-2.",
+                base_git_sha="e" * 40,
+                minimal_diff_summary="NorMuon + CWD",
+                config_json={
+                    "base_ckpt": "OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.6b-osai-graft-v1",
+                },
+            )
+        )
+        archive.create_run(
+            RunCreate(
+                run_id="exp55-inkling2-wave2-normuon",
+                experiment_id=exp_ink2.experiment_id,
+                tier=RunTier.MIDTRAIN_ANNEAL,
+                fingerprint_hash="fp_v1",
+                dataset_snapshot_id="ds_v1",
+                runner_adapter="bare_metal_torchrun",
+                hardware_sku="1xRTXPRO6000-Blackwell-96GB",
+                n_active_params=3_768_577_181,
+                n_total_params=3_768_577_181,
+                target_tokens=10_000_000,
+                status=RunStatus.QUEUED,
+            )
+        )
+
+        # Write step=0 + intermediate + final eval_results for exp54 on osai_wave2_4dom_holdout_v1
+        spool = tmp_path / "data" / "spool"
+        parquet_root = tmp_path / "data" / "parquet"
+        now = datetime.now(UTC)
+        writer = ParquetTelemetryWriter(spool)
+        for st, df, af, wh, tok, bpb in (
+            (0, 0.0, 1.0e22, 0.0, 0, 0.5496),
+            (100, 6.0e16, 1.000006e22, 0.17, 3_280_000, 0.5376),
+            (305, 1.84e17, 1.0000184e22, 0.53, 10_000_000, 0.5131),
+        ):
+            writer.write_row(
+                "eval_results",
+                {
+                    "run_id": r_ink1.run_id,
+                    "step": st,
+                    "ts": now,
+                    "tokens_seen": tok,
+                    "direct_flops": df,
+                    "all_in_flops": af,
+                    "wallclock_gpu_hours": wh,
+                    "schedule_phase": "decayed",
+                    "is_wsd_cooldown": False,
+                    "eval_suite_id": "osai_wave2_4dom_holdout_v1",
+                    "domain": "overall",
+                    "metric_name": "bpb",
+                    "context_mode": "file",
+                    "value": bpb,
+                },
+            )
+        writer.flush()
+        TelemetrySpoolFlusher(spool, parquet_root).flush_once()
+        reader.refresh(force=True)
+
+        app = create_app(cfg, base_dir=tmp_path, enable_response_cache=False)
+        with TestClient(app) as client:
+            # Default request (osai_stem_4dom_v1) MUST still surface inkling2-3.6b-osai-graft-v1 in available_base_checkpoints!
+            r_def = client.get("/api/views/frontier?x_axis=direct_flops")
+            assert r_def.status_code == 200
+            ckpts = {c["checkpoint_id"]: c for c in r_def.json()["available_base_checkpoints"]}
+            assert "inkling2-3.6b-osai-graft-v1" in ckpts
+            ink_meta = ckpts["inkling2-3.6b-osai-graft-v1"]
+            assert ink_meta["run_count"] == 1
+            assert ink_meta["active_or_queued_count"] == 1
+            assert ink_meta["eval_suites"] == ["osai_wave2_4dom_holdout_v1"]
+
+            # Selecting base_checkpoint auto-switches eval_suite_id -> osai_wave2_4dom_holdout_v1,
+            # isolates ONLY the Inkling run, plots Stage FLOPs (6e16 -> 1.84e17), and preserves step-0 baseline!
+            r_iso = client.get(
+                "/api/views/frontier?x_axis=direct_flops&base_checkpoint=inkling2-3.6b-osai-graft-v1"
+            )
+            assert r_iso.status_code == 200
+            body_iso = r_iso.json()
+            assert body_iso["eval_suite_id"] == "osai_wave2_4dom_holdout_v1"
+            assert body_iso["base_checkpoint"] == "inkling2-3.6b-osai-graft-v1"
+            assert body_iso["cpt_policy"] == "cpt_only"
+            assert body_iso["active_anchor"] is None
+            assert body_iso["external_models"] == []
+            assert len(body_iso["internal_series"]) == 1
+            s = body_iso["internal_series"][0]
+            assert s["run_id"] == "exp54-inkling2-wave2-baseline"
+            assert s["base_checkpoint_id"] == "inkling2-3.6b-osai-graft-v1"
+            assert s["baseline_step0_bpb"] == 0.5496
+            pos_xs = [p["x"] for p in s["points"] if p["step"] > 0]
+            assert pos_xs == [6.0e16, 1.84e17]
+
+        # Verify MCP chart renderer supports base_checkpoint isolation
+        iso_chart = render_frontier_chart(
+            view="bpb_vs_flops",
+            telemetry=reader,
+            read_db=db,
+            x_axis="direct_flops",
+            eval_suite_id="osai_wave2_4dom_holdout_v1",
+            base_checkpoint="inkling2-3.6b-osai-graft-v1",
+        )
+        assert iso_chart.empty is False
+        assert {str(item.get("name")) for item in iso_chart.series} == {
+            "exp54-inkling2-wave2-baseline"
+        }
     finally:
         reader.close()
         db.dispose()

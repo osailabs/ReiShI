@@ -1,8 +1,181 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { reishiApi } from '../api/client';
-import type { HarnessStateResponse } from '../api/types';
+import type {
+  HarnessStateResponse,
+  RecursionCycleItem,
+  RecursionStatusResponse,
+} from '../api/types';
 import { HarnessView } from '../views/HarnessView';
+
+const MOCK_RECURSION_STATUS: RecursionStatusResponse = {
+  as_of: '2026-12-24T22:00:00Z',
+  input_snapshot_digest: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+  active_harness: {
+    version_id: 'k1',
+    digest: 'abcdef1234567890abcdef1234567890',
+    scope: 'planning',
+    system_prompt_excerpt: 'Operate ReiShI.',
+    distilled_memory: ['[CPT Win] exp55 beat exp54 by 1.24x'],
+    guardrails: ['Never leak sealed_audit.'],
+    has_idea_ranker: true,
+  },
+  bottleneck: {
+    recommended_scope: 'planning',
+    binding_signal: 'exploration_and_planning',
+    summary: 'Refine planning discipline.',
+    metrics: {},
+    suggested_evidence_refs: ['EXP-0014'],
+  },
+  scheduler: {
+    running: false,
+    interval_sec: 300,
+    cycles_completed: 1,
+    last_started_at: '2026-12-24T21:55:00Z',
+    last_completed_at: '2026-12-24T21:55:05Z',
+    last_cycle_id: 'rc_prev',
+    last_error: null,
+    options: {},
+  },
+  pending_signals: {
+    unaudited_completed_runs: 5,
+    queued_ideas: 3,
+    open_incidents: 2,
+    decided_experiments: 14,
+    ranker_training_samples: 12,
+    cpt_lineage_pairs: 1,
+    distilled_memory_bullets: 4,
+    guardrail_bullets: 2,
+    harness_versions_count: 2,
+    harness_branches_count: 3,
+    integrity_feedback_count: 4,
+    custom_integrity_rules: 1,
+  },
+  governance: {
+    default_promotion_mode: 'auto_quorum',
+    promotions_last_24h: 1,
+    max_promotions_per_24h: 6,
+    max_ranker_overfit_gap: 0.2,
+    frozen_protocol_count: 0,
+    frozen_campaigns: [],
+  },
+  prediction_calibration: {
+    n_scored: 8,
+    mae_m_flop: 0.214,
+    mean_bias_m_flop: 0.125,
+    bias_by_axis: { optimizer_schedule: 0.14 },
+  },
+  idea_source_hit_rates: [
+    {
+      source: 'headroom_engine',
+      total_decided: 3,
+      confirmed: 2,
+      refuted: 1,
+      hit_rate: 0.5714,
+      priority_adjustment: 1.43,
+    },
+  ],
+  cpt_lineage_gains: [
+    {
+      base_checkpoint_id: 'inkling2-3.6b-osai-graft-v1',
+      eval_suite_id: 'osai_wave2_4dom_holdout_v1',
+      baseline_run_id: 'exp54-inkling2-3.76b-fast-wave2-10m',
+      winning_run_id: 'exp55-inkling2-3.76b-normuon-cwd-swa-10m',
+      stage_m_flop: 1.24,
+      best_bpb: 0.5105,
+      baseline_best_bpb: 0.5131,
+      step0_bpb: 0.5496,
+      delta_from_step0_bpb: -0.0391,
+      winning_stage_flops_at_target: 1.475e17,
+      baseline_stage_flops_at_target: 1.835e17,
+      run_count: 2,
+    },
+  ],
+  dynamic_literature_queries: ['cat:cs.LG AND (normuon OR swa OR cwd) AND pretraining'],
+  recent_cycles: [],
+};
+
+const MOCK_CYCLE_RESULT: RecursionCycleItem = {
+  schema_version: 'reishi.recursion_cycle.v1',
+  cycle_id: 'rc_20261224_abc123',
+  started_at: '2026-12-24T22:01:00Z',
+  completed_at: '2026-12-24T22:01:04Z',
+  trigger: 'manual_api',
+  dry_run: false,
+  promotion_mode: 'stage_only',
+  input_snapshot_digest: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+  harness_version_before: 'k1',
+  harness_version_after: 'k2',
+  auto_ingested_files: 0,
+  runs_skeptic_audited: 5,
+  cpt_gains_detected: MOCK_RECURSION_STATUS.cpt_lineage_gains,
+  ideas_outcome_closed: 2,
+  ideas_synthesized: 3,
+  ideas_skipped_duplicate: 0,
+  ideas_reranked: 6,
+  memory_distilled: true,
+  memory_branch_id: 'br_mem',
+  memory_promoted: true,
+  guardrails_distilled: true,
+  guardrails_branch_id: 'br_guard',
+  guardrails_promoted: true,
+  ranker_evolved: true,
+  ranker_branch_id: 'br_rank',
+  ranker_promoted: true,
+  prediction_calibration: MOCK_RECURSION_STATUS.prediction_calibration,
+  idea_source_hit_rates: MOCK_RECURSION_STATUS.idea_source_hit_rates,
+  oos_ranker_audit: {
+    k_folds: 5,
+    n_samples: 12,
+    incumbent_oos: 0.55,
+    candidate_oos: 0.85,
+    oos_delta: 0.3,
+    oos_se: 0.08,
+    oos_z: 3.75,
+    in_sample_delta: 0.32,
+    overfit_gap: 0.02,
+    deterministic_verified: true,
+    id_invariance_max_diff: 0,
+    shadow_rank_spearman: 0.82,
+    shadow_top1_changed: false,
+  },
+  checks_and_balances: [
+    {
+      check_id: 'protocol_freeze_integrity',
+      scope: 'modeling',
+      passed: true,
+      blocking: true,
+      summary: 'No frozen campaign protocol drifts.',
+      metrics: {},
+    },
+    {
+      check_id: 'oos_generalization_and_shadow',
+      scope: 'modeling',
+      passed: true,
+      blocking: true,
+      summary: '5-fold OOS gain +0.3000 (z=3.75 > 1 SE), overfit_gap=0.0200 <= 0.20.',
+      metrics: {},
+    },
+  ],
+  approval_requests_created: [],
+  integrity_calibrations: 2,
+  custom_rules_mined: 1,
+  harness_rolled_back: false,
+  rollback_target_version: null,
+  literature_items_ingested: 0,
+  dynamic_literature_queries: MOCK_RECURSION_STATUS.dynamic_literature_queries,
+  stages: [
+    {
+      stage: 'evolve_ranker',
+      status: 'ok',
+      count: 1,
+      summary: 'Evolved scripts/idea_ranker.py -> promoted k2.',
+      details: {},
+    },
+  ],
+  warnings: [],
+  errors: [],
+};
 
 const MOCK_HARNESS_STATE: HarnessStateResponse = {
   active_version: {
@@ -172,6 +345,7 @@ describe('HarnessView', () => {
 
   it('renders active Zone-B harness, branches, diff inspection, promote and lookahead check', async () => {
     vi.spyOn(reishiApi, 'getHarnessState').mockResolvedValue(MOCK_HARNESS_STATE);
+    vi.spyOn(reishiApi, 'getRecursionStatus').mockResolvedValue(MOCK_RECURSION_STATUS);
     const promoteSpy = vi
       .spyOn(reishiApi, 'promoteHarnessBranch')
       .mockResolvedValue({ version: { version_id: 'k2' }, branch: { branch_id: 'br_2222222222' } });
@@ -222,5 +396,43 @@ describe('HarnessView', () => {
       '/api/harness/state?branch_limit=40',
       expect.anything(),
     );
+  });
+
+  it('runs closed-loop recursion cycle, toggles auto-loop, and renders live CPT gains', async () => {
+    vi.spyOn(reishiApi, 'getHarnessState').mockResolvedValue(MOCK_HARNESS_STATE);
+    vi.spyOn(reishiApi, 'getRecursionStatus').mockResolvedValue(MOCK_RECURSION_STATUS);
+    const runSpy = vi
+      .spyOn(reishiApi, 'runRecursionCycle')
+      .mockResolvedValue(MOCK_CYCLE_RESULT);
+    const schedSpy = vi
+      .spyOn(reishiApi, 'configureRecursionScheduler')
+      .mockResolvedValue({ ...MOCK_RECURSION_STATUS.scheduler, running: true });
+
+    render(<HarnessView refreshToken={0} />);
+
+    expect(await screen.findByTestId('recursion-control-panel')).toBeTruthy();
+    expect(screen.getByTestId('recursion-snapshot-digest').textContent).toContain('0123456789ab');
+    expect(screen.getByTestId('recursion-prediction-calibration').textContent).toContain('0.214');
+    expect(screen.getByTestId('cpt-gain-inkling2-3.6b-osai-graft-v1')).toBeTruthy();
+    expect(screen.getByText('1.24×')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('promotion-mode-stage'));
+    fireEvent.click(screen.getByTestId('run-recursion-cycle-btn'));
+    await waitFor(() => {
+      expect(runSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ dry_run: false, promotion_mode: 'stage_only' }),
+      );
+      expect(screen.getByTestId('recursion-last-run')).toBeTruthy();
+    });
+    expect(screen.getByTestId('recursion-oos-audit').textContent).toContain('overfit_gap=0.0200');
+    expect(screen.getByTestId('recursion-checks-and-balances').textContent).toContain('2/2 passed');
+    expect(screen.getByText(/Evolved scripts\/idea_ranker\.py -> promoted k2\./)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('toggle-auto-loop-btn'));
+    await waitFor(() => {
+      expect(schedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: true, interval_sec: 300, promotion_mode: 'stage_only' }),
+      );
+    });
   });
 });
