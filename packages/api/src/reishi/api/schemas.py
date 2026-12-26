@@ -1711,6 +1711,7 @@ class LookaheadBudgetRequest(_ApiModel):
 class RecursionRunCycleRequest(_ApiModel):
     dry_run: bool = False
     promotion_mode: Literal["auto_quorum", "stage_only"] | None = None
+    skip_if_unchanged: bool = False
     auto_ingest: bool = True
     close_runs: bool = True
     synthesize_ideas: bool = True
@@ -1731,6 +1732,7 @@ class RecursionSchedulerConfigureRequest(_ApiModel):
     enabled: bool | None = None
     interval_sec: float | None = Field(default=None, ge=5.0, le=86400.0)
     promotion_mode: Literal["auto_quorum", "stage_only"] | None = None
+    skip_if_unchanged: bool = True
     auto_ingest: bool = True
     close_runs: bool = True
     synthesize_ideas: bool = True

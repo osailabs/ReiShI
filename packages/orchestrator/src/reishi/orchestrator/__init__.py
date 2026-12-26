@@ -170,13 +170,18 @@ from reishi.orchestrator.recursion import (
     score_ideas_with_active_harness,
 )
 from reishi.orchestrator.recursion_guards import (
+    DeterminismAuditReport,
     close_idea_outcomes_and_hit_rates,
     compute_input_snapshot_digest,
     compute_prediction_calibration,
     count_recent_harness_promotions_24h,
     evaluate_promotion_quorum,
+    find_active_rollback_cooldown,
     fit_and_audit_ranker_oos,
     render_evolved_idea_ranker,
+    verify_active_script_invariants,
+    verify_harness_digests,
+    verify_markdown_citations,
     verify_script_determinism_and_shadow,
 )
 from reishi.orchestrator.scoring import (
@@ -253,6 +258,7 @@ __all__ = [
     "CustomRuleOperator",
     "CustomRuleTarget",
     "DaemonTickReport",
+    "DeterminismAuditReport",
     "DistributionProfile",
     "DomainRegressionCheck",
     "EntityIntegritySummary",
@@ -361,6 +367,7 @@ __all__ = [
     "evaluate_scaling_decision",
     "evaluate_zone_b_replay",
     "export_verified_rl_trajectory",
+    "find_active_rollback_cooldown",
     "fit_and_audit_ranker_oos",
     "fit_distribution",
     "fit_power_law_frontier",
@@ -381,5 +388,8 @@ __all__ = [
     "score_ideas_with_active_harness",
     "summarize_gate_observation",
     "trigger_wsd_cooldown_via_steering",
+    "verify_active_script_invariants",
+    "verify_harness_digests",
+    "verify_markdown_citations",
     "verify_script_determinism_and_shadow",
 ]

@@ -569,14 +569,28 @@ def recurse(
             help="Stage verified Zone-B harness edits for human review instead of auto-promoting via quorum",
         ),
     ] = False,
+    skip_if_unchanged: Annotated[
+        bool,
+        typer.Option(
+            "--skip-if-unchanged",
+            help="Deterministically short-circuit if the input snapshot matches the previous output snapshot",
+        ),
+    ] = False,
+    verify_determinism: Annotated[
+        bool,
+        typer.Option(
+            "--verify-determinism",
+            help="Run non-mutating 2-pass determinism, harness digest & hash-chain ledger verification instead of mutating",
+        ),
+    ] = False,
     k_folds: Annotated[
         int,
         typer.Option("--k-folds", min=2, max=10, help="K-fold cross-validation folds for OOS ranker audit"),
     ] = 5,
     sync_literature: Annotated[bool, typer.Option("--sync-literature", help="Include adaptive arXiv literature sync")] = False,
-    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable RecursionCycleRecord JSON")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON output")] = False,
 ) -> None:
-    """Run one deterministic, quorum-guarded closed-loop RSI recursion cycle."""
+    """Run one deterministic, 8-point quorum-guarded closed-loop RSI recursion cycle (or verify determinism)."""
     from reishi.orchestrator.recursion import RecursionCycleOptions, RecursiveFeedbackEngine
 
     root = repo_root.resolve()
@@ -588,11 +602,25 @@ def recurse(
         reader = DuckDBTelemetryReader.from_config(cfg, base_dir=root)
         try:
             engine = RecursiveFeedbackEngine(cfg, db, telemetry_reader=reader, base_dir=root)
+            if verify_determinism:
+                audit = engine.verify_determinism()
+                if json_output:
+                    typer.echo(audit.model_dump_json(indent=2))
+                else:
+                    typer.echo(f"ReiShI Determinism & Ledger Audit: {audit.summary}")
+                    typer.echo(f"  Snapshot SHA-256: {audit.snapshot_digest[:16]}")
+                    for chk in audit.checks:
+                        tag_s = "PASS" if chk.passed else "FAIL"
+                        typer.echo(f"  [{tag_s}] {chk.scope}:{chk.check_id}: {chk.summary}")
+                if not audit.all_passed:
+                    raise typer.Exit(code=2)
+                return
             rec = engine.run_cycle(
                 RecursionCycleOptions(
                     trigger="cli",
                     dry_run=dry_run,
                     promotion_mode="stage_only" if stage_only else None,
+                    skip_if_unchanged=skip_if_unchanged,
                     k_folds=k_folds,
                     sync_literature=sync_literature,
                 )

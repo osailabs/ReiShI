@@ -200,12 +200,14 @@ from reishi.storage.parquet_sink import (
     TelemetrySpoolFlusher,
 )
 from reishi.storage.recursion_store import (
+    GENESIS_CYCLE_HASH,
     RECURSION_ARTIFACT_KEY,
     RECURSION_REL_PATH,
     RECURSION_SCHEMA_VERSION,
     CheckBalanceResult,
     CptLineageGain,
     IdeaSourceHitRate,
+    LedgerIntegrityReport,
     OosRankerAudit,
     PredictionCalibrationSummary,
     RecursionCycleRecord,
@@ -214,6 +216,7 @@ from reishi.storage.recursion_store import (
     RecursionStageOutcome,
     RecursionStageStatus,
     RecursionTrigger,
+    compute_cycle_record_hash,
 )
 from reishi.storage.telemetry_query import (
     ALLOWED_TELEMETRY_RELATIONS,
@@ -231,6 +234,7 @@ __all__ = [
     "CRITICAL_TABLES",
     "DEFAULT_HARNESS_FILES",
     "DOWNSAMPLE_TARGET_TABLE",
+    "GENESIS_CYCLE_HASH",
     "HARNESS_ARTIFACT_PREFIX",
     "HARNESS_EDITOR_SCOPES",
     "HARNESS_REL_DIR",
@@ -324,6 +328,7 @@ __all__ = [
     "InvalidArtifactKeyError",
     "JSONBCompat",
     "JournalEntryCreate",
+    "LedgerIntegrityReport",
     "LiteratureKnowledgeStore",
     "LocalArtifactStore",
     "LocalSemanticEmbedder",
@@ -393,6 +398,7 @@ __all__ = [
     "canonical_arxiv_id",
     "canonical_paper_id",
     "classify_mcp_tool_category",
+    "compute_cycle_record_hash",
     "compute_feedback_event_id",
     "compute_finding_event_id",
     "compute_harness_digest",

@@ -4088,6 +4088,7 @@ def create_app(
             trigger="manual_api",
             dry_run=req.dry_run,
             promotion_mode=req.promotion_mode,
+            skip_if_unchanged=req.skip_if_unchanged,
             auto_ingest=req.auto_ingest,
             close_runs=req.close_runs,
             synthesize_ideas=req.synthesize_ideas,
@@ -4105,9 +4106,15 @@ def create_app(
         )
         with reader_lock:
             rec = recursion_engine.run_cycle(opts)
-        if not req.dry_run:
+        if not req.dry_run and not rec.noop_skipped:
             api_cache.invalidate_all()
         return rec.model_dump(mode="json")
+
+    @app.post("/api/recursion/verify")
+    def verify_recursion_determinism_route() -> dict[str, Any]:
+        with reader_lock:
+            report = recursion_engine.verify_determinism()
+        return report.model_dump(mode="json")
 
     @app.post("/api/recursion/scheduler")
     def configure_recursion_scheduler_route(
@@ -4117,6 +4124,7 @@ def create_app(
             trigger="scheduler",
             dry_run=False,
             promotion_mode=payload.promotion_mode,
+            skip_if_unchanged=payload.skip_if_unchanged,
             auto_ingest=payload.auto_ingest,
             close_runs=payload.close_runs,
             synthesize_ideas=payload.synthesize_ideas,

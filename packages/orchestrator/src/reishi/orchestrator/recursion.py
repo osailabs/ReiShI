@@ -73,12 +73,16 @@ from reishi.orchestrator.multi_agent import (
     ingest_literature_batch_to_archive,
 )
 from reishi.orchestrator.recursion_guards import (
+    DeterminismAuditReport,
     close_idea_outcomes_and_hit_rates,
     compute_input_snapshot_digest,
     compute_prediction_calibration,
     count_recent_harness_promotions_24h,
     evaluate_promotion_quorum,
+    find_active_rollback_cooldown,
     fit_and_audit_ranker_oos,
+    verify_active_script_invariants,
+    verify_harness_digests,
 )
 from reishi.orchestrator.surrogate import ArchiveSurrogatePrior, compute_thread_saturation
 from reishi.storage.archive_repo import (
@@ -93,6 +97,7 @@ from reishi.storage.harness_store import (
     ChangeManifest,
     GateExpectation,
     ZoneBHarnessStore,
+    compute_harness_digest,
 )
 from reishi.storage.lineage import assess_run_lineage
 from reishi.storage.models import (
@@ -106,6 +111,7 @@ from reishi.storage.recursion_store import (
     CheckBalanceResult,
     CptLineageGain,
     IdeaSourceHitRate,
+    LedgerIntegrityReport,
     OosRankerAudit,
     PredictionCalibrationSummary,
     RecursionCycleRecord,
@@ -180,6 +186,7 @@ class RecursionCycleOptions(_StrictModel):
     trigger: RecursionTrigger = "manual_api"
     dry_run: bool = False
     promotion_mode: RecursionPromotionMode | None = None
+    skip_if_unchanged: bool = False
     auto_ingest: bool = True
     close_runs: bool = True
     synthesize_ideas: bool = True
@@ -743,6 +750,11 @@ class RecursiveFeedbackEngine:
         versions = self._harness_store.list_versions()
         protocols = self._harness_store.list_protocols()
         promos_24h = count_recent_harness_promotions_24h(self._cycle_store)
+        ledger_integrity: LedgerIntegrityReport = self._cycle_store.verify_chain()
+        cooldown_active, cooldown_cycle_id = find_active_rollback_cooldown(
+            self._cycle_store, cooldown_hours=self._cfg.rsi.rollback_cooldown_hours
+        )
+        digests_ok, _ver_count, corrupted_vers = verify_harness_digests(self._harness_store)
 
         return RecursionStatusSnapshot(
             as_of=datetime.now(UTC).isoformat(),
@@ -771,8 +783,16 @@ class RecursiveFeedbackEngine:
                 "promotions_last_24h": promos_24h,
                 "max_promotions_per_24h": self._cfg.rsi.max_harness_promotions_per_24h,
                 "max_ranker_overfit_gap": self._cfg.rsi.max_ranker_overfit_gap,
+                "max_ranker_permutation_p": self._cfg.rsi.max_ranker_permutation_p,
+                "rollback_cooldown_hours": self._cfg.rsi.rollback_cooldown_hours,
+                "rollback_cooldown_active": cooldown_active,
+                "rollback_cooldown_cycle_id": cooldown_cycle_id,
+                "max_harness_total_bytes": self._cfg.rsi.max_harness_total_bytes,
+                "harness_digests_verified": digests_ok,
+                "corrupted_harness_versions": corrupted_vers,
                 "frozen_protocol_count": len(protocols),
                 "frozen_campaigns": sorted(p.campaign_id for p in protocols),
+                "ledger_integrity": ledger_integrity.model_dump(mode="json"),
             },
             prediction_calibration=pred_cal,
             idea_source_hit_rates=hit_rates,
@@ -894,6 +914,7 @@ class RecursiveFeedbackEngine:
         *,
         dry_run: bool,
         max_ideas: int,
+        integrity_report: ArchiveIntegrityReport | None = None,
     ) -> tuple[int, int, RecursionStageOutcome]:
         if max_ideas <= 0 or self._db.role == DatabaseRole.MCP_READONLY:
             return 0, 0, RecursionStageOutcome(
@@ -1097,6 +1118,46 @@ class RecursiveFeedbackEngine:
                             "feedback_kind": "saturation_pivot",
                             "saturated_thread_id": top_sat.thread_id,
                             "pivot_axis": pivot_ax.value,
+                        },
+                    )
+                )
+
+        # 5. Critical recurring integrity findings remediation idea (bottleneck-guided)
+        if integrity_report is not None:
+            crit_by_rule: dict[str, list[str]] = {}
+            crit_title: dict[str, str] = {}
+            for finding in integrity_report.findings:
+                if (
+                    finding.severity == "critical"
+                    and finding.dismissed_as is None
+                    and finding.rule_id != "METH_SKEPTIC_AUDIT_MISSING"
+                ):
+                    crit_by_rule.setdefault(finding.rule_id, []).append(
+                        finding.short_code or finding.entity_id
+                    )
+                    crit_title.setdefault(finding.rule_id, finding.title)
+            if crit_by_rule:
+                top_rule = sorted(
+                    crit_by_rule.items(), key=lambda kv: (-len(kv[1]), kv[0])
+                )[0]
+                rule_id, affected = top_rule
+                sample_refs = ", ".join(sorted(set(affected))[:3])
+                title = f"Resolve recurring critical integrity rule {rule_id} ({len(affected)} findings)"
+                desc = (
+                    f"Integrity bottleneck feedback loop: `{rule_id}` triggered {len(affected)} active "
+                    f"critical finding(s) ({crit_title[rule_id]}; sample: {sample_refs}). Audit telemetry "
+                    "pipeline / experiment records and clear root cause so ranker evolution trust floor stays green."
+                )
+                candidates.append(
+                    (
+                        title,
+                        desc,
+                        ExperimentAxis.PRECISION_STABILITY,
+                        86,
+                        {
+                            "feedback_kind": "integrity_remediation",
+                            "rule_id": rule_id,
+                            "finding_count": len(affected),
                         },
                     )
                 )
@@ -1341,6 +1402,7 @@ class RecursiveFeedbackEngine:
             harness_service=self._harness_service,
             cycle_store=self._cycle_store,
             promotions_this_cycle=promotions_this_cycle,
+            db=self._db,
         )
 
         promoted = False
@@ -1362,7 +1424,7 @@ class RecursiveFeedbackEngine:
                     branch.branch_id,
                     decision_reason=(
                         f"Stage-only governance: passed >1 SE replay (z={verdict.primary_z:.2f}) "
-                        "and 6/6 Checks & Balances; awaiting human promotion."
+                        f"and {len(quorum_checks)}/{len(quorum_checks)} Checks & Balances; awaiting human promotion."
                     ),
                 )
         elif verdict.passed and not quorum_ok:
@@ -1561,6 +1623,7 @@ class RecursiveFeedbackEngine:
             harness_service=self._harness_service,
             cycle_store=self._cycle_store,
             promotions_this_cycle=promotions_this_cycle,
+            db=self._db,
         )
 
         promoted = False
@@ -1582,7 +1645,7 @@ class RecursiveFeedbackEngine:
                     branch.branch_id,
                     decision_reason=(
                         f"Stage-only governance: guardrails.md passed >1 SE replay "
-                        f"(z={verdict.primary_z:.2f}) and 6/6 Checks & Balances; awaiting human promotion."
+                        f"(z={verdict.primary_z:.2f}) and {len(quorum_checks)}/{len(quorum_checks)} Checks & Balances; awaiting human promotion."
                     ),
                 )
         elif verdict.passed and not quorum_ok:
@@ -1804,6 +1867,7 @@ class RecursiveFeedbackEngine:
             harness_service=self._harness_service,
             cycle_store=self._cycle_store,
             promotions_this_cycle=promotions_this_cycle,
+            db=self._db,
             integrity_report=integrity_report,
             oos_audit=oos_audit,
             max_overfit_gap_override=max_overfit_gap,
@@ -1828,7 +1892,7 @@ class RecursiveFeedbackEngine:
                     branch.branch_id,
                     decision_reason=(
                         f"Stage-only governance: passed {oos_audit.k_folds}-fold OOS >1 SE replay "
-                        f"(z={verdict.primary_z:.2f}) and 6/6 Checks & Balances; awaiting human promotion."
+                        f"(z={verdict.primary_z:.2f}) and {len(quorum_checks)}/{len(quorum_checks)} Checks & Balances; awaiting human promotion."
                     ),
                 )
         elif verdict.passed and not quorum_ok:
@@ -1851,7 +1915,7 @@ class RecursiveFeedbackEngine:
             summary_text = (
                 f"Staged scripts/idea_ranker.py branch {branch.branch_id} for human review "
                 f"({oos_audit.k_folds}-fold OOS delta={verdict.primary_delta:+.4f}, "
-                f"z={verdict.primary_z:.2f}, 6/6 quorum passed)."
+                f"z={verdict.primary_z:.2f}, {len(quorum_checks)}/{len(quorum_checks)} quorum passed)."
             )
         elif verdict.passed and not quorum_ok:
             failed_ids = [c.check_id for c in quorum_checks if c.blocking and not c.passed]
@@ -2236,44 +2300,137 @@ class RecursiveFeedbackEngine:
                 status="ok",
                 summary=f"Active harness is baseline {active.version_id}; no rollback applicable.",
             )
+        target_ver = active.parent_version_id
+
+        # Signal 1: Harness digest integrity + active script sandbox/determinism/order-invariance
+        if compute_harness_digest(active.files) != active.digest:
+            reason = (
+                f"Auto-rollback by recursion watchdog: active {active.version_id} digest mismatch "
+                "(content tamper or corruption detected)."
+            )
+            if not dry_run:
+                self._harness_service.rollback(target_ver, reason=reason, actor="recursion_watchdog")
+            return True, target_ver, RecursionStageOutcome(
+                stage="rollback_watchdog",
+                status="ok",
+                count=1,
+                summary=f"{'Would roll back' if dry_run else 'Rolled back'} {active.version_id} -> {target_ver} (digest mismatch).",
+                details={"from_version": active.version_id, "to_version": target_ver, "trigger": "digest_mismatch"},
+            )
+
+        active_script = active.files.get("scripts/idea_ranker.py", "")
+        if active_script:
+            det_ok, id_diff, order_diff, adv_ok = verify_active_script_invariants(active_script)
+            if not (det_ok and adv_ok and id_diff <= 1e-6 and order_diff <= 1e-9):
+                reason = (
+                    f"Auto-rollback by recursion watchdog: active {active.version_id} scripts/idea_ranker.py "
+                    f"failed invariant check (det={det_ok}, adv={adv_ok}, id_diff={id_diff}, order_diff={order_diff})."
+                )
+                if not dry_run:
+                    self._harness_service.rollback(target_ver, reason=reason, actor="recursion_watchdog")
+                return True, target_ver, RecursionStageOutcome(
+                    stage="rollback_watchdog",
+                    status="ok",
+                    count=1,
+                    summary=f"{'Would roll back' if dry_run else 'Rolled back'} {active.version_id} -> {target_ver} (broken ranker invariant).",
+                    details={"from_version": active.version_id, "to_version": target_ver, "trigger": "script_invariant"},
+                )
+
+        # Signal 2: Post-promotion credit accuracy degradation (<35% over >=3 branches)
         branches = self._harness_store.list_branches(limit=25)
         recent_post = [
             b
             for b in branches
             if b.parent_version_id == active.version_id and b.credit_accuracy is not None
         ]
-        if len(recent_post) < 3:
-            return False, None, RecursionStageOutcome(
-                stage="rollback_watchdog",
-                status="ok",
-                summary=f"Active {active.version_id} healthy (waiting for >=3 post-promotion credit samples).",
-            )
-        mean_acc = sum(float(b.credit_accuracy or 0.0) for b in recent_post[:5]) / len(recent_post[:5])
-        if mean_acc >= 0.35:
-            return False, None, RecursionStageOutcome(
-                stage="rollback_watchdog",
-                status="ok",
-                summary=f"Active {active.version_id} credit accuracy healthy ({mean_acc * 100:.1f}%).",
-            )
-        target_ver = active.parent_version_id
-        if not dry_run:
-            self._harness_service.rollback(
-                target_ver,
-                reason=(
-                    f"Auto-rollback by recursion watchdog: post-promotion credit accuracy dropped "
-                    f"to {mean_acc * 100:.1f}% (<35%)."
-                ),
-                actor="recursion_watchdog",
-            )
-        return True, target_ver, RecursionStageOutcome(
+        if len(recent_post) >= 3:
+            mean_acc = sum(float(b.credit_accuracy or 0.0) for b in recent_post[:5]) / len(recent_post[:5])
+            if mean_acc < 0.35:
+                if not dry_run:
+                    self._harness_service.rollback(
+                        target_ver,
+                        reason=(
+                            f"Auto-rollback by recursion watchdog: post-promotion credit accuracy dropped "
+                            f"to {mean_acc * 100:.1f}% (<35%)."
+                        ),
+                        actor="recursion_watchdog",
+                    )
+                return True, target_ver, RecursionStageOutcome(
+                    stage="rollback_watchdog",
+                    status="ok",
+                    count=1,
+                    summary=(
+                        f"{'Would roll back' if dry_run else 'Rolled back'} {active.version_id} -> {target_ver} "
+                        f"(credit accuracy={mean_acc * 100:.1f}%)."
+                    ),
+                    details={
+                        "from_version": active.version_id,
+                        "to_version": target_ver,
+                        "trigger": "credit_accuracy",
+                        "mean_credit_accuracy": mean_acc,
+                    },
+                )
+
+        # Signal 3: Post-promotion empirical experiment confirmed-rate collapse (>=40pp drop & <25%)
+        with contextlib.suppress(Exception):
+            active_ts = datetime.fromisoformat(active.created_at)
+            if active_ts.tzinfo is None:
+                active_ts = active_ts.replace(tzinfo=UTC)
+            terminal_vals = (Verdict.CONFIRMED.value, Verdict.REFUTED.value, Verdict.INVALID.value)
+            with self._db.session() as sess:
+                decided = list(
+                    sess.execute(
+                        sa.select(Experiment.verdict, Experiment.created_at).where(
+                            Experiment.verdict.in_(terminal_vals)
+                        )
+                    ).all()
+                )
+            pre_v: list[str] = []
+            post_v: list[str] = []
+            for v_str, c_ts in decided:
+                if c_ts is None:
+                    continue
+                ts_utc = c_ts if c_ts.tzinfo is not None else c_ts.replace(tzinfo=UTC)
+                if ts_utc < active_ts:
+                    pre_v.append(str(v_str))
+                else:
+                    post_v.append(str(v_str))
+            if len(pre_v) >= 4 and len(post_v) >= 4:
+                pre_rate = sum(1 for v in pre_v if v == Verdict.CONFIRMED.value) / len(pre_v)
+                post_rate = sum(1 for v in post_v if v == Verdict.CONFIRMED.value) / len(post_v)
+                if post_rate < 0.25 and (pre_rate - post_rate) >= 0.40:
+                    reason = (
+                        f"Auto-rollback by recursion watchdog: post-promotion confirmed rate collapsed "
+                        f"from {pre_rate * 100:.1f}% to {post_rate * 100:.1f}% ({len(post_v)} exps)."
+                    )
+                    if not dry_run:
+                        self._harness_service.rollback(target_ver, reason=reason, actor="recursion_watchdog")
+                    return True, target_ver, RecursionStageOutcome(
+                        stage="rollback_watchdog",
+                        status="ok",
+                        count=1,
+                        summary=(
+                            f"{'Would roll back' if dry_run else 'Rolled back'} {active.version_id} -> {target_ver} "
+                            f"(outcome collapse {pre_rate * 100:.0f}%->{post_rate * 100:.0f}%)."
+                        ),
+                        details={
+                            "from_version": active.version_id,
+                            "to_version": target_ver,
+                            "trigger": "empirical_outcome_collapse",
+                            "pre_rate": round(pre_rate, 4),
+                            "post_rate": round(post_rate, 4),
+                        },
+                    )
+
+        credit_note = (
+            f"credit={sum(float(b.credit_accuracy or 0.0) for b in recent_post[:5]) / len(recent_post[:5]) * 100:.1f}%"
+            if len(recent_post) >= 3
+            else f"{len(recent_post)}/3 post-promotion credit samples"
+        )
+        return False, None, RecursionStageOutcome(
             stage="rollback_watchdog",
             status="ok",
-            count=1,
-            summary=(
-                f"{'Would roll back' if dry_run else 'Rolled back'} {active.version_id} -> {target_ver} "
-                f"(credit accuracy={mean_acc * 100:.1f}%)."
-            ),
-            details={"from_version": active.version_id, "to_version": target_ver, "mean_credit_accuracy": mean_acc},
+            summary=f"Active {active.version_id} healthy (digest OK, ranker invariants OK, {credit_note}).",
         )
 
     def _stage_sync_literature(
@@ -2388,6 +2545,51 @@ class RecursiveFeedbackEngine:
 
         # Canonical SHA-256 input snapshot digest over deterministically sorted inputs
         input_snapshot_digest = compute_input_snapshot_digest(self._db, self._harness_store)
+        prev_cycles = self._cycle_store.list_recent(limit=1)
+        last_persisted = prev_cycles[0] if prev_cycles else None
+        external_mutation_detected = bool(
+            last_persisted is not None
+            and last_persisted.output_snapshot_digest
+            and last_persisted.output_snapshot_digest != input_snapshot_digest
+        )
+
+        # Deterministic No-Op Short-Circuit: avoid redundant churn when state is provably unchanged
+        if (
+            opts.skip_if_unchanged
+            and self._cfg.rsi.enable_noop_short_circuit
+            and auto_ingested_files == 0
+            and last_persisted is not None
+            and last_persisted.output_snapshot_digest == input_snapshot_digest
+        ):
+            stages.append(
+                RecursionStageOutcome(
+                    stage="noop_short_circuit",
+                    status="ok",
+                    count=0,
+                    summary=(
+                        f"Snapshot {input_snapshot_digest[:12]} unchanged since {last_persisted.cycle_id}; "
+                        "deterministically skipped redundant stages."
+                    ),
+                )
+            )
+            return RecursionCycleRecord(
+                cycle_id=cycle_id,
+                started_at=started_at,
+                completed_at=datetime.now(UTC).isoformat(),
+                trigger=opts.trigger,
+                dry_run=opts.dry_run,
+                promotion_mode=eff_mode,
+                input_snapshot_digest=input_snapshot_digest,
+                output_snapshot_digest=input_snapshot_digest,
+                noop_skipped=True,
+                external_mutation_detected=False,
+                harness_version_before=version_before,
+                harness_version_after=version_before,
+                stages=stages,
+                warnings=warnings,
+                errors=errors,
+            )
+
         dyn_queries = derive_dynamic_literature_queries(self._db, self._telemetry)
 
         pred_cal: PredictionCalibrationSummary | None = None
@@ -2455,7 +2657,10 @@ class RecursiveFeedbackEngine:
                     else self._cfg.rsi.max_feedback_ideas_per_cycle
                 )
                 ideas_synthesized, ideas_skipped_dup, st = self._stage_synthesize_feedback_ideas(
-                    cpt_gains, dry_run=opts.dry_run, max_ideas=max_ideas
+                    cpt_gains,
+                    dry_run=opts.dry_run,
+                    max_ideas=max_ideas,
+                    integrity_report=pre_integrity_report,
                 )
                 stages.append(st)
             except Exception as exc:
@@ -2634,6 +2839,7 @@ class RecursiveFeedbackEngine:
                 warnings.append(f"[{chk.scope}:{chk.check_id}] {chk.summary}")
 
         version_after = self._harness_store.get_active_version().version_id
+        output_snapshot_digest = compute_input_snapshot_digest(self._db, self._harness_store)
         record = RecursionCycleRecord(
             cycle_id=cycle_id,
             started_at=started_at,
@@ -2642,6 +2848,8 @@ class RecursiveFeedbackEngine:
             dry_run=opts.dry_run,
             promotion_mode=eff_mode,
             input_snapshot_digest=input_snapshot_digest,
+            output_snapshot_digest=output_snapshot_digest,
+            external_mutation_detected=external_mutation_detected,
             harness_version_before=version_before,
             harness_version_after=version_after,
             auto_ingested_files=auto_ingested_files,
@@ -2677,7 +2885,7 @@ class RecursiveFeedbackEngine:
         )
 
         if not opts.dry_run:
-            self._cycle_store.append(record)
+            record = self._cycle_store.append(record)
             if self._db.role != DatabaseRole.MCP_READONLY:
                 with contextlib.suppress(Exception):
                     self._archive.record_journal_entry(
@@ -2686,7 +2894,8 @@ class RecursiveFeedbackEngine:
                             agent_role="strategist",
                             action_type="handoff_note",
                             summary=(
-                                f"Recursion cycle {cycle_id} [{eff_mode}] (snap={input_snapshot_digest[:12]}): "
+                                f"Recursion cycle {cycle_id} [{eff_mode}] "
+                                f"(snap={input_snapshot_digest[:10]}->{output_snapshot_digest[:10]}): "
                                 f"harness {version_before}->{version_after}, audited={runs_audited}, "
                                 f"ideas=+{ideas_synthesized}, reranked={ideas_reranked}, "
                                 f"mem={memory_promoted}, guard={guardrails_promoted}, ranker={ranker_promoted}, "
@@ -2699,6 +2908,161 @@ class RecursiveFeedbackEngine:
                         )
                     )
         return record
+
+    def verify_determinism(self) -> DeterminismAuditReport:
+        """Run a non-mutating proof across hash-chained ledger, harness digests, script & 2-pass replay."""
+        checks: list[CheckBalanceResult] = []
+
+        # 1. Cryptographic hash-chain verification over cycles.jsonl
+        ledger = self._cycle_store.verify_chain()
+        checks.append(
+            CheckBalanceResult(
+                check_id="ledger_hash_chain",
+                scope="ledger",
+                passed=ledger.chain_valid,
+                blocking=True,
+                summary=(
+                    f"Hash chain intact ({ledger.chained_records} chained, "
+                    f"{ledger.legacy_unchained_records} legacy, {ledger.external_transitions} external transitions)."
+                    if ledger.chain_valid
+                    else (
+                        f"TAMPER/BREAK DETECTED: {len(ledger.tampered_record_ids)} tampered, "
+                        f"{len(ledger.broken_links)} broken links."
+                    )
+                ),
+                metrics=ledger.model_dump(mode="json"),
+            )
+        )
+
+        # 2. Canonical SHA-256 verification of every stored Zone-B harness version
+        digests_ok, ver_count, corrupted_vers = verify_harness_digests(self._harness_store)
+        checks.append(
+            CheckBalanceResult(
+                check_id="harness_version_digests",
+                scope="harness",
+                passed=digests_ok,
+                blocking=True,
+                summary=(
+                    f"All {ver_count} Zone-B harness version digest(s) verified."
+                    if digests_ok
+                    else f"Digest mismatch in harness version(s): {', '.join(corrupted_vers)}."
+                ),
+                metrics={"versions_checked": ver_count, "corrupted_versions": corrupted_vers},
+            )
+        )
+
+        # 3. Active Zone-B scripts/idea_ranker.py determinism, ID/order invariance & adversarial probe
+        active = self._harness_store.get_active_version()
+        active_script = active.files.get("scripts/idea_ranker.py", "")
+        if active_script:
+            det_ok, id_diff, order_diff, adv_ok = verify_active_script_invariants(active_script)
+            script_ok = det_ok and adv_ok and id_diff <= 1e-6 and order_diff <= 1e-9
+            script_summary = (
+                f"Active {active.version_id} scripts/idea_ranker.py passed double-exec, ID/order invariance & adversarial probes."
+                if script_ok
+                else f"Active {active.version_id} scripts/idea_ranker.py failed invariants (det={det_ok}, adv={adv_ok}, id={id_diff}, order={order_diff})."
+            )
+            script_metrics: dict[str, Any] = {
+                "version_id": active.version_id,
+                "deterministic": det_ok,
+                "adversarial_ok": adv_ok,
+                "id_invariance_max_diff": id_diff,
+                "order_invariance_max_diff": order_diff,
+            }
+        else:
+            script_ok = True
+            script_summary = f"Active {active.version_id} has no scripts/idea_ranker.py."
+            script_metrics = {"version_id": active.version_id}
+        checks.append(
+            CheckBalanceResult(
+                check_id="active_script_invariants",
+                scope="modeling",
+                passed=script_ok,
+                blocking=True,
+                summary=script_summary,
+                metrics=script_metrics,
+            )
+        )
+
+        # 4. 2-pass non-mutating dry-run determinism check
+        dry_opts = RecursionCycleOptions(
+            trigger="manual_api",
+            dry_run=True,
+            skip_if_unchanged=False,
+            auto_ingest=False,
+            sync_literature=False,
+        )
+        pass_1 = self.run_cycle(dry_opts)
+        pass_2 = self.run_cycle(dry_opts)
+
+        def _det_view(rec: RecursionCycleRecord) -> dict[str, Any]:
+            return {
+                "input_snapshot_digest": rec.input_snapshot_digest,
+                "cpt_gains": [g.model_dump(mode="json") for g in rec.cpt_gains_detected],
+                "prediction_calibration": (
+                    rec.prediction_calibration.model_dump(mode="json")
+                    if rec.prediction_calibration is not None
+                    else None
+                ),
+                "idea_source_hit_rates": [h.model_dump(mode="json") for h in rec.idea_source_hit_rates],
+                "oos_ranker_audit": (
+                    rec.oos_ranker_audit.model_dump(mode="json")
+                    if rec.oos_ranker_audit is not None
+                    else None
+                ),
+                "dynamic_literature_queries": list(rec.dynamic_literature_queries),
+                "stages": [(s.stage, s.status, s.count, s.summary) for s in rec.stages],
+            }
+
+        view_1 = _det_view(pass_1)
+        view_2 = _det_view(pass_2)
+        concurrent_external_change = pass_1.input_snapshot_digest != pass_2.input_snapshot_digest
+        two_pass_identical = view_1 == view_2
+        mismatched_keys = [k for k in view_1 if view_1[k] != view_2[k]]
+        checks.append(
+            CheckBalanceResult(
+                check_id="two_pass_dry_run_determinism",
+                scope="replay",
+                passed=two_pass_identical,
+                blocking=True,
+                summary=(
+                    f"2-pass dry-run replay bit-for-bit identical on snapshot {pass_1.input_snapshot_digest[:12]}."
+                    if two_pass_identical
+                    else (
+                        f"Snapshot mutated externally mid-audit ({pass_1.input_snapshot_digest[:10]} -> "
+                        f"{pass_2.input_snapshot_digest[:10]}); re-run when archive is quiescent."
+                        if concurrent_external_change
+                        else f"Non-determinism detected in fields: {', '.join(mismatched_keys)}."
+                    )
+                ),
+                metrics={
+                    "pass1_snapshot": pass_1.input_snapshot_digest[:16],
+                    "pass2_snapshot": pass_2.input_snapshot_digest[:16],
+                    "concurrent_external_change": concurrent_external_change,
+                    "mismatched_fields": mismatched_keys,
+                },
+            )
+        )
+
+        all_passed = all(c.passed for c in checks if c.blocking)
+        passed_n = sum(1 for c in checks if c.passed)
+        return DeterminismAuditReport(
+            verified_at=datetime.now(UTC).isoformat(),
+            all_passed=all_passed,
+            snapshot_digest=pass_2.input_snapshot_digest,
+            ledger=ledger,
+            harness_versions_checked=ver_count,
+            harness_digests_verified=digests_ok,
+            corrupted_harness_versions=corrupted_vers,
+            active_script_verified=script_ok,
+            two_pass_replay_identical=two_pass_identical,
+            checks=checks,
+            summary=(
+                f"Determinism & Ledger Audit PASSED ({passed_n}/{len(checks)} proofs verified)."
+                if all_passed
+                else f"Determinism & Ledger Audit FAILED ({passed_n}/{len(checks)} passed)."
+            ),
+        )
 
 
 class BackgroundRecursionScheduler:
@@ -2719,7 +3083,7 @@ class BackgroundRecursionScheduler:
         self._thread: threading.Thread | None = None
         self._running = False
         self._interval_sec = max(5.0, float(default_interval_sec))
-        self._options = RecursionCycleOptions(trigger="scheduler")
+        self._options = RecursionCycleOptions(trigger="scheduler", skip_if_unchanged=True)
         self._cycles_completed = 0
         self._last_started_at: str | None = None
         self._last_completed_at: str | None = None

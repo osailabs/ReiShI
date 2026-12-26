@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { reishiApi } from '../api/client';
 import type {
+  DeterminismAuditReportItem,
   RecursionCycleItem,
   RecursionCycleRequest,
   RecursionPromotionMode,
@@ -51,9 +52,11 @@ export function RecursionControlPanel({
   const [status, setStatus] = useState<RecursionStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
+  const [verifying, setVerifying] = useState(false);
   const [togglingLoop, setTogglingLoop] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastRun, setLastRun] = useState<RecursionCycleItem | null>(null);
+  const [determinismAudit, setDeterminismAudit] = useState<DeterminismAuditReportItem | null>(null);
   const [intervalSec, setIntervalSec] = useState<number>(300);
   const [promotionMode, setPromotionMode] = useState<RecursionPromotionMode>('auto_quorum');
   const modeInitializedRef = useRef(false);
@@ -121,6 +124,19 @@ export function RecursionControlPanel({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
+    }
+  };
+
+  const handleVerifyDeterminism = async () => {
+    setVerifying(true);
+    setError(null);
+    try {
+      const rep = await reishiApi.verifyRecursionDeterminism();
+      setDeterminismAudit(rep);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVerifying(false);
     }
   };
 
@@ -310,6 +326,18 @@ export function RecursionControlPanel({
 
           <button
             type="button"
+            disabled={verifying || running}
+            onClick={() => void handleVerifyDeterminism()}
+            data-testid="verify-determinism-btn"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/35 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-100 transition hover:bg-cyan-500/20 disabled:opacity-50"
+            title="Verify hash-chained ledger, Zone-B harness SHA-256 digests, script invariants & 2-pass replay determinism"
+          >
+            <Fingerprint className={`h-3.5 w-3.5 ${verifying ? 'animate-pulse' : ''}`} />
+            {verifying ? 'Verifying…' : 'Verify Determinism'}
+          </button>
+
+          <button
+            type="button"
             disabled={running}
             onClick={() => void handleRunCycle(true)}
             data-testid="dry-run-recursion-btn"
@@ -373,6 +401,37 @@ export function RecursionControlPanel({
                 <Lock className="h-3 w-3" />
                 frozen protocols: {status.governance.frozen_protocol_count ?? 0}
               </span>
+              {status.governance.ledger_integrity && (
+                <span
+                  data-testid="recursion-ledger-badge"
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
+                    status.governance.ledger_integrity.chain_valid
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                      : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                  }`}
+                >
+                  ledger:{' '}
+                  {status.governance.ledger_integrity.chain_valid
+                    ? `valid (${status.governance.ledger_integrity.chained_records} chained)`
+                    : 'TAMPERED'}
+                </span>
+              )}
+              {status.governance.harness_digests_verified !== undefined && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 ${
+                    status.governance.harness_digests_verified
+                      ? 'border-white/[0.08] bg-white/[0.03] text-slate-300'
+                      : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                  }`}
+                >
+                  digests: {status.governance.harness_digests_verified ? 'verified' : 'CORRUPT'}
+                </span>
+              )}
+              {status.governance.rollback_cooldown_active && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-amber-200">
+                  rollback cooldown ({status.governance.rollback_cooldown_hours ?? 6}h)
+                </span>
+              )}
             </>
           )}
           {status.prediction_calibration && status.prediction_calibration.n_scored > 0 && (
@@ -511,6 +570,56 @@ export function RecursionControlPanel({
         </div>
       )}
 
+      {/* Determinism & Cryptographic Ledger Proof Banner */}
+      {determinismAudit && (
+        <div
+          data-testid="recursion-determinism-audit"
+          className={`rounded-xl border p-3.5 text-xs ${
+            determinismAudit.all_passed
+              ? 'border-cyan-500/30 bg-cyan-500/[0.06]'
+              : 'border-rose-500/40 bg-rose-500/[0.08]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium text-white">
+              <Fingerprint
+                className={`h-4 w-4 shrink-0 ${
+                  determinismAudit.all_passed ? 'text-cyan-300' : 'text-rose-400'
+                }`}
+              />
+              <span>{determinismAudit.summary}</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+              <Badge tone="slate">snap:{determinismAudit.snapshot_digest.slice(0, 12)}</Badge>
+              <Badge tone={determinismAudit.ledger.chain_valid ? 'emerald' : 'rose'}>
+                chain:{determinismAudit.ledger.chain_valid ? 'intact' : 'BROKEN'}
+              </Badge>
+              <Badge tone={determinismAudit.harness_digests_verified ? 'emerald' : 'rose'}>
+                {determinismAudit.harness_versions_checked} digests
+              </Badge>
+              <Badge tone={determinismAudit.two_pass_replay_identical ? 'emerald' : 'rose'}>
+                2-pass:{determinismAudit.two_pass_replay_identical ? 'identical' : 'DIFF'}
+              </Badge>
+            </div>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {determinismAudit.checks.map((chk) => (
+              <span
+                key={`${chk.scope}-${chk.check_id}`}
+                title={chk.summary}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] ${
+                  chk.passed
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                    : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                }`}
+              >
+                {chk.passed ? '✓' : '✗'} {chk.check_id}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Latest Run Detail Banner */}
       {lastRun && (
         <div
@@ -534,7 +643,18 @@ export function RecursionControlPanel({
                 </Badge>
               )}
               {lastRun.input_snapshot_digest && (
-                <Badge tone="slate">snap:{lastRun.input_snapshot_digest.slice(0, 10)}</Badge>
+                <Badge tone="slate">
+                  snap:{lastRun.input_snapshot_digest.slice(0, 8)}
+                  {lastRun.output_snapshot_digest &&
+                  lastRun.output_snapshot_digest !== lastRun.input_snapshot_digest
+                    ? `→${lastRun.output_snapshot_digest.slice(0, 8)}`
+                    : ''}
+                </Badge>
+              )}
+              {lastRun.noop_skipped && <Badge tone="slate">no-op skipped</Badge>}
+              {lastRun.external_mutation_detected && <Badge tone="cyan">external Δ</Badge>}
+              {lastRun.record_hash && (
+                <Badge tone="slate">hash:{lastRun.record_hash.slice(0, 8)}</Badge>
               )}
               <Badge tone="cyan">audited {lastRun.runs_skeptic_audited}</Badge>
               <Badge tone="amber">ideas +{lastRun.ideas_synthesized}</Badge>
@@ -563,12 +683,42 @@ export function RecursionControlPanel({
               <span className="text-slate-400">
                 overfit_gap={lastRun.oos_ranker_audit.overfit_gap.toFixed(4)}
               </span>
+              {lastRun.oos_ranker_audit.temporal_oos_delta !== undefined &&
+                lastRun.oos_ranker_audit.temporal_oos_delta !== null && (
+                  <span className="text-sky-300">
+                    temporal={lastRun.oos_ranker_audit.temporal_oos_delta >= 0 ? '+' : ''}
+                    {lastRun.oos_ranker_audit.temporal_oos_delta.toFixed(4)}
+                  </span>
+                )}
+              {lastRun.oos_ranker_audit.permutation_p_value !== undefined &&
+                lastRun.oos_ranker_audit.permutation_p_value !== null && (
+                  <span className="text-amber-300">
+                    perm_p={lastRun.oos_ranker_audit.permutation_p_value.toFixed(4)} (B=
+                    {lastRun.oos_ranker_audit.n_permutations ?? 0})
+                  </span>
+                )}
               <span className="text-cyan-300">
                 det:{lastRun.oos_ranker_audit.deterministic_verified ? 'verified' : 'FAILED'}
               </span>
               <span className="text-slate-400">
                 id_diff={lastRun.oos_ranker_audit.id_invariance_max_diff.toExponential(1)}
               </span>
+              {lastRun.oos_ranker_audit.order_invariance_max_diff !== undefined && (
+                <span className="text-slate-400">
+                  order_diff={lastRun.oos_ranker_audit.order_invariance_max_diff.toExponential(1)}
+                </span>
+              )}
+              {lastRun.oos_ranker_audit.adversarial_inputs_passed !== undefined && (
+                <span
+                  className={
+                    lastRun.oos_ranker_audit.adversarial_inputs_passed
+                      ? 'text-emerald-300'
+                      : 'text-rose-300'
+                  }
+                >
+                  adv:{lastRun.oos_ranker_audit.adversarial_inputs_passed ? 'ok' : 'FAIL'}
+                </span>
+              )}
               {lastRun.oos_ranker_audit.shadow_rank_spearman !== null && (
                 <span className="text-violet-300">
                   shadow_rho={lastRun.oos_ranker_audit.shadow_rank_spearman.toFixed(3)}
@@ -638,6 +788,12 @@ export function RecursionControlPanel({
                 </div>
                 <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-400">
                   {c.promotion_mode && <Badge tone="slate">{c.promotion_mode}</Badge>}
+                  {c.noop_skipped && <Badge tone="slate">no-op</Badge>}
+                  {c.record_hash && (
+                    <span className="text-slate-500" title={`SHA-256 record hash: ${c.record_hash}`}>
+                      #{c.record_hash.slice(0, 8)}
+                    </span>
+                  )}
                   {c.checks_and_balances && c.checks_and_balances.length > 0 && (
                     <Badge
                       tone={

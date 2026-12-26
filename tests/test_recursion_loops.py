@@ -27,6 +27,10 @@ from reishi.orchestrator.recursion import (
     detect_cpt_checkpoint_gains,
     score_ideas_with_active_harness,
 )
+from reishi.orchestrator.recursion_guards import (
+    evaluate_promotion_quorum,
+    verify_markdown_citations,
+)
 from reishi.storage.archive_repo import (
     ArchiveRepository,
     DatasetSnapshotCreate,
@@ -369,6 +373,9 @@ def test_closed_loop_recursion_evolves_harness_closes_runs_and_exports_rsi(tmp_p
 
         assert rec.errors == []
         assert len(rec.input_snapshot_digest) == 64
+        assert len(rec.output_snapshot_digest) == 64
+        assert len(rec.record_hash) == 64
+        assert rec.prev_cycle_hash == "0" * 64
         assert rec.promotion_mode == "auto_quorum"
         assert rec.runs_skeptic_audited >= 4
         assert len(rec.cpt_gains_detected) == 1
@@ -383,12 +390,18 @@ def test_closed_loop_recursion_evolves_harness_closes_runs_and_exports_rsi(tmp_p
         assert rec.ranker_promoted is True
         assert rec.oos_ranker_audit is not None
         assert rec.oos_ranker_audit.deterministic_verified is True
+        assert rec.oos_ranker_audit.adversarial_inputs_passed is True
         assert rec.oos_ranker_audit.id_invariance_max_diff <= 1e-6
+        assert rec.oos_ranker_audit.order_invariance_max_diff == 0.0
         assert rec.oos_ranker_audit.oos_z > 1.0
         assert rec.oos_ranker_audit.overfit_gap <= cfg.rsi.max_ranker_overfit_gap
+        assert (
+            rec.oos_ranker_audit.permutation_p_value is not None
+            and rec.oos_ranker_audit.permutation_p_value <= cfg.rsi.max_ranker_permutation_p
+        )
         assert rec.prediction_calibration is not None
         assert rec.prediction_calibration.n_scored == 8
-        assert len(rec.checks_and_balances) >= 18
+        assert len(rec.checks_and_balances) >= 24
         assert all(c.passed for c in rec.checks_and_balances)
         assert rec.harness_version_before == "h0"
         assert rec.harness_version_after != "h0"
@@ -715,3 +728,242 @@ def test_recursion_checks_and_balances_circuit_breakers(tmp_path: Path) -> None:
     finally:
         reader_t.close()
         db_t.dispose()
+
+
+def test_cryptographic_ledger_tamper_detection_noop_and_determinism_audit(tmp_path: Path) -> None:
+    """Verify hash-chained ledger tamper detection, no-op short-circuit, and 2-pass determinism audit."""
+    cfg = _make_cfg(tmp_path)
+    db, reader = _seed_rich_archive(cfg, tmp_path)
+    try:
+        engine = RecursiveFeedbackEngine(cfg, db, telemetry_reader=reader, base_dir=tmp_path)
+        rec1 = engine.run_cycle(
+            RecursionCycleOptions(auto_ingest=False, sync_literature=False)
+        )
+        assert rec1.record_hash and len(rec1.record_hash) == 64
+        assert rec1.prev_cycle_hash == "0" * 64
+        assert rec1.output_snapshot_digest and len(rec1.output_snapshot_digest) == 64
+
+        # Second cycle with skip_if_unchanged=True short-circuits deterministically on identical snapshot
+        rec_noop = engine.run_cycle(
+            RecursionCycleOptions(
+                auto_ingest=False,
+                sync_literature=False,
+                skip_if_unchanged=True,
+            )
+        )
+        assert rec_noop.noop_skipped is True
+        assert rec_noop.input_snapshot_digest == rec1.output_snapshot_digest
+        assert len(engine.cycle_store.list_recent(limit=20)) == 1
+
+        # Second real cycle links prev_cycle_hash to rec1.record_hash
+        rec2 = engine.run_cycle(
+            RecursionCycleOptions(
+                auto_ingest=False,
+                sync_literature=False,
+                skip_if_unchanged=False,
+            )
+        )
+        assert rec2.prev_cycle_hash == rec1.record_hash
+        assert rec2.record_hash and rec2.record_hash != rec1.record_hash
+
+        # Full non-mutating determinism & ledger proof must pass across all 4 checks
+        audit = engine.verify_determinism()
+        assert audit.all_passed is True
+        assert audit.ledger.chain_valid is True
+        assert audit.ledger.chained_records == 2
+        assert audit.harness_digests_verified is True
+        assert audit.active_script_verified is True
+        assert audit.two_pass_replay_identical is True
+    finally:
+        reader.close()
+        db.dispose()
+
+    # Verify REST POST /api/recursion/verify and MCP get_recursion_status(verify_determinism=True)
+    app = create_app(cfg, base_dir=tmp_path)
+    with TestClient(app) as client:
+        v_resp = client.post("/api/recursion/verify")
+        assert v_resp.status_code == 200
+        v_json = v_resp.json()
+        assert v_json["all_passed"] is True
+        assert v_json["ledger"]["chain_valid"] is True
+
+    with ReishiMcpService(cfg, base_dir=tmp_path) as svc:
+        st = svc.get_recursion_status(cycle_limit=5, verify_determinism=True)
+        assert st["determinism_audit"]["all_passed"] is True
+        assert st["governance"]["ledger_integrity"]["chain_valid"] is True
+
+    # Tamper 1 field in cycles.jsonl -> verify_chain & verify_determinism MUST catch it!
+    db2 = DatabaseManager.from_config(cfg, role=DatabaseRole.ORCHESTRATOR, base_dir=tmp_path)
+    reader2 = DuckDBTelemetryReader.from_config(cfg, base_dir=tmp_path)
+    try:
+        engine2 = RecursiveFeedbackEngine(cfg, db2, telemetry_reader=reader2, base_dir=tmp_path)
+        log_path = engine2.cycle_store.log_path
+        tampered_text = log_path.read_text(encoding="utf-8").replace(
+            '"ideas_synthesized":' + str(rec1.ideas_synthesized),
+            '"ideas_synthesized":999',
+            1,
+        )
+        log_path.write_text(tampered_text, encoding="utf-8")
+
+        broken_ledger = engine2.cycle_store.verify_chain()
+        assert broken_ledger.chain_valid is False
+        assert rec1.cycle_id in broken_ledger.tampered_record_ids
+
+        broken_audit = engine2.verify_determinism()
+        assert broken_audit.all_passed is False
+        assert any(
+            c.check_id == "ledger_hash_chain" and not c.passed for c in broken_audit.checks
+        )
+    finally:
+        reader2.close()
+        db2.dispose()
+
+
+def test_anti_oscillation_cooldown_citation_grounding_and_watchdog_invariants(tmp_path: Path) -> None:
+    """Verify citation grounding, bloat cap, anti-oscillation cooldown & watchdog script rollback."""
+    cfg = _make_cfg(tmp_path)
+    db, reader = _seed_rich_archive(cfg, tmp_path)
+    try:
+        engine = RecursiveFeedbackEngine(cfg, db, telemetry_reader=reader, base_dir=tmp_path)
+        hsvc = HarnessEvolutionService(
+            cfg, db, telemetry_reader=reader, base_dir=tmp_path, harness_store=engine.harness_store
+        )
+
+        # 1. Ungrounded citation check: citing non-existent EXP-9999 must fail citation grounding
+        active = engine.harness_store.get_active_version()
+        fake_mem = active.files["memory.md"] + "\n- [Confirmed · EXP-9999] Fabricated win.\n"
+        prop_fake = hsvc.propose_edit(
+            scope="planning",
+            file_updates={"memory.md": fake_mem},
+            change_manifest=ChangeManifest(
+                mechanism="Test citation grounding against EXP-9999 bootstrap evidence.",
+                change="Append ungrounded EXP-9999 bullet.",
+                components=["memory.md"],
+                expected={
+                    "evidence_coverage": GateExpectation(
+                        direction="raise", size="+1", why="test citation check"
+                    )
+                },
+            ),
+            run_shuffled_audit=False,
+        )
+        assert prop_fake.accepted_for_replay
+        cite_ok, missing = verify_markdown_citations(db, prop_fake.branch)
+        assert cite_ok is False
+        assert "EXP-9999" in missing
+        quorum_ok, checks = evaluate_promotion_quorum(
+            scope="planning",
+            branch=prop_fake.branch,
+            cfg=cfg,
+            harness_service=hsvc,
+            cycle_store=engine.cycle_store,
+            promotions_this_cycle=0,
+            db=db,
+        )
+        assert quorum_ok is False
+        assert any(
+            c.check_id == "temporal_and_citation_validity" and not c.passed for c in checks
+        )
+
+        # 2. Bloat ceiling check: shrink max_harness_total_bytes below actual harness size
+        tiny_cfg = cfg.model_copy(
+            update={"rsi": cfg.rsi.model_copy(update={"max_harness_total_bytes": 4_096})}
+        )
+        # Note: default harness is ~4KB; pad memory.md slightly past 4096B to trigger cap cleanly
+        bloated_mem = active.files["memory.md"] + "\n" + ("- Valid note.\n" * 60)
+        prop_bloat = hsvc.propose_edit(
+            scope="planning",
+            file_updates={"memory.md": bloated_mem},
+            change_manifest=ChangeManifest(
+                mechanism="Test bootstrap bloat ceiling guard.",
+                change="Pad memory.md above 4096 total bytes.",
+                components=["memory.md"],
+                expected={
+                    "evidence_coverage": GateExpectation(
+                        direction="raise", size="+1", why="test bloat guard"
+                    )
+                },
+            ),
+            run_shuffled_audit=False,
+        )
+        if prop_bloat.accepted_for_replay:
+            bloat_ok, bloat_checks = evaluate_promotion_quorum(
+                scope="planning",
+                branch=prop_bloat.branch,
+                cfg=tiny_cfg,
+                harness_service=hsvc,
+                cycle_store=engine.cycle_store,
+                promotions_this_cycle=0,
+                db=db,
+            )
+            assert bloat_ok is False
+            assert any(
+                c.check_id == "diff_blast_radius" and not c.passed for c in bloat_checks
+            )
+
+        # 3. Promote a broken order-dependent ranker via force=True, then verify 3-signal watchdog
+        #    automatically detects the broken invariant, rolls back, AND triggers post-rollback cooldown!
+        order_dependent_script = (
+            '"""Order-dependent broken ranker for watchdog test."""\n\n'
+            "from __future__ import annotations\n"
+            "from typing import Any\n\n"
+            "def score_candidates(items: list[dict[str, Any]], context: dict[str, Any] | None = None) -> list[float]:\n"
+            "    return [float(idx) for idx, _ in enumerate(items)]\n"
+        )
+        prop_bad = hsvc.propose_edit(
+            scope="modeling",
+            file_updates={"scripts/idea_ranker.py": order_dependent_script},
+            change_manifest=ChangeManifest(
+                mechanism="Bootstrap watchdog test injecting order-dependent ranker.",
+                change="Inject index-dependent score_candidates.",
+                components=["scripts/idea_ranker.py"],
+                expected={
+                    "ranking_concordance": GateExpectation(
+                        direction="raise", size="+0.1", why="watchdog test"
+                    )
+                },
+            ),
+            run_shuffled_audit=False,
+        )
+        assert prop_bad.accepted_for_replay
+        bad_ver, _ = hsvc.promote_candidate(prop_bad.branch.branch_id, actor="test", force=True)
+        assert engine.harness_store.get_active_version().version_id == bad_ver.version_id
+
+        rb_rec = engine.run_cycle(
+            RecursionCycleOptions(
+                auto_ingest=False,
+                close_runs=False,
+                synthesize_ideas=False,
+                distill_memory=False,
+                distill_guardrails=False,
+                evolve_ranker=False,
+                calibrate_integrity=False,
+                rerank_inbox=False,
+                rollback_watchdog=True,
+            )
+        )
+        assert rb_rec.harness_rolled_back is True
+        assert rb_rec.rollback_target_version == "h0"
+        assert engine.harness_store.get_active_version().version_id == "h0"
+
+        # 4. Now during post-rollback cooldown, auto-promotion MUST be blocked by anti_oscillation_cooldown!
+        post_rb_rec = engine.run_cycle(
+            RecursionCycleOptions(
+                promotion_mode="auto_quorum",
+                auto_ingest=False,
+                sync_literature=False,
+            )
+        )
+        assert post_rb_rec.harness_version_after == "h0"
+        assert post_rb_rec.memory_promoted is False
+        assert post_rb_rec.guardrails_promoted is False
+        assert post_rb_rec.ranker_promoted is False
+        osc_fails = [
+            c
+            for c in post_rb_rec.checks_and_balances
+            if c.check_id == "anti_oscillation_cooldown" and not c.passed
+        ]
+        assert len(osc_fails) >= 2
+    finally:
+        reader.close()
+        db.dispose()

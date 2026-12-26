@@ -4807,13 +4807,20 @@ class ReishiMcpService:
             base_dir=self.base_dir,
         )
 
-    def get_recursion_status(self, *, cycle_limit: int = 15) -> dict[str, Any]:
-        """Inspect all closed-loop recursion signals, CPT gains, active harness & cycle log."""
-        return (
-            self._get_recursion_engine(write=False)
-            .get_status(cycle_limit=max(1, min(cycle_limit, 100)))
-            .model_dump(mode="json")
+    def get_recursion_status(
+        self,
+        *,
+        cycle_limit: int = 15,
+        verify_determinism: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect closed-loop recursion signals, ledger chain, and optional 2-pass determinism audit."""
+        engine = self._get_recursion_engine(write=False)
+        payload = engine.get_status(cycle_limit=max(1, min(cycle_limit, 100))).model_dump(
+            mode="json"
         )
+        if verify_determinism:
+            payload["determinism_audit"] = engine.verify_determinism().model_dump(mode="json")
+        return payload
 
     def run_recursion_cycle(
         self,
@@ -4821,6 +4828,7 @@ class ReishiMcpService:
         idempotency_key: str,
         dry_run: bool = False,
         promotion_mode: Literal["auto_quorum", "stage_only"] | None = None,
+        skip_if_unchanged: bool = False,
         auto_ingest: bool = True,
         close_runs: bool = True,
         synthesize_ideas: bool = True,
@@ -4846,6 +4854,7 @@ class ReishiMcpService:
             trigger="mcp",
             dry_run=dry_run,
             promotion_mode=promotion_mode,
+            skip_if_unchanged=skip_if_unchanged,
             auto_ingest=auto_ingest,
             close_runs=close_runs,
             synthesize_ideas=synthesize_ideas,

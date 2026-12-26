@@ -1879,10 +1879,40 @@ export interface OosRankerAuditItem {
   oos_z: number;
   in_sample_delta: number;
   overfit_gap: number;
+  temporal_oos_delta?: number | null;
+  permutation_p_value?: number | null;
+  n_permutations?: number;
   deterministic_verified: boolean;
   id_invariance_max_diff: number;
+  order_invariance_max_diff?: number;
+  adversarial_inputs_passed?: boolean;
   shadow_rank_spearman: number | null;
   shadow_top1_changed: boolean;
+}
+
+export interface LedgerIntegrityReportItem {
+  total_records: number;
+  chained_records: number;
+  legacy_unchained_records: number;
+  chain_valid: boolean;
+  broken_links: string[];
+  tampered_record_ids: string[];
+  external_transitions: number;
+  latest_record_hash: string;
+}
+
+export interface DeterminismAuditReportItem {
+  verified_at: string;
+  all_passed: boolean;
+  snapshot_digest: string;
+  ledger: LedgerIntegrityReportItem;
+  harness_versions_checked: number;
+  harness_digests_verified: boolean;
+  corrupted_harness_versions: string[];
+  active_script_verified: boolean;
+  two_pass_replay_identical: boolean;
+  checks: CheckBalanceResultItem[];
+  summary: string;
 }
 
 export interface RecursionCycleItem {
@@ -1894,6 +1924,11 @@ export interface RecursionCycleItem {
   dry_run: boolean;
   promotion_mode?: RecursionPromotionMode;
   input_snapshot_digest?: string;
+  output_snapshot_digest?: string;
+  prev_cycle_hash?: string;
+  record_hash?: string;
+  noop_skipped?: boolean;
+  external_mutation_detected?: boolean;
   harness_version_before: string;
   harness_version_after: string;
   auto_ingested_files: number;
@@ -1941,6 +1976,7 @@ export interface ActiveHarnessGuidanceItem {
 export interface RecursionCycleRequest {
   dry_run?: boolean;
   promotion_mode?: RecursionPromotionMode;
+  skip_if_unchanged?: boolean;
   auto_ingest?: boolean;
   close_runs?: boolean;
   synthesize_ideas?: boolean;
@@ -1973,8 +2009,16 @@ export interface RecursionGovernanceSummary {
   promotions_last_24h?: number;
   max_promotions_per_24h?: number;
   max_ranker_overfit_gap?: number;
+  max_ranker_permutation_p?: number;
+  rollback_cooldown_hours?: number;
+  rollback_cooldown_active?: boolean;
+  rollback_cooldown_cycle_id?: string | null;
+  max_harness_total_bytes?: number;
+  harness_digests_verified?: boolean;
+  corrupted_harness_versions?: string[];
   frozen_protocol_count?: number;
   frozen_campaigns?: string[];
+  ledger_integrity?: LedgerIntegrityReportItem;
 }
 
 export interface RecursionStatusResponse {

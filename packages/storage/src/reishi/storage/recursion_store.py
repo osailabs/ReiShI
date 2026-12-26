@@ -19,11 +19,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from reishi.common.config import ReishiConfig
 from reishi.common.enums import StorageMode
 from reishi.common.paths import atomic_write_text, resolve_path
+from reishi.common.provenance import compute_sha256_hex
 from reishi.storage.artifacts import ArtifactStore, RetentionPolicy, create_artifact_store
 
 RECURSION_SCHEMA_VERSION = "reishi.recursion_cycle.v1"
 RECURSION_REL_PATH = "data/recursion/cycles.jsonl"
 RECURSION_ARTIFACT_KEY = "recursion/cycles.jsonl"
+GENESIS_CYCLE_HASH = "0" * 64
 
 RecursionTrigger = Literal["manual_api", "mcp", "daemon_tick", "scheduler", "cli"]
 RecursionStageStatus = Literal["ok", "skipped", "error"]
@@ -66,7 +68,7 @@ class IdeaSourceHitRate(_StrictModel):
 
 
 class OosRankerAudit(_StrictModel):
-    """Out-of-sample cross-validated + deterministic replay audit for `scripts/idea_ranker.py`."""
+    """Out-of-sample cross-validated + temporal + permutation + deterministic replay audit."""
 
     k_folds: int = Field(default=5, ge=2)
     n_samples: int = Field(default=0, ge=0)
@@ -77,10 +79,28 @@ class OosRankerAudit(_StrictModel):
     oos_z: float = 0.0
     in_sample_delta: float = 0.0
     overfit_gap: float = 0.0
+    temporal_oos_delta: float | None = None
+    permutation_p_value: float | None = None
+    n_permutations: int = Field(default=0, ge=0)
     deterministic_verified: bool = False
     id_invariance_max_diff: float = Field(default=0.0, ge=0.0)
+    order_invariance_max_diff: float = Field(default=0.0, ge=0.0)
+    adversarial_inputs_passed: bool = True
     shadow_rank_spearman: float | None = None
     shadow_top1_changed: bool = False
+
+
+class LedgerIntegrityReport(_StrictModel):
+    """Cryptographic hash-chain & state-transition verification over `cycles.jsonl`."""
+
+    total_records: int = Field(default=0, ge=0)
+    chained_records: int = Field(default=0, ge=0)
+    legacy_unchained_records: int = Field(default=0, ge=0)
+    chain_valid: bool = True
+    broken_links: list[str] = Field(default_factory=list)
+    tampered_record_ids: list[str] = Field(default_factory=list)
+    external_transitions: int = Field(default=0, ge=0)
+    latest_record_hash: str = ""
 
 
 class RecursionStageOutcome(_StrictModel):
@@ -121,6 +141,11 @@ class RecursionCycleRecord(_StrictModel):
     dry_run: bool = False
     promotion_mode: RecursionPromotionMode = "auto_quorum"
     input_snapshot_digest: str = ""
+    output_snapshot_digest: str = ""
+    prev_cycle_hash: str = ""
+    record_hash: str = ""
+    noop_skipped: bool = False
+    external_mutation_detected: bool = False
     harness_version_before: str = "h0"
     harness_version_after: str = "h0"
     auto_ingested_files: int = Field(default=0, ge=0)
@@ -153,6 +178,13 @@ class RecursionCycleRecord(_StrictModel):
     stages: list[RecursionStageOutcome] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+
+
+def compute_cycle_record_hash(record: RecursionCycleRecord) -> str:
+    """Compute canonical SHA-256 tamper-evidence hash over a `RecursionCycleRecord`."""
+    payload = record.model_dump(mode="json", exclude={"record_hash"})
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return compute_sha256_hex(blob)
 
 
 class RecursionCycleStore:
@@ -221,11 +253,80 @@ class RecursionCycleStore:
             return []
         return list(reversed(records[-limit:]))
 
-    def append(self, record: RecursionCycleRecord) -> RecursionCycleRecord:
-        """Atomically append a cycle record locally and mirror to remote S3 when enabled."""
+    def verify_chain(self) -> LedgerIntegrityReport:
+        """Verify tamper-evident cryptographic hash chain & snapshot continuity."""
         with self._lock:
             records = self._read_lines()
-            records.append(record)
+
+        if not records:
+            return LedgerIntegrityReport(total_records=0, chain_valid=True)
+
+        legacy = 0
+        chained = 0
+        broken_links: list[str] = []
+        tampered: list[str] = []
+        external_transitions = 0
+        expected_prev: str | None = None
+        latest_hash = ""
+        prev_output_digest = ""
+
+        for idx, rec in enumerate(records):
+            if (
+                idx > 0
+                and prev_output_digest
+                and rec.input_snapshot_digest
+                and rec.input_snapshot_digest != prev_output_digest
+            ):
+                external_transitions += 1
+            if rec.output_snapshot_digest:
+                prev_output_digest = rec.output_snapshot_digest
+
+            if not rec.record_hash:
+                if chained > 0:
+                    # An unhashed record appearing AFTER hash-chaining began is tampering!
+                    tampered.append(rec.cycle_id)
+                else:
+                    legacy += 1
+                continue
+
+            chained += 1
+            recomputed = compute_cycle_record_hash(rec)
+            if recomputed != rec.record_hash:
+                tampered.append(rec.cycle_id)
+
+            if expected_prev is None:
+                if rec.prev_cycle_hash not in {"", GENESIS_CYCLE_HASH}:
+                    broken_links.append(
+                        f"{rec.cycle_id}: unexpected initial prev_cycle_hash={rec.prev_cycle_hash[:12]}"
+                    )
+            elif rec.prev_cycle_hash != expected_prev:
+                broken_links.append(
+                    f"{rec.cycle_id}: expected prev={expected_prev[:12]}, got {rec.prev_cycle_hash[:12]}"
+                )
+            expected_prev = rec.record_hash
+            latest_hash = rec.record_hash
+
+        return LedgerIntegrityReport(
+            total_records=len(records),
+            chained_records=chained,
+            legacy_unchained_records=legacy,
+            chain_valid=(not broken_links and not tampered),
+            broken_links=broken_links,
+            tampered_record_ids=tampered,
+            external_transitions=external_transitions,
+            latest_record_hash=latest_hash,
+        )
+
+    def append(self, record: RecursionCycleRecord) -> RecursionCycleRecord:
+        """Atomically hash-chain and append a cycle record locally and mirror to S3."""
+        with self._lock:
+            records = self._read_lines()
+            prev_hash = GENESIS_CYCLE_HASH
+            if records and records[-1].record_hash:
+                prev_hash = records[-1].record_hash
+            sealed = record.model_copy(update={"prev_cycle_hash": prev_hash, "record_hash": ""})
+            sealed = sealed.model_copy(update={"record_hash": compute_cycle_record_hash(sealed)})
+            records.append(sealed)
             if len(records) > self._max_retained:
                 records = records[-self._max_retained :]
             payload = (
@@ -245,16 +346,18 @@ class RecursionCycleStore:
                         kind="recursion_cycle_log",
                         metadata={"schema_version": RECURSION_SCHEMA_VERSION},
                     )
-        return record
+        return sealed
 
 
 __all__ = [
+    "GENESIS_CYCLE_HASH",
     "RECURSION_ARTIFACT_KEY",
     "RECURSION_REL_PATH",
     "RECURSION_SCHEMA_VERSION",
     "CheckBalanceResult",
     "CptLineageGain",
     "IdeaSourceHitRate",
+    "LedgerIntegrityReport",
     "OosRankerAudit",
     "PredictionCalibrationSummary",
     "RecursionCycleRecord",
@@ -263,4 +366,5 @@ __all__ = [
     "RecursionStageOutcome",
     "RecursionStageStatus",
     "RecursionTrigger",
+    "compute_cycle_record_hash",
 ]

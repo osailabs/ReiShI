@@ -2363,29 +2363,36 @@ def create_mcp_server(
     @server.tool(
         description=(
             "Inspect live closed-loop RSI recursion status: active Zone-B harness guidance, "
-            "CPT checkpoint compute-multiplier gains, pending feedback signals, adaptive arXiv queries, "
-            "and recent recursion cycle history."
+            "CPT checkpoint compute-multiplier gains, pending feedback signals, hash-chained ledger health, "
+            "adaptive arXiv queries, recent cycle history, and optional 2-pass determinism & ledger verification."
         )
     )
     def get_recursion_status(
         cycle_limit: int = 15,
+        verify_determinism: bool = False,
     ) -> list[types.TextContent]:
-        return _text_block(svc.get_recursion_status(cycle_limit=cycle_limit))
+        return _text_block(
+            svc.get_recursion_status(
+                cycle_limit=cycle_limit,
+                verify_determinism=verify_determinism,
+            )
+        )
 
     @server.tool(
         description=(
-            "Execute a deterministic, quorum-guarded closed-loop RSI recursion cycle: auto-ingest, "
+            "Execute a deterministic, 8-point quorum-guarded closed-loop RSI recursion cycle: auto-ingest, "
             "Skeptic audit backfill & CPT gain detection, idea outcome closure & source hit-rate calibration, "
-            "prior-art-gated feedback idea synthesis, Zone-B memory.md & guardrails.md distillation, "
-            "K-fold out-of-sample scripts/idea_ranker.py evolution with 6-point Checks & Balances quorum "
-            "(or stage_only human review), bidirectional integrity calibration + incident rule mining, "
-            "surrogate + calibrated Zone-B inbox re-ranking, and post-promotion rollback watchdog."
+            "prior-art-gated feedback idea synthesis, Zone-B memory.md & guardrails.md distillation with "
+            "citation grounding, K-fold + temporal + permutation-tested scripts/idea_ranker.py evolution "
+            "(auto_quorum or stage_only), anti-oscillation cooldown, bidirectional integrity calibration + "
+            "incident rule mining, surrogate + calibrated inbox re-ranking, and 3-signal rollback watchdog."
         )
     )
     def run_recursion_cycle(
         idempotency_key: str,
         dry_run: bool = False,
         promotion_mode: Literal["auto_quorum", "stage_only"] | None = None,
+        skip_if_unchanged: bool = False,
         auto_ingest: bool = True,
         close_runs: bool = True,
         synthesize_ideas: bool = True,
@@ -2406,6 +2413,7 @@ def create_mcp_server(
                 idempotency_key=idempotency_key,
                 dry_run=dry_run,
                 promotion_mode=promotion_mode,
+                skip_if_unchanged=skip_if_unchanged,
                 auto_ingest=auto_ingest,
                 close_runs=close_runs,
                 synthesize_ideas=synthesize_ideas,

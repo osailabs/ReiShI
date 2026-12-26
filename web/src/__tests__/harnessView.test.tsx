@@ -56,8 +56,22 @@ const MOCK_RECURSION_STATUS: RecursionStatusResponse = {
     promotions_last_24h: 1,
     max_promotions_per_24h: 6,
     max_ranker_overfit_gap: 0.2,
+    max_ranker_permutation_p: 0.15,
+    rollback_cooldown_hours: 6,
+    rollback_cooldown_active: false,
+    harness_digests_verified: true,
     frozen_protocol_count: 0,
     frozen_campaigns: [],
+    ledger_integrity: {
+      total_records: 2,
+      chained_records: 2,
+      legacy_unchained_records: 0,
+      chain_valid: true,
+      broken_links: [],
+      tampered_record_ids: [],
+      external_transitions: 1,
+      latest_record_hash: 'deadbeef1234567890',
+    },
   },
   prediction_calibration: {
     n_scored: 8,
@@ -134,8 +148,13 @@ const MOCK_CYCLE_RESULT: RecursionCycleItem = {
     oos_z: 3.75,
     in_sample_delta: 0.32,
     overfit_gap: 0.02,
+    temporal_oos_delta: 0.25,
+    permutation_p_value: 0.005,
+    n_permutations: 200,
     deterministic_verified: true,
     id_invariance_max_diff: 0,
+    order_invariance_max_diff: 0,
+    adversarial_inputs_passed: true,
     shadow_rank_spearman: 0.82,
     shadow_top1_changed: false,
   },
@@ -404,6 +423,45 @@ describe('HarnessView', () => {
     const runSpy = vi
       .spyOn(reishiApi, 'runRecursionCycle')
       .mockResolvedValue(MOCK_CYCLE_RESULT);
+    const verifySpy = vi.spyOn(reishiApi, 'verifyRecursionDeterminism').mockResolvedValue({
+      verified_at: '2026-12-25T19:00:00Z',
+      all_passed: true,
+      snapshot_digest: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      ledger: {
+        total_records: 2,
+        chained_records: 2,
+        legacy_unchained_records: 0,
+        chain_valid: true,
+        broken_links: [],
+        tampered_record_ids: [],
+        external_transitions: 1,
+        latest_record_hash: 'deadbeef1234567890',
+      },
+      harness_versions_checked: 2,
+      harness_digests_verified: true,
+      corrupted_harness_versions: [],
+      active_script_verified: true,
+      two_pass_replay_identical: true,
+      checks: [
+        {
+          check_id: 'ledger_hash_chain',
+          scope: 'ledger',
+          passed: true,
+          blocking: true,
+          summary: 'Hash chain intact.',
+          metrics: {},
+        },
+        {
+          check_id: 'two_pass_dry_run_determinism',
+          scope: 'replay',
+          passed: true,
+          blocking: true,
+          summary: '2-pass dry-run identical.',
+          metrics: {},
+        },
+      ],
+      summary: 'Determinism & Ledger Audit PASSED (2/2 proofs verified).',
+    });
     const schedSpy = vi
       .spyOn(reishiApi, 'configureRecursionScheduler')
       .mockResolvedValue({ ...MOCK_RECURSION_STATUS.scheduler, running: true });
@@ -412,9 +470,19 @@ describe('HarnessView', () => {
 
     expect(await screen.findByTestId('recursion-control-panel')).toBeTruthy();
     expect(screen.getByTestId('recursion-snapshot-digest').textContent).toContain('0123456789ab');
+    expect(screen.getByTestId('recursion-ledger-badge').textContent).toContain('valid (2 chained)');
     expect(screen.getByTestId('recursion-prediction-calibration').textContent).toContain('0.214');
     expect(screen.getByTestId('cpt-gain-inkling2-3.6b-osai-graft-v1')).toBeTruthy();
     expect(screen.getByText('1.24×')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('verify-determinism-btn'));
+    await waitFor(() => {
+      expect(verifySpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('recursion-determinism-audit')).toBeTruthy();
+    });
+    expect(screen.getByTestId('recursion-determinism-audit').textContent).toContain(
+      'Determinism & Ledger Audit PASSED',
+    );
 
     fireEvent.click(screen.getByTestId('promotion-mode-stage'));
     fireEvent.click(screen.getByTestId('run-recursion-cycle-btn'));
@@ -425,6 +493,7 @@ describe('HarnessView', () => {
       expect(screen.getByTestId('recursion-last-run')).toBeTruthy();
     });
     expect(screen.getByTestId('recursion-oos-audit').textContent).toContain('overfit_gap=0.0200');
+    expect(screen.getByTestId('recursion-oos-audit').textContent).toContain('perm_p=0.0050');
     expect(screen.getByTestId('recursion-checks-and-balances').textContent).toContain('2/2 passed');
     expect(screen.getByText(/Evolved scripts\/idea_ranker\.py -> promoted k2\./)).toBeTruthy();
 

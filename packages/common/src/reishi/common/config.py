@@ -296,6 +296,10 @@ class RSIConfig(_StrictModel):
     recursion_promotion_mode: Literal["auto_quorum", "stage_only"] = "auto_quorum"
     max_harness_promotions_per_24h: int = Field(default=6, ge=1, le=50)
     max_ranker_overfit_gap: float = Field(default=0.20, ge=0.0, le=1.0)
+    max_ranker_permutation_p: float = Field(default=0.15, gt=0.0, le=1.0)
+    rollback_cooldown_hours: float = Field(default=6.0, ge=0.0, le=168.0)
+    max_harness_total_bytes: int = Field(default=65_536, ge=4_096, le=1_048_576)
+    enable_noop_short_circuit: bool = True
     auto_recursion_interval_sec: float = Field(default=300.0, ge=5.0)
     max_skeptic_backfill_per_cycle: int = Field(default=10, ge=1, le=100)
     max_feedback_ideas_per_cycle: int = Field(default=6, ge=0, le=50)

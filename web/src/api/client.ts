@@ -90,6 +90,7 @@ import type {
   PaperRecommendationListResponse,
   RecursionCycleItem,
   RecursionCycleRequest,
+  DeterminismAuditReportItem,
   RecursionSchedulerConfigureRequest,
   RecursionSchedulerStatusItem,
   RecursionStatusResponse,
@@ -976,6 +977,12 @@ export const reishiApi = {
     requestJson<RecursionCycleItem>('/api/recursion/run-cycle', {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+
+  verifyRecursionDeterminism: () =>
+    requestJson<DeterminismAuditReportItem>('/api/recursion/verify', {
+      method: 'POST',
+      body: '{}',
     }),
 
   configureRecursionScheduler: (body: RecursionSchedulerConfigureRequest) =>
